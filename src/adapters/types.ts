@@ -1,0 +1,298 @@
+/**
+ * Shared Type Definitions for reBot Cyclops Simulator, Adapters, Engine & Exporter.
+ * Adheres strictly to Stage 3A specification.
+ */
+
+export type SimMode = 'game' | 'armd';
+
+export type RobotId = 'b601dm' | 'so-arm101';
+
+export type ToolId = 'default' | 'wide_cup_gripper' | 'suction' | 'screwdriver' | string;
+
+export type FailureCode =
+  | 'IK_UNREACHABLE'
+  | 'IK_BRANCH_FLIP'
+  | 'WORKSPACE_VIOLATION'
+  | 'INVALID_COMMAND'
+  | 'NOT_HOLDING'
+  | 'FOLLOWING_ERROR'
+  | 'COLLISION'
+  | 'TORQUE_HOLD'
+  | 'PLAN_STALE'
+  | 'LEASE_BUSY'
+  | 'IO_READONLY'
+  | 'CONNECTION'
+  | 'TIMEOUT';
+
+export interface KeepoutBoxSpec {
+  name: string;
+  min: [number, number, number];
+  max: [number, number, number];
+  min_m?: [number, number, number];
+  max_m?: [number, number, number];
+}
+
+export interface WayPointSpec {
+  name?: string;
+  pose?: string;
+  xyz?: [number, number, number];
+  rpy?: [number, number, number];
+  speed_mps?: number;
+  speed_scale?: number;
+  auto_yaw?: boolean;
+  include_tool_tcp?: boolean;
+  action?: 'move' | 'grip_close' | 'grip_open' | 'suction_on' | 'suction_off' | 'dwell' | 'io_set';
+  dwell_s?: number;
+  io?: Record<string, boolean | number>;
+}
+
+export interface GeomMeta {
+  id: number;
+  name: string;
+  bodyName?: string;
+  type: number; // MuJoCo mjtGeom (0=plane, 2=sphere, 3=capsule, 5=cylinder, 6=box, 7=mesh)
+  typeName?: string;
+  size: [number, number, number] | number[];
+  rgba: [number, number, number, number];
+  bodyId: number;
+  group: number;
+  contype: number;
+  conaffinity: number;
+  meshId: number;
+  meshVert?: Float32Array; // baked vertices if type === 7 (length = vertnum * 3)
+  meshFace?: Int32Array; // baked triangle indices if type === 7 (length = facenum * 3)
+  pos?: [number, number, number];
+  quat?: [number, number, number, number];
+  hidden?: boolean;
+  isTool?: boolean;
+  isIndicator?: boolean;
+  isFloor?: boolean;
+  isObstacle?: boolean;
+}
+
+export interface GuardStatus {
+  following_error: boolean;
+  following_error_joint?: number | null;
+  collision: boolean;
+  collision_fault: boolean;
+  collision_hold: boolean;
+  torque_hold: boolean;
+  fault?: string | null;
+  code?: string | null;
+  simulation_s: number;
+}
+
+export interface SafetyProfileInfo {
+  dof: number;
+  arm_dof: number;
+  model_offsets_rad: number[];
+  limits?: any;
+  workspace?: any;
+  camera_mount?: any;
+  speed_cap?: any;
+  action_speed_max?: {
+    linear_mps: number;
+    angular_rps: number;
+  };
+  following_error?: any;
+  collision?: any;
+  torque_guard?: any;
+  physical_estop?: boolean;
+}
+
+export interface JobRunConfig {
+  programId?: string;
+  toolId: ToolId;
+  speedScale: number;
+  linearSpeedMps: number;
+  keepoutActive: boolean;
+  viaPointZ?: number;
+  dwellS?: number;
+  ngSorting?: boolean;
+  collisionGuard?: boolean;
+  policyEnabled?: boolean;
+  taughtPoses?: Record<string, number[]>;
+}
+
+export interface LevelControls {
+  toolSelector?: boolean;
+  speedSliders?: boolean;
+  keepoutToggle?: boolean;
+  viaPointZ?: boolean;
+  dwellSlider?: boolean;
+  ngSorting?: boolean;
+  collisionGuard?: boolean;
+  policyToggle?: boolean;
+}
+
+export interface LevelPassCriteria {
+  maxCycleTimeS?: number;
+  minUph?: number;
+  requirePassIo?: boolean;
+  requireTaskCompleted?: boolean;
+  requireNoCollision?: boolean;
+  requireNoHold?: boolean;
+  requireNgSorted?: boolean;
+  customCheck?: (result: EpisodeRunResult) => boolean;
+}
+
+export interface LevelSpec {
+  id: string;
+  index: number;
+  titleZh: string;
+  titleEn: string;
+  subtitleZh: string;
+  subtitleEn: string;
+  industrialScenarioZh: string;
+  industrialScenarioEn: string;
+  bundlePath: string;
+  initialConfig: JobRunConfig;
+  recommendedConfig: Partial<JobRunConfig>;
+  controls: LevelControls;
+  passCriteria: LevelPassCriteria;
+}
+
+export interface SandboxTemplateSpec {
+  id: string;
+  nameZh: string;
+  nameEn: string;
+  descriptionZh: string;
+  descriptionEn: string;
+  bundlePath: string;
+  robot: RobotId;
+  defaultTool: ToolId;
+  recommendedTools: ToolId[];
+  initialConfig: JobRunConfig;
+}
+
+export interface BomLineItem {
+  category: 'Robot' | 'End-Effector' | 'Vision' | 'Compute' | 'Safety' | 'Accessories';
+  sku: string;
+  nameZh: string;
+  nameEn: string;
+  qty: number;
+  unitPriceRmb: number;
+  unitPriceUsd: number;
+  required: boolean;
+  reasonZh: string;
+  reasonEn: string;
+}
+
+export interface FeasibilitySummary {
+  uph: number;
+  cycleTimeS: number;
+  safetyMargin: 'Pass' | 'Warn' | 'Fail';
+  pass: boolean;
+  recommendations: Array<{ zh: string; en: string }>;
+  bom: BomLineItem[];
+  totalCostRmb: number;
+  totalCostUsd: number;
+  disclaimer: string;
+  effectiveLinearMps?: number;
+}
+
+export interface EpisodeRunResult {
+  success: boolean;
+  code?: FailureCode | null;
+  message?: string;
+  cycleTimeS: number;
+  simTimeS: number;
+  stagesCompleted: Record<string, boolean>;
+  collisionOccurred: boolean;
+  torqueHoldOccurred: boolean;
+  finalIo: Record<string, boolean | number>;
+  trajectorySamples?: number;
+  telemetry?: any;
+}
+
+export interface SimSnapshot {
+  seq: number;
+  simTimeS: number;
+  positions: number[];
+  targetPositions?: number[];
+  tcp: [number, number, number];
+  objects: Record<
+    string,
+    {
+      pos: [number, number, number];
+      quat: [number, number, number, number];
+      grasped: boolean;
+    }
+  >;
+  task?: {
+    completed: boolean;
+    success: boolean;
+    score: number;
+    current_stage: string | null;
+    stages: Record<string, boolean>;
+  } | null;
+  io: Record<string, boolean | number>;
+  guardStatus?: GuardStatus | null;
+  policy?: {
+    name: string;
+    enabled: boolean;
+    steps: number;
+  } | null;
+  leaseHolder?: string | null;
+  leaseBusy?: boolean;
+  attachedObject?: string | null;
+  geomPos?: Float32Array; // flat ngeom * 3 world positions (m)
+  geomMat?: Float32Array; // flat ngeom * 9 row-major rotation matrices from d.geom_xmat
+  camPos?: [number, number, number]; // policy_cam position if present in scene
+  camMat?: number[]; // policy_cam 9-float rotation matrix from d.cam_xmat
+  policyDebug?: {
+    predictedXY?: [number, number];
+    actualXY?: [number, number];
+    mass?: number;
+    step?: number;
+  } | null;
+}
+
+export interface BundleFile {
+  format: 'rebot-playground-bundle/v1';
+  bundle_id: string;
+  robot: RobotId;
+  scene_id: string;
+  tool_id: string;
+  mjcf_xml: string;
+  scene_manifest: any;
+  tool_manifest: any;
+  policy_manifest?: any;
+  model_onnx_rel?: string;
+  base_xml?: string;
+  scene_world_xml?: string | null;
+  tool_packs?: Record<string, { tool_manifest?: any; tool_xml?: string; tool_preset?: string }>;
+  mesh_files?: string[];
+  bundle_url?: string;
+}
+
+export interface BatchRunResult {
+  runs: number;
+  passed: number;
+  meanCycleTimeS: number;
+  uph: number;
+  ngSortedCorrectly: number;
+  safetyMargin: 'Pass' | 'Warn' | 'Fail';
+  results: EpisodeRunResult[];
+}
+
+export type PolicyCameraProvider = () => Uint8Array | Promise<Uint8Array>;
+
+export interface SimAdapter {
+  readonly mode: SimMode;
+  init(baseUrl: string, options?: { apiBaseUrl?: string }): Promise<void>;
+  loadBundle(bundle: BundleFile, seed?: number): Promise<void>;
+  reset(seed?: number): Promise<void>;
+  setConfig(config: JobRunConfig): Promise<void>;
+  setIo(channel: string, value: boolean | number): Promise<void>;
+  runCycle(onProgress?: (snapshot: SimSnapshot) => void): Promise<EpisodeRunResult>;
+  stop(): Promise<void>;
+  getSnapshot(): Promise<SimSnapshot | null>;
+  getGeomMetas(): Promise<GeomMeta[]>;
+  destroy(): Promise<void>;
+  preemptLease?(): Promise<void>;
+  getGhostTrajectory?(config: JobRunConfig): Promise<Array<[number, number, number]>>;
+  runBatch?(runs: number, onRunDone?: (runIndex: number, result: EpisodeRunResult) => void): Promise<BatchRunResult>;
+  setCameraFrameProvider?(fn: PolicyCameraProvider | null): void;
+  onGeomMetasUpdated?(cb: ((metas: GeomMeta[]) => void) | null): void;
+}
