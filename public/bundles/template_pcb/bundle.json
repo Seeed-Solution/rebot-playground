@@ -1,0 +1,503 @@
+{
+  "format": "rebot-playground-bundle/v1",
+  "bundle_id": "bundle_pcb_inspection_suction_b601dm",
+  "robot": "b601dm",
+  "scene_id": "pcb_inspection",
+  "tool_id": "suction",
+  "base_xml": "<!--\n  reBot B601-DM grasp scene for rebot-sim (armd `- -follower sim`).\n\n  Provenance and licence\n  - Arm chain (joint origins, axes) and link inertials are taken from\n    assets/reBot-DevArm_gripper.urdf of this repository, which is derived from\n    https://github.com/Seeed-Projects/reBot-DevArm (CERN-OHL-W-2.0). The same numbers\n    feed armd's gravity model (src/gravity.rs) and kinematics (src/kinematics.rs).\n  - Gripper collision boxes follow the extents of the segmented finger, carriage and\n    palm collision meshes of Rebot_Arm_description/DM/mjcf/rebotarm_b601_colored.xml\n    (reBot-DevArm, CERN-OHL-W-2.0): jaw tips at the end_link origin, inner jaw faces\n    at y = 0 when closed.\n  - Modified 2026-11-11 for rebot-sim: meshes replaced by box primitives, finger\n    inertials moved to the jaw blades, joint ranges set to the armd B601-DM profile\n    limits plus 0.1 rad except the J2 / J3 upper stops at 0 (URDF upper limits: the\n    folded resting pose q = 0 leans on them), velocity-servo actuators, table and cube.\n  - Modified 2026-11-12: joint6 range shifted by -pi/2 (URDF J6 = motor J6 - pi/2).\n  - This file is a modified Covered Source under CERN-OHL-W-2.0\n    (https://ohwr.org/cern_ohl_w_v2.txt) and is not covered by the MIT License of\n    this repository. No upstream meshes are included; set REBOT_DEVARM_DIR to a\n    reBot-DevArm checkout to add the upstream link meshes as visuals in the viewer.\n\n  Motor convention (armd DM): J1..J6 motor angle = URDF joint angle. J7 (gripper motor)\n  drives both jaws through a rack: jaw opening per side = -q7 * 0.0425 / 5.7 m, so\n  q7 = 0 is closed and q7 = -5.7 rad opens 85 mm. The J7 actuator acts on finger_left\n  with gear -5.7 / 0.0425, so its length, velocity and force are motor angle (rad),\n  motor velocity (rad/s) and motor torque (N·m); finger_right follows by equality.\n-->\n<mujoco model=\"rebot_b601dm_scene\">\n  <compiler angle=\"radian\" eulerseq=\"XYZ\" autolimits=\"true\"/>\n  <option timestep=\"0.002\" integrator=\"implicitfast\" cone=\"elliptic\" impratio=\"10\" gravity=\"0 0 -9.81\"/>\n  <size memory=\"16M\"/>\n\n  <visual>\n    <global azimuth=\"135\" elevation=\"-25\" offwidth=\"640\" offheight=\"480\"/>\n    <headlight diffuse=\"0.65 0.65 0.65\" ambient=\"0.3 0.3 0.3\" specular=\"0.1 0.1 0.1\"/>\n  </visual>\n\n  <asset>\n    <!-- background beyond the table and the floor (lab walls): light grey above, darker below -->\n    <texture name=\"sky_tex\" type=\"skybox\" builtin=\"gradient\" rgb1=\"0.80 0.81 0.82\" rgb2=\"0.52 0.53 0.54\" width=\"512\" height=\"3072\"/>\n    <texture name=\"floor_tex\" type=\"2d\" builtin=\"checker\" rgb1=\"0.26 0.45 0.58\" rgb2=\"0.12 0.30 0.43\" width=\"256\" height=\"256\"/>\n    <material name=\"floor_mat\" texture=\"floor_tex\" texrepeat=\"8 8\" texuniform=\"true\"/>\n    <material name=\"table_mat\" rgba=\"0.34 0.36 0.34 1\"/>\n    <material name=\"link_mat\" rgba=\"0.78 0.80 0.78 1\"/>\n    <material name=\"gripper_mat\" rgba=\"0.24 0.28 0.27 1\"/>\n    <material name=\"cube_mat\" rgba=\"0.92 0.18 0.12 1\"/>\n  </asset>\n\n  <default>\n    <!-- damping / frictionloss: no Damiao data; damping 0.8 is the DM MJCF default of\n         reBot-DevArm, frictionloss 0.05 N·m is an assumption. Armature is set per joint\n         below (rotor inertia x gear ratio^2, see the motor table). -->\n    <joint damping=\"0.8\" armature=\"0.01\" frictionloss=\"0.05\"/>\n    <!-- arm geoms collide with the world (table, cube) but not with each other -->\n    <geom contype=\"2\" conaffinity=\"1\" condim=\"4\" friction=\"1.0 0.02 0.002\" solref=\"0.004 1\" solimp=\"0.95 0.99 0.001\" material=\"link_mat\"/>\n    <default class=\"world\">\n      <geom contype=\"1\" conaffinity=\"1\"/>\n    </default>\n    <default class=\"jaw\">\n      <geom material=\"gripper_mat\" condim=\"6\" friction=\"1.5 0.04 0.01\" solref=\"0.002 1\" solimp=\"0.98 0.995 0.0005\"/>\n    </default>\n  </default>\n\n  <worldbody>\n    <light name=\"key\" pos=\"0.45 -0.65 1.3\" dir=\"-0.45 0.65 -1\"/>\n    <geom name=\"floor\" class=\"world\" type=\"plane\" pos=\"0 0 -0.75\" size=\"1.5 1.5 0.02\" material=\"floor_mat\"/>\n    <!-- table top surface at z = 0 = base_link plane (profile grasp.table_z_m 0.0) -->\n    <geom name=\"table\" class=\"world\" type=\"box\" pos=\"0.25 0 -0.015\" size=\"0.45 0.50 0.015\" material=\"table_mat\"/>\n\n    <body name=\"cube\" pos=\"0.30 0 0.02\">\n      <freejoint name=\"cube\"/>\n      <geom name=\"cube\" class=\"world\" type=\"box\" size=\"0.02 0.02 0.02\" mass=\"0.03\" material=\"cube_mat\"\n            condim=\"6\" friction=\"1.2 0.04 0.01\" solref=\"0.002 1\" solimp=\"0.98 0.995 0.0005\"/>\n    </body>\n\n    <body name=\"base_link\" pos=\"0 0 0\">\n      <inertial pos=\"-7.849e-06 -1.1531e-06 0.029841\" mass=\"0.8366\" fullinertia=\"0.0013304 0.00213119 0.00275877 1e-08 0 0\"/>\n      <body name=\"link1\" pos=\"-8.416e-05 0 0.08465\">\n        <joint name=\"joint1\" axis=\"0 0 1\" range=\"-3.24159 3.24159\" armature=\"0.032\"/>\n        <inertial pos=\"0.000113614552951627 -0.000616319527051323 0.0236476372671394\" mass=\"0.1613\" fullinertia=\"0.00025207 0.00015464 0.00023416 0 -2.832e-05 0\"/>\n        <body name=\"link2\" pos=\"0.020084 0.031625 0.05555\" euler=\"-1.5708 0 0\">\n          <joint name=\"joint2\" axis=\"0 0 -1\" range=\"-2.1944 0\" armature=\"0.032\"/>\n          <inertial pos=\"-0.13225622308888 -0.0030617036386309 -0.0308306967030205\" mass=\"1.3266\" fullinertia=\"0.00073374 0.01255987 0.01281387 -4.3e-07 8.51e-06 1.28e-06\"/>\n          <geom name=\"link2\" type=\"box\" pos=\"-0.132 0 -0.0316\" size=\"0.1605 0.0285 0.0337\"/>\n          <body name=\"link3\" pos=\"-0.264 0 0\">\n            <joint name=\"joint3\" axis=\"0 0 1\" range=\"-2.71799 0\" armature=\"0.032\"/>\n            <inertial pos=\"0.121040035791843 -0.0536211076627949 -0.0310137854608077\" mass=\"0.8353\" fullinertia=\"0.00046807 0.00632695 0.00648221 -3.456e-05 -4.26e-05 6e-08\"/>\n            <geom name=\"link3\" type=\"box\" pos=\"0.1222 -0.03 -0.0311\" size=\"0.1489 0.0525 0.0401\"/>\n            <body name=\"link4\" pos=\"0.2426 -0.054 -0.001625\">\n              <joint name=\"joint4\" axis=\"0 0 1\" range=\"-3.24159 3.24159\" armature=\"0.0018\"/>\n              <inertial pos=\"0.0608200956293136 -0.0511711906613122 -0.030299458623927\" mass=\"0.52\" fullinertia=\"0.00045986 0.00075258 0.00066742 0.00024219 -6.72e-06 -5.35e-06\"/>\n              <geom name=\"link4\" type=\"box\" pos=\"0.0449 -0.03 -0.03\" size=\"0.0729 0.058 0.0334\"/>\n              <body name=\"link5\" pos=\"0.078308 -0.0375 -0.03\" euler=\"-1.5708 0 0\">\n                <joint name=\"joint5\" axis=\"0 0 1\" range=\"-2.1944 2.1944\" armature=\"0.0018\"/>\n                <inertial pos=\"-0.00502802058982517 1.73866206692364e-06 0.0386233236326755\" mass=\"0.383\" fullinertia=\"0.00019772 0.00021737 0.00017191 -6.2e-07 -2.426e-05 2e-08\"/>\n                <geom name=\"link5\" type=\"box\" pos=\"-0.0028 0 0.0355\" size=\"0.035 0.0385 0.0425\"/>\n                <body name=\"link6\" pos=\"0.028008 0 0.04\" euler=\"0 1.5708 0\">\n                  <!-- URDF angle = motor angle - pi/2 (armd model_offsets_rad): motor range +-6.38318 -->\n                  <joint name=\"joint6\" axis=\"0 0 1\" range=\"-7.95398 4.81238\" armature=\"0.0018\"/>\n                  <inertial pos=\"3.76418727127126e-06 -0.000100908819946677 0.0253308606425965\" mass=\"0.3663\" fullinertia=\"0.00015554 0.00015554 0.00013966 0 0 0\"/>\n                  <geom name=\"link6\" type=\"box\" pos=\"0 0 0.0242\" size=\"0.0385 0.0318 0.029\"/>\n                  <!-- end_link origin = jaw tips (TCP); end_link x = tool axis, jaws close along y -->\n                  <body name=\"end_link\" pos=\"0 0 0.15539\" euler=\"0 -1.5708 3.1415\">\n                    <inertial pos=\"-0.0737654295815033 -9.5080995865868e-06 7.04327840286845e-06\" mass=\"0.55\" fullinertia=\"0.00037354 0.0001583 0.00045353 -1.1e-07 5e-07 3.48e-06\"/>\n                    <site name=\"tcp\" pos=\"0 0 0\" size=\"0.006\" rgba=\"1 0.34 0.16 1\"/>\n                    <geom name=\"palm\" class=\"jaw\" type=\"box\" pos=\"-0.08995 0 0\" size=\"0.01675 0.092 0.0342\"/>\n                    <geom name=\"motor_housing\" type=\"box\" pos=\"-0.13 0 0\" size=\"0.0233 0.03 0.03\" material=\"gripper_mat\"/>\n                    <body name=\"finger_left\" pos=\"0 0 0\">\n                      <joint name=\"finger_left\" type=\"slide\" axis=\"0 1 0\" range=\"-0.001 0.044\" damping=\"2\" armature=\"16.2\" frictionloss=\"0.2\"/>\n                      <inertial pos=\"-0.035 0.0157 0\" mass=\"0.03\" diaginertia=\"4e-06 1.1e-05 1.1e-05\"/>\n                      <geom name=\"left_front\" class=\"jaw\" type=\"box\" pos=\"-0.015 0.00635 0\" size=\"0.015 0.00635 0.0105\"/>\n                      <geom name=\"left_mid\" class=\"jaw\" type=\"box\" pos=\"-0.0395 0.0071 0\" size=\"0.0095 0.0071 0.0165\"/>\n                      <geom name=\"left_rear\" class=\"jaw\" type=\"box\" pos=\"-0.0569 0.01565 0\" size=\"0.0079 0.01565 0.0196\"/>\n                      <geom name=\"left_carriage\" class=\"jaw\" type=\"box\" pos=\"-0.0737 0.0182 0\" size=\"0.0089 0.0131 0.0192\"/>\n                    </body>\n                    <body name=\"finger_right\" pos=\"0 0 0\">\n                      <joint name=\"finger_right\" type=\"slide\" axis=\"0 -1 0\" range=\"-0.001 0.044\" damping=\"2\" armature=\"16.2\" frictionloss=\"0.2\"/>\n                      <inertial pos=\"-0.035 -0.0157 0\" mass=\"0.03\" diaginertia=\"4e-06 1.1e-05 1.1e-05\"/>\n                      <geom name=\"right_front\" class=\"jaw\" type=\"box\" pos=\"-0.015 -0.00635 0\" size=\"0.015 0.00635 0.0105\"/>\n                      <geom name=\"right_mid\" class=\"jaw\" type=\"box\" pos=\"-0.0395 -0.0071 0\" size=\"0.0095 0.0071 0.0165\"/>\n                      <geom name=\"right_rear\" class=\"jaw\" type=\"box\" pos=\"-0.0569 -0.01565 0\" size=\"0.0079 0.01565 0.0196\"/>\n                      <geom name=\"right_carriage\" class=\"jaw\" type=\"box\" pos=\"-0.0737 -0.0182 0\" size=\"0.0089 0.0131 0.0192\"/>\n                    </body>\n                  </body>\n                </body>\n              </body>\n            </body>\n          </body>\n        </body>\n      </body>\n    </body>\n  </worldbody>\n\n  <equality>\n    <joint name=\"jaw_coupling\" joint1=\"finger_right\" joint2=\"finger_left\" polycoef=\"0 1 0 0 0\" solref=\"0.002 1\" solimp=\"0.99 0.995 0.001\"/>\n  </equality>\n\n  <!-- Velocity servos: rebot-sim sets kv per step (POS_VEL velocity loop, or MIT kd) and\n       adds the position / feed-forward terms as qfrc_applied. forcerange = Damiao peak\n       torque (N·m, output side): DM-J4340P-2EC 27 on J1..J3, DM-J4310-2EC V1.1 7 on J4..J7\n       (Seeed wiki damiao_series / Damiao manuals; see docs/simulation.md).\n\n       Armature = rotor inertia x gear ratio^2 (Seeed wiki damiao_series table):\n       DM4340P 2.0e-5 x 40^2 = 0.032 kg·m², DM4310 1.8e-5 x 10^2 = 0.0018 kg·m². The J7\n       rotor reflects onto the jaw slides as 0.0018 x (5.7 / 0.0425)^2 = 32.4 kg, split\n       16.2 kg per jaw joint (the jaws are coupled 1:1). Jaw damping 2 N·s/m and friction\n       0.2 N are assumptions. -->\n  <actuator>\n    <velocity name=\"m1\" joint=\"joint1\" kv=\"5\" forcerange=\"-27 27\"/>\n    <velocity name=\"m2\" joint=\"joint2\" kv=\"5\" forcerange=\"-27 27\"/>\n    <velocity name=\"m3\" joint=\"joint3\" kv=\"5\" forcerange=\"-27 27\"/>\n    <velocity name=\"m4\" joint=\"joint4\" kv=\"1\" forcerange=\"-7 7\"/>\n    <velocity name=\"m5\" joint=\"joint5\" kv=\"1\" forcerange=\"-7 7\"/>\n    <velocity name=\"m6\" joint=\"joint6\" kv=\"1\" forcerange=\"-7 7\"/>\n    <velocity name=\"m7\" joint=\"finger_left\" gear=\"-134.1176\" kv=\"0.05\" forcerange=\"-7 7\"/>\n  </actuator>\n\n  <sensor>\n    <framepos name=\"tcp_pos\" objtype=\"site\" objname=\"tcp\"/>\n  </sensor>\n</mujoco>\n",
+  "scene_world_xml": "<mujoco model=\"pcb_inspection_world\">\n  <worldbody>\n    <!-- Infeed station base tray -->\n    <geom name=\"infeed_tray\" type=\"box\" pos=\"0.23 -0.14 0.004\" size=\"0.055 0.055 0.004\"\n          rgba=\"0.28 0.30 0.34 1\"/>\n\n    <!-- Free-joint PCB workpiece resting on infeed tray -->\n    <body name=\"pcb\" pos=\"0.23 -0.14 0.011\">\n      <freejoint name=\"pcb_joint\"/>\n      <inertial pos=\"0 0 0\" mass=\"0.06\" diaginertia=\"2e-5 2e-5 4e-5\"/>\n      <geom name=\"pcb\" type=\"box\" size=\"0.030 0.022 0.003\" rgba=\"0.08 0.45 0.18 1\"\n            friction=\"1.4 0.01 0.001\" condim=\"4\"/>\n      <!-- Decorative gold edge connector strip -->\n      <geom name=\"pcb_connector\" type=\"box\" pos=\"0.027 0 0.001\" size=\"0.003 0.018 0.0022\"\n            rgba=\"0.85 0.72 0.20 1\" contype=\"0\" conaffinity=\"0\"/>\n    </body>\n\n    <!-- Physical divider wall separating infeed area from test fixture -->\n    <geom name=\"divider_wall\" type=\"box\" pos=\"0.25 -0.065 0.025\" size=\"0.075 0.005 0.025\"\n          rgba=\"0.40 0.42 0.46 1\"/>\n\n    <!-- Test fixture station with alignment pad and status indicator LED -->\n    <body name=\"test_fixture\" pos=\"0.27 0.01 0\">\n      <geom name=\"fixture_base\" type=\"box\" pos=\"0 0 0.010\" size=\"0.045 0.040 0.010\"\n            rgba=\"0.22 0.24 0.27 1\"/>\n      <geom name=\"fixture_pad\" type=\"box\" pos=\"0 0 0.0205\" size=\"0.035 0.026 0.0005\"\n            rgba=\"0.25 0.50 0.80 0.8\" contype=\"0\" conaffinity=\"0\"/>\n      <geom name=\"fixture_led\" type=\"sphere\" pos=\"0.035 -0.028 0.024\" size=\"0.007\"\n            rgba=\"0.85 0.20 0.20 1\" contype=\"0\" conaffinity=\"0\"/>\n    </body>\n\n    <!-- Pass outfeed bin -->\n    <body name=\"outfeed_bin\" pos=\"0.26 0.14 0\">\n      <geom name=\"outfeed_bottom\" type=\"box\" pos=\"0 0 0.004\" size=\"0.050 0.050 0.004\"\n            rgba=\"0.20 0.22 0.25 1\"/>\n      <geom name=\"outfeed_mat\" type=\"box\" pos=\"0 0 0.0085\" size=\"0.046 0.046 0.0005\"\n            rgba=\"0.16 0.48 0.26 1\" contype=\"0\" conaffinity=\"0\"/>\n    </body>\n\n    <!-- NG reject bin -->\n    <body name=\"ng_bin\" pos=\"0.16 0.14 0\">\n      <geom name=\"ng_bottom\" type=\"box\" pos=\"0 0 0.004\" size=\"0.045 0.050 0.004\"\n            rgba=\"0.25 0.18 0.18 1\"/>\n      <geom name=\"ng_mat\" type=\"box\" pos=\"0 0 0.0085\" size=\"0.041 0.046 0.0005\"\n            rgba=\"0.55 0.18 0.18 1\" contype=\"0\" conaffinity=\"0\"/>\n    </body>\n\n    <!-- Physical divider between PASS and NG bins -->\n    <geom name=\"bin_divider\" type=\"box\" pos=\"0.205 0.14 0.018\" size=\"0.004 0.048 0.018\"\n          rgba=\"0.40 0.42 0.46 1\"/>\n  </worldbody>\n</mujoco>\n",
+  "mjcf_xml": "<!--\n  reBot B601-DM grasp scene for rebot-sim (armd `- -follower sim`).\n\n  Provenance and licence\n  - Arm chain (joint origins, axes) and link inertials are taken from\n    assets/reBot-DevArm_gripper.urdf of this repository, which is derived from\n    https://github.com/Seeed-Projects/reBot-DevArm (CERN-OHL-W-2.0). The same numbers\n    feed armd's gravity model (src/gravity.rs) and kinematics (src/kinematics.rs).\n  - Gripper collision boxes follow the extents of the segmented finger, carriage and\n    palm collision meshes of Rebot_Arm_description/DM/mjcf/rebotarm_b601_colored.xml\n    (reBot-DevArm, CERN-OHL-W-2.0): jaw tips at the end_link origin, inner jaw faces\n    at y = 0 when closed.\n  - Modified 2026-11-11 for rebot-sim: meshes replaced by box primitives, finger\n    inertials moved to the jaw blades, joint ranges set to the armd B601-DM profile\n    limits plus 0.1 rad except the J2 / J3 upper stops at 0 (URDF upper limits: the\n    folded resting pose q = 0 leans on them), velocity-servo actuators, table and cube.\n  - Modified 2026-11-12: joint6 range shifted by -pi/2 (URDF J6 = motor J6 - pi/2).\n  - This file is a modified Covered Source under CERN-OHL-W-2.0\n    (https://ohwr.org/cern_ohl_w_v2.txt) and is not covered by the MIT License of\n    this repository. No upstream meshes are included; set REBOT_DEVARM_DIR to a\n    reBot-DevArm checkout to add the upstream link meshes as visuals in the viewer.\n\n  Motor convention (armd DM): J1..J6 motor angle = URDF joint angle. J7 (gripper motor)\n  drives both jaws through a rack: jaw opening per side = -q7 * 0.0425 / 5.7 m, so\n  q7 = 0 is closed and q7 = -5.7 rad opens 85 mm. The J7 actuator acts on finger_left\n  with gear -5.7 / 0.0425, so its length, velocity and force are motor angle (rad),\n  motor velocity (rad/s) and motor torque (N·m); finger_right follows by equality.\n-->\n<mujoco model=\"rebot_b601dm_scene\">\n  <compiler angle=\"radian\" eulerseq=\"XYZ\" autolimits=\"true\"/>\n  <option timestep=\"0.002\" integrator=\"implicitfast\" cone=\"elliptic\" impratio=\"10\" gravity=\"0 0 -9.81\"/>\n  <size memory=\"16M\"/>\n\n  <visual>\n    <global azimuth=\"135\" elevation=\"-25\" offwidth=\"640\" offheight=\"480\"/>\n    <headlight diffuse=\"0.65 0.65 0.65\" ambient=\"0.3 0.3 0.3\" specular=\"0.1 0.1 0.1\"/>\n  </visual>\n\n  <asset>\n    <!-- background beyond the table and the floor (lab walls): light grey above, darker below -->\n    <texture name=\"sky_tex\" type=\"skybox\" builtin=\"gradient\" rgb1=\"0.80 0.81 0.82\" rgb2=\"0.52 0.53 0.54\" width=\"512\" height=\"3072\"/>\n    <texture name=\"floor_tex\" type=\"2d\" builtin=\"checker\" rgb1=\"0.26 0.45 0.58\" rgb2=\"0.12 0.30 0.43\" width=\"256\" height=\"256\"/>\n    <material name=\"floor_mat\" texture=\"floor_tex\" texrepeat=\"8 8\" texuniform=\"true\"/>\n    <material name=\"table_mat\" rgba=\"0.34 0.36 0.34 1\"/>\n    <material name=\"link_mat\" rgba=\"0.78 0.80 0.78 1\"/>\n    <material name=\"gripper_mat\" rgba=\"0.24 0.28 0.27 1\"/>\n    <material name=\"cube_mat\" rgba=\"0.92 0.18 0.12 1\"/>\n  </asset>\n\n  <default>\n    <!-- damping / frictionloss: no Damiao data; damping 0.8 is the DM MJCF default of\n         reBot-DevArm, frictionloss 0.05 N·m is an assumption. Armature is set per joint\n         below (rotor inertia x gear ratio^2, see the motor table). -->\n    <joint damping=\"0.8\" armature=\"0.01\" frictionloss=\"0.05\"/>\n    <!-- arm geoms collide with the world (table, cube) but not with each other -->\n    <geom contype=\"2\" conaffinity=\"1\" condim=\"4\" friction=\"1.0 0.02 0.002\" solref=\"0.004 1\" solimp=\"0.95 0.99 0.001\" material=\"link_mat\"/>\n    <default class=\"world\">\n      <geom contype=\"1\" conaffinity=\"1\"/>\n    </default>\n    <default class=\"jaw\">\n      <geom material=\"gripper_mat\" condim=\"6\" friction=\"1.5 0.04 0.01\" solref=\"0.002 1\" solimp=\"0.98 0.995 0.0005\"/>\n    </default>\n  </default>\n\n  <worldbody>\n    <light name=\"key\" pos=\"0.45 -0.65 1.3\" dir=\"-0.45 0.65 -1\"/>\n    <geom name=\"floor\" class=\"world\" type=\"plane\" pos=\"0 0 -0.75\" size=\"1.5 1.5 0.02\" material=\"floor_mat\"/>\n    <!-- table top surface at z = 0 = base_link plane (profile grasp.table_z_m 0.0) -->\n    <geom name=\"table\" class=\"world\" type=\"box\" pos=\"0.25 0 -0.015\" size=\"0.45 0.50 0.015\" material=\"table_mat\"/>\n\n    \n\n    <body name=\"base_link\" pos=\"0 0 0\">\n      <inertial pos=\"-7.849e-06 -1.1531e-06 0.029841\" mass=\"0.8366\" fullinertia=\"0.0013304 0.00213119 0.00275877 1e-08 0 0\"/>\n      <body name=\"link1\" pos=\"-8.416e-05 0 0.08465\">\n        <joint name=\"joint1\" axis=\"0 0 1\" range=\"-3.24159 3.24159\" armature=\"0.032\"/>\n        <inertial pos=\"0.000113614552951627 -0.000616319527051323 0.0236476372671394\" mass=\"0.1613\" fullinertia=\"0.00025207 0.00015464 0.00023416 0 -2.832e-05 0\"/>\n        <body name=\"link2\" pos=\"0.020084 0.031625 0.05555\" euler=\"-1.5708 0 0\">\n          <joint name=\"joint2\" axis=\"0 0 -1\" range=\"-2.1944 0\" armature=\"0.032\"/>\n          <inertial pos=\"-0.13225622308888 -0.0030617036386309 -0.0308306967030205\" mass=\"1.3266\" fullinertia=\"0.00073374 0.01255987 0.01281387 -4.3e-07 8.51e-06 1.28e-06\"/>\n          <geom name=\"link2\" type=\"box\" pos=\"-0.132 0 -0.0316\" size=\"0.1605 0.0285 0.0337\"/>\n          <body name=\"link3\" pos=\"-0.264 0 0\">\n            <joint name=\"joint3\" axis=\"0 0 1\" range=\"-2.71799 0\" armature=\"0.032\"/>\n            <inertial pos=\"0.121040035791843 -0.0536211076627949 -0.0310137854608077\" mass=\"0.8353\" fullinertia=\"0.00046807 0.00632695 0.00648221 -3.456e-05 -4.26e-05 6e-08\"/>\n            <geom name=\"link3\" type=\"box\" pos=\"0.1222 -0.03 -0.0311\" size=\"0.1489 0.0525 0.0401\"/>\n            <body name=\"link4\" pos=\"0.2426 -0.054 -0.001625\">\n              <joint name=\"joint4\" axis=\"0 0 1\" range=\"-3.24159 3.24159\" armature=\"0.0018\"/>\n              <inertial pos=\"0.0608200956293136 -0.0511711906613122 -0.030299458623927\" mass=\"0.52\" fullinertia=\"0.00045986 0.00075258 0.00066742 0.00024219 -6.72e-06 -5.35e-06\"/>\n              <geom name=\"link4\" type=\"box\" pos=\"0.0449 -0.03 -0.03\" size=\"0.0729 0.058 0.0334\"/>\n              <body name=\"link5\" pos=\"0.078308 -0.0375 -0.03\" euler=\"-1.5708 0 0\">\n                <joint name=\"joint5\" axis=\"0 0 1\" range=\"-2.1944 2.1944\" armature=\"0.0018\"/>\n                <inertial pos=\"-0.00502802058982517 1.73866206692364e-06 0.0386233236326755\" mass=\"0.383\" fullinertia=\"0.00019772 0.00021737 0.00017191 -6.2e-07 -2.426e-05 2e-08\"/>\n                <geom name=\"link5\" type=\"box\" pos=\"-0.0028 0 0.0355\" size=\"0.035 0.0385 0.0425\"/>\n                <body name=\"link6\" pos=\"0.028008 0 0.04\" euler=\"0 1.5708 0\">\n                  <!-- URDF angle = motor angle - pi/2 (armd model_offsets_rad): motor range +-6.38318 -->\n                  <joint name=\"joint6\" axis=\"0 0 1\" range=\"-7.95398 4.81238\" armature=\"0.0018\"/>\n                  <inertial pos=\"3.76418727127126e-06 -0.000100908819946677 0.0253308606425965\" mass=\"0.3663\" fullinertia=\"0.00015554 0.00015554 0.00013966 0 0 0\"/>\n                  <geom name=\"link6\" type=\"box\" pos=\"0 0 0.0242\" size=\"0.0385 0.0318 0.029\"/>\n                  <!-- end_link origin = jaw tips (TCP); end_link x = tool axis, jaws close along y -->\n                  <body name=\"end_link\" pos=\"0 0 0.15539\" euler=\"0 -1.5708 3.1415\">\n                    <inertial pos=\"-0.0737654295815033 -9.5080995865868e-06 7.04327840286845e-06\" mass=\"0.55\" fullinertia=\"0.00037354 0.0001583 0.00045353 -1.1e-07 5e-07 3.48e-06\"/>\n                    <site name=\"tcp\" pos=\"0 0 0\" size=\"0.006\" rgba=\"1 0.34 0.16 1\"/>\n                    \n                    \n                    \n                    \n                  \n<geom name=\"suction_manifold\" type=\"box\" pos=\"-0.080 0 0\" size=\"0.018 0.032 0.032\"\n          rgba=\"0.22 0.25 0.30 1\"/>\n<geom name=\"suction_stem\" type=\"cylinder\" pos=\"-0.040 0 0\" euler=\"0 90 0\" size=\"0.012 0.025\"\n          rgba=\"0.58 0.62 0.68 1\"/>\n<geom name=\"suction_cup_bellows\" type=\"cylinder\" pos=\"-0.008 0 0\" euler=\"0 90 0\" size=\"0.016 0.008\"\n          rgba=\"0.14 0.45 0.72 1\" friction=\"1.4 0.01 0.001\"/>\n<body name=\"suction_valve_body\" pos=\"-0.080 0 0\">\n      <joint name=\"suction_valve\" type=\"slide\" axis=\"0 1 0\" range=\"-0.06 0.06\" damping=\"2\"/>\n      <inertial pos=\"0 0 0\" mass=\"0.01\" diaginertia=\"1e-6 1e-6 1e-6\"/>\n      <geom name=\"suction_valve_dummy\" type=\"sphere\" size=\"0.004\" rgba=\"0.2 0.8 0.9 1\"\n            contype=\"0\" conaffinity=\"0\"/>\n    </body>\n\n</body>\n                </body>\n              </body>\n            </body>\n          </body>\n        </body>\n      </body>\n    </body>\n  \n<geom name=\"infeed_tray\" type=\"box\" pos=\"0.23 -0.14 0.004\" size=\"0.055 0.055 0.004\"\n          rgba=\"0.28 0.30 0.34 1\"/>\n<body name=\"pcb\" pos=\"0.23 -0.14 0.011\">\n      <freejoint name=\"pcb_joint\"/>\n      <inertial pos=\"0 0 0\" mass=\"0.06\" diaginertia=\"2e-5 2e-5 4e-5\"/>\n      <geom name=\"pcb\" type=\"box\" size=\"0.030 0.022 0.003\" rgba=\"0.08 0.45 0.18 1\"\n            friction=\"1.4 0.01 0.001\" condim=\"4\"/>\n      <!-- Decorative gold edge connector strip -->\n      <geom name=\"pcb_connector\" type=\"box\" pos=\"0.027 0 0.001\" size=\"0.003 0.018 0.0022\"\n            rgba=\"0.85 0.72 0.20 1\" contype=\"0\" conaffinity=\"0\"/>\n    </body>\n<geom name=\"divider_wall\" type=\"box\" pos=\"0.25 -0.065 0.025\" size=\"0.075 0.005 0.025\"\n          rgba=\"0.40 0.42 0.46 1\"/>\n<body name=\"test_fixture\" pos=\"0.27 0.01 0\">\n      <geom name=\"fixture_base\" type=\"box\" pos=\"0 0 0.010\" size=\"0.045 0.040 0.010\"\n            rgba=\"0.22 0.24 0.27 1\"/>\n      <geom name=\"fixture_pad\" type=\"box\" pos=\"0 0 0.0205\" size=\"0.035 0.026 0.0005\"\n            rgba=\"0.25 0.50 0.80 0.8\" contype=\"0\" conaffinity=\"0\"/>\n      <geom name=\"fixture_led\" type=\"sphere\" pos=\"0.035 -0.028 0.024\" size=\"0.007\"\n            rgba=\"0.85 0.20 0.20 1\" contype=\"0\" conaffinity=\"0\"/>\n    </body>\n<body name=\"outfeed_bin\" pos=\"0.26 0.14 0\">\n      <geom name=\"outfeed_bottom\" type=\"box\" pos=\"0 0 0.004\" size=\"0.050 0.050 0.004\"\n            rgba=\"0.20 0.22 0.25 1\"/>\n      <geom name=\"outfeed_mat\" type=\"box\" pos=\"0 0 0.0085\" size=\"0.046 0.046 0.0005\"\n            rgba=\"0.16 0.48 0.26 1\" contype=\"0\" conaffinity=\"0\"/>\n    </body>\n<body name=\"ng_bin\" pos=\"0.16 0.14 0\">\n      <geom name=\"ng_bottom\" type=\"box\" pos=\"0 0 0.004\" size=\"0.045 0.050 0.004\"\n            rgba=\"0.25 0.18 0.18 1\"/>\n      <geom name=\"ng_mat\" type=\"box\" pos=\"0 0 0.0085\" size=\"0.041 0.046 0.0005\"\n            rgba=\"0.55 0.18 0.18 1\" contype=\"0\" conaffinity=\"0\"/>\n    </body>\n<geom name=\"bin_divider\" type=\"box\" pos=\"0.205 0.14 0.018\" size=\"0.004 0.048 0.018\"\n          rgba=\"0.40 0.42 0.46 1\"/>\n\n</worldbody>\n\n  <equality>\n    \n  \n    <weld name=\"suction_weld_0_pcb\" body1=\"end_link\" body2=\"pcb\" active=\"false\" solref=\"0.02 1\" solimp=\"0.9 0.95 0.001 0.5 2\"/>\n\n</equality>\n\n  <!-- Velocity servos: rebot-sim sets kv per step (POS_VEL velocity loop, or MIT kd) and\n       adds the position / feed-forward terms as qfrc_applied. forcerange = Damiao peak\n       torque (N·m, output side): DM-J4340P-2EC 27 on J1..J3, DM-J4310-2EC V1.1 7 on J4..J7\n       (Seeed wiki damiao_series / Damiao manuals; see docs/simulation.md).\n\n       Armature = rotor inertia x gear ratio^2 (Seeed wiki damiao_series table):\n       DM4340P 2.0e-5 x 40^2 = 0.032 kg·m², DM4310 1.8e-5 x 10^2 = 0.0018 kg·m². The J7\n       rotor reflects onto the jaw slides as 0.0018 x (5.7 / 0.0425)^2 = 32.4 kg, split\n       16.2 kg per jaw joint (the jaws are coupled 1:1). Jaw damping 2 N·s/m and friction\n       0.2 N are assumptions. -->\n  <actuator>\n    <velocity name=\"m1\" joint=\"joint1\" kv=\"5\" forcerange=\"-27 27\"/>\n    <velocity name=\"m2\" joint=\"joint2\" kv=\"5\" forcerange=\"-27 27\"/>\n    <velocity name=\"m3\" joint=\"joint3\" kv=\"5\" forcerange=\"-27 27\"/>\n    <velocity name=\"m4\" joint=\"joint4\" kv=\"1\" forcerange=\"-7 7\"/>\n    <velocity name=\"m5\" joint=\"joint5\" kv=\"1\" forcerange=\"-7 7\"/>\n    <velocity name=\"m6\" joint=\"joint6\" kv=\"1\" forcerange=\"-7 7\"/>\n    \n  \n<position name=\"m7_suction\" joint=\"suction_valve\" kp=\"20\" dampratio=\"1\" forcerange=\"-5 5\"/>\n\n</actuator>\n\n  <sensor>\n    <framepos name=\"tcp_pos\" objtype=\"site\" objname=\"tcp\"/>\n  </sensor>\n</mujoco>\n",
+  "tool_packs": {
+    "default": {
+      "tool_preset": "default"
+    },
+    "screwdriver": {
+      "tool_manifest": {
+        "id": "screwdriver",
+        "name": "Spindle Electric Screwdriver",
+        "kind": "screwdriver",
+        "version": "1.0.0",
+        "description": "Rotating electric screwdriver spindle controlled via /sim/io {spindle_rpm: ...}.",
+        "tool_xml": "tool.xml",
+        "robots": [
+          "b601dm"
+        ],
+        "attach_body": "end_link",
+        "replace_bodies": [
+          "finger_left",
+          "finger_right"
+        ],
+        "replace_geoms": [
+          "palm",
+          "motor_housing"
+        ],
+        "replace_equalities": [
+          "jaw_coupling"
+        ],
+        "replace_actuators": [
+          "m7"
+        ],
+        "driven_joint": "spindle_joint",
+        "coupled_joint": null,
+        "actuator": "m7_spindle",
+        "motor_to_joint_scale": 1.0,
+        "finger_geoms": [],
+        "tcp_site": "tcp",
+        "tcp_offset": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "io": [
+          {
+            "name": "spindle_rpm",
+            "kind": "float",
+            "direction": "output",
+            "default": 0.0
+          }
+        ],
+        "assets": []
+      },
+      "tool_xml": "<mujoco model=\"builtin_screwdriver_tool\">\n  <worldbody>\n    <geom name=\"driver_housing\" type=\"cylinder\" pos=\"-0.085 0 0\" euler=\"0 90 0\" size=\"0.022 0.040\"\n          rgba=\"0.20 0.24 0.28 1\"/>\n    <body name=\"driver_spindle\" pos=\"-0.022 0 0\">\n      <joint name=\"spindle_joint\" type=\"hinge\" axis=\"1 0 0\" damping=\"0.1\"/>\n      <inertial pos=\"0 0 0\" mass=\"0.03\" diaginertia=\"1e-5 1e-5 1e-5\"/>\n      <geom name=\"driver_bit\" type=\"cylinder\" pos=\"0 0 0\" euler=\"0 90 0\" size=\"0.005 0.022\"\n            rgba=\"0.72 0.74 0.78 1\" friction=\"1.0 0.01 0.001\"/>\n    </body>\n  </worldbody>\n  <actuator>\n    <position name=\"m7_spindle\" joint=\"spindle_joint\" kp=\"10\" dampratio=\"1\" forcerange=\"-5 5\"/>\n  </actuator>\n</mujoco>\n"
+    },
+    "suction": {
+      "tool_manifest": {
+        "id": "suction",
+        "name": "Vacuum Suction End-Effector",
+        "kind": "suction",
+        "version": "1.0.0",
+        "description": "Flat vacuum cup with runtime mjEQ_WELD suction controlled via /sim/io {vacuum: true|false}.",
+        "tool_xml": "tool.xml",
+        "robots": [
+          "b601dm"
+        ],
+        "attach_body": "end_link",
+        "replace_bodies": [
+          "finger_left",
+          "finger_right"
+        ],
+        "replace_geoms": [
+          "palm",
+          "motor_housing"
+        ],
+        "replace_equalities": [
+          "jaw_coupling"
+        ],
+        "replace_actuators": [
+          "m7"
+        ],
+        "driven_joint": "suction_valve",
+        "coupled_joint": null,
+        "actuator": "m7_suction",
+        "motor_to_joint_scale": -0.007456140350877194,
+        "finger_geoms": [],
+        "tcp_site": "tcp",
+        "tcp_offset": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "io": [
+          {
+            "name": "vacuum",
+            "kind": "bool",
+            "direction": "output",
+            "default": false
+          },
+          {
+            "name": "vacuum_engaged",
+            "kind": "bool",
+            "direction": "input",
+            "default": false
+          }
+        ],
+        "assets": []
+      },
+      "tool_xml": "<mujoco model=\"builtin_suction_tool\">\n  <worldbody>\n    <geom name=\"suction_manifold\" type=\"box\" pos=\"-0.080 0 0\" size=\"0.018 0.032 0.032\"\n          rgba=\"0.22 0.25 0.30 1\"/>\n    <geom name=\"suction_stem\" type=\"cylinder\" pos=\"-0.040 0 0\" euler=\"0 90 0\" size=\"0.012 0.025\"\n          rgba=\"0.58 0.62 0.68 1\"/>\n    <geom name=\"suction_cup_bellows\" type=\"cylinder\" pos=\"-0.008 0 0\" euler=\"0 90 0\" size=\"0.016 0.008\"\n          rgba=\"0.14 0.45 0.72 1\" friction=\"1.4 0.01 0.001\"/>\n    <body name=\"suction_valve_body\" pos=\"-0.080 0 0\">\n      <joint name=\"suction_valve\" type=\"slide\" axis=\"0 1 0\" range=\"-0.06 0.06\" damping=\"2\"/>\n      <inertial pos=\"0 0 0\" mass=\"0.01\" diaginertia=\"1e-6 1e-6 1e-6\"/>\n      <geom name=\"suction_valve_dummy\" type=\"sphere\" size=\"0.004\" rgba=\"0.2 0.8 0.9 1\"\n            contype=\"0\" conaffinity=\"0\"/>\n    </body>\n  </worldbody>\n  <actuator>\n    <position name=\"m7_suction\" joint=\"suction_valve\" kp=\"20\" dampratio=\"1\" forcerange=\"-5 5\"/>\n  </actuator>\n</mujoco>\n"
+    },
+    "wide_cup_gripper": {
+      "tool_manifest": {
+        "id": "wide_cup_gripper",
+        "name": "Wide Silicone Cup Gripper",
+        "kind": "gripper",
+        "version": "1.0.0",
+        "description": "Tall high-friction silicone parallel jaws tuned for 48 mm paper coffee cups.",
+        "tool_xml": "tool.xml",
+        "robots": [
+          "b601dm"
+        ],
+        "attach_body": "end_link",
+        "replace_bodies": [
+          "finger_left",
+          "finger_right"
+        ],
+        "replace_geoms": [
+          "palm",
+          "motor_housing"
+        ],
+        "replace_equalities": [
+          "jaw_coupling"
+        ],
+        "replace_actuators": [
+          "m7"
+        ],
+        "driven_joint": "cup_jaw_left",
+        "coupled_joint": "cup_jaw_right",
+        "actuator": "m7_cup",
+        "motor_to_joint_scale": -0.007456140350877194,
+        "finger_geoms": [
+          "cup_pad_left",
+          "cup_pad_right"
+        ],
+        "tcp_site": "tcp",
+        "tcp_offset": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "io": [],
+        "assets": []
+      },
+      "tool_xml": "<mujoco model=\"wide_cup_gripper_tool\">\n  <worldbody>\n    <!-- Wide palm bar & rear actuator housing mounted behind end_link TCP (local -x) -->\n    <geom name=\"cup_palm\" type=\"box\" pos=\"-0.090 0 0\" size=\"0.016 0.098 0.032\"\n          rgba=\"0.22 0.24 0.28 1\"/>\n    <geom name=\"cup_motor_housing\" type=\"box\" pos=\"-0.130 0 0\" size=\"0.023 0.030 0.030\"\n          rgba=\"0.16 0.18 0.22 1\"/>\n\n    <body name=\"cup_jaw_left\" pos=\"0 0 0\">\n      <joint name=\"cup_jaw_left\" type=\"slide\" axis=\"0 1 0\" range=\"-0.001 0.052\" damping=\"5\"/>\n      <inertial pos=\"-0.035 0.015 0\" mass=\"0.035\" diaginertia=\"1e-5 1e-5 1e-5\"/>\n      <geom name=\"cup_carriage_left\" type=\"box\" pos=\"-0.065 0.016 0\" size=\"0.015 0.010 0.022\"\n            rgba=\"0.30 0.32 0.36 1\"/>\n      <geom name=\"cup_pad_left\" type=\"box\" pos=\"-0.016 0.0075 0\" size=\"0.016 0.0075 0.024\"\n            rgba=\"0.16 0.45 0.58 1\" priority=\"2\" friction=\"2.4 0.04 0.004\" condim=\"4\"/>\n    </body>\n\n    <body name=\"cup_jaw_right\" pos=\"0 0 0\">\n      <joint name=\"cup_jaw_right\" type=\"slide\" axis=\"0 -1 0\" range=\"-0.001 0.052\" damping=\"5\"/>\n      <inertial pos=\"-0.035 -0.015 0\" mass=\"0.035\" diaginertia=\"1e-5 1e-5 1e-5\"/>\n      <geom name=\"cup_carriage_right\" type=\"box\" pos=\"-0.065 -0.016 0\" size=\"0.015 0.010 0.022\"\n            rgba=\"0.30 0.32 0.36 1\"/>\n      <geom name=\"cup_pad_right\" type=\"box\" pos=\"-0.016 -0.0075 0\" size=\"0.016 0.0075 0.024\"\n            rgba=\"0.16 0.45 0.58 1\" priority=\"2\" friction=\"2.4 0.04 0.004\" condim=\"4\"/>\n    </body>\n  </worldbody>\n\n  <equality>\n    <joint name=\"cup_jaw_coupling\" joint1=\"cup_jaw_left\" joint2=\"cup_jaw_right\"\n           polycoef=\"0 1 0 0 0\" solimp=\"0.99 0.999 0.0001\" solref=\"0.002 1\"/>\n  </equality>\n\n  <actuator>\n    <position name=\"m7_cup\" joint=\"cup_jaw_left\" kp=\"100\" dampratio=\"1\" forcerange=\"-20 20\"/>\n  </actuator>\n</mujoco>\n"
+    }
+  },
+  "scene_manifest": {
+    "id": "pcb_inspection",
+    "name": "PCB AOI & Sorting Cell",
+    "version": "1.0.0",
+    "description": "4-stage AOI continuity test fixture and Pass/NG sorting cell with dual bins and divider keepouts.",
+    "world_xml": "world.xml",
+    "robots": [
+      "b601dm"
+    ],
+    "default_tool": "suction",
+    "recommended_tools": [
+      "suction",
+      "screwdriver",
+      "default"
+    ],
+    "objects": [
+      {
+        "name": "pcb",
+        "body": "pcb",
+        "geom": "pcb",
+        "class_name": "pcb",
+        "default_pos": [
+          0.23,
+          -0.14,
+          0.011
+        ],
+        "jitter_xy": 0.015
+      }
+    ],
+    "zones": {
+      "infeed_tray": {
+        "center": [
+          0.23,
+          -0.14,
+          0.018
+        ],
+        "half_extents": [
+          0.055,
+          0.055,
+          0.025
+        ]
+      },
+      "test_fixture": {
+        "center": [
+          0.27,
+          0.01,
+          0.024
+        ],
+        "half_extents": [
+          0.045,
+          0.04,
+          0.025
+        ]
+      },
+      "outfeed_bin": {
+        "center": [
+          0.26,
+          0.14,
+          0.022
+        ],
+        "half_extents": [
+          0.05,
+          0.05,
+          0.025
+        ]
+      },
+      "ng_bin": {
+        "center": [
+          0.16,
+          0.14,
+          0.022
+        ],
+        "half_extents": [
+          0.045,
+          0.05,
+          0.025
+        ]
+      }
+    },
+    "io": [
+      {
+        "name": "fixture_test_pass",
+        "kind": "bool",
+        "direction": "input",
+        "default": false,
+        "description": "Electrical test fixture result signal indicating PCB board passed continuity check"
+      },
+      {
+        "name": "board_ng",
+        "kind": "bool",
+        "direction": "input",
+        "default": false,
+        "description": "Defect detection flag routing board to NG bin"
+      }
+    ],
+    "task_stages": [
+      {
+        "id": "pcb_picked",
+        "type": "object_grasped",
+        "object": "pcb",
+        "min_z": 0.045,
+        "latch": true
+      },
+      {
+        "id": "fixture_tested",
+        "type": "object_in_zone",
+        "object": "pcb",
+        "zone": "test_fixture",
+        "dwell_s": 0.8,
+        "indicator_geom": "fixture_led",
+        "indicator_rgba": [
+          0.15,
+          0.9,
+          0.35,
+          1.0
+        ],
+        "requires": [
+          "pcb_picked"
+        ],
+        "latch": true
+      },
+      {
+        "id": "pcb_sorted",
+        "type": "object_in_zone",
+        "object": "pcb",
+        "zone": "outfeed_bin",
+        "requires": [
+          "fixture_tested"
+        ],
+        "latch": true
+      }
+    ],
+    "poses": {
+      "scan": {
+        "xyz": [
+          0.23,
+          -0.14,
+          0.2
+        ],
+        "rpy": [
+          0.0,
+          1.5707963,
+          0.0
+        ],
+        "note": "Overhead inspection scan pose looking at infeed tray"
+      },
+      "infeed_approach": {
+        "xyz": [
+          0.23,
+          -0.14,
+          0.08
+        ],
+        "rpy": [
+          0.0,
+          1.5707963,
+          0.0
+        ]
+      },
+      "infeed_pick": {
+        "xyz": [
+          0.23,
+          -0.14,
+          0.015
+        ],
+        "rpy": [
+          0.0,
+          1.5707963,
+          0.0
+        ]
+      },
+      "divider_clear": {
+        "xyz": [
+          0.25,
+          -0.065,
+          0.1
+        ],
+        "rpy": [
+          0.0,
+          1.5707963,
+          0.0
+        ],
+        "note": "Clearance height above divider wall"
+      },
+      "fixture_approach": {
+        "xyz": [
+          0.27,
+          0.01,
+          0.08
+        ],
+        "rpy": [
+          0.0,
+          1.5707963,
+          0.0
+        ]
+      },
+      "fixture_place": {
+        "xyz": [
+          0.27,
+          0.01,
+          0.022
+        ],
+        "rpy": [
+          0.0,
+          1.5707963,
+          0.0
+        ]
+      },
+      "outfeed_approach": {
+        "xyz": [
+          0.26,
+          0.14,
+          0.08
+        ],
+        "rpy": [
+          0.0,
+          1.5707963,
+          0.0
+        ]
+      },
+      "outfeed_place": {
+        "xyz": [
+          0.26,
+          0.14,
+          0.022
+        ],
+        "rpy": [
+          0.0,
+          1.5707963,
+          0.0
+        ]
+      },
+      "ng_place": {
+        "xyz": [
+          0.16,
+          0.14,
+          0.022
+        ],
+        "rpy": [
+          0.0,
+          1.5707963,
+          0.0
+        ]
+      }
+    },
+    "keepout_boxes": [
+      {
+        "name": "divider_wall",
+        "min": [
+          0.175,
+          -0.07,
+          0.0
+        ],
+        "max": [
+          0.325,
+          -0.06,
+          0.055
+        ]
+      },
+      {
+        "name": "bin_divider",
+        "min": [
+          0.198,
+          0.09,
+          0.0
+        ],
+        "max": [
+          0.212,
+          0.19,
+          0.042
+        ]
+      }
+    ],
+    "training": {
+      "recommended_approach": "hybrid_rules_and_vision_or_il",
+      "rules_stages": [
+        "fixture_tested",
+        "pcb_sorted"
+      ],
+      "vision_stages": [
+        "pcb_picked"
+      ],
+      "il_notes": "Train pick, test, and sort sequence with suction or parallel gripper."
+    },
+    "assets": []
+  },
+  "tool_manifest": {
+    "id": "suction",
+    "name": "Vacuum Suction End-Effector",
+    "kind": "suction",
+    "version": "1.0.0",
+    "description": "Flat vacuum cup with runtime mjEQ_WELD suction controlled via /sim/io {vacuum: true|false}.",
+    "tool_xml": "tool.xml",
+    "robots": [
+      "b601dm"
+    ],
+    "attach_body": "end_link",
+    "replace_bodies": [
+      "finger_left",
+      "finger_right"
+    ],
+    "replace_geoms": [
+      "palm",
+      "motor_housing"
+    ],
+    "replace_equalities": [
+      "jaw_coupling"
+    ],
+    "replace_actuators": [
+      "m7"
+    ],
+    "driven_joint": "suction_valve",
+    "coupled_joint": null,
+    "actuator": "m7_suction",
+    "motor_to_joint_scale": -0.007456140350877194,
+    "finger_geoms": [],
+    "tcp_site": "tcp",
+    "tcp_offset": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "io": [
+      {
+        "name": "vacuum",
+        "kind": "bool",
+        "direction": "output",
+        "default": false
+      },
+      {
+        "name": "vacuum_engaged",
+        "kind": "bool",
+        "direction": "input",
+        "default": false
+      }
+    ],
+    "assets": []
+  },
+  "policy_manifest": null,
+  "model_onnx_rel": null
+}

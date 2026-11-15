@@ -1,0 +1,23 @@
+{
+  "name": "rebot-playground",
+  "private": true,
+  "version": "0.1.0",
+  "description": "reBot Cyclops - Interactive Industrial Robotics Deployment Simulator & Configurator",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "fflate": "^0.8.2",
+    "three": "^0.175.0"
+  },
+  "devDependencies": {
+    "@types/three": "^0.175.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.2.0",
+    "vitest": "^3.0.8"
+  }
+}
