@@ -59,6 +59,7 @@ export class PhysicsEngineWorker {
   private ortPromise: Promise<any> | null = null;
   private policySession: any = null;
   private policyModelKey: string | null = null;
+  private lastSeed = 42;
 
   private disposeSceneHandles(): void {
     this.suctionWelds = {};
@@ -335,6 +336,7 @@ export class PhysicsEngineWorker {
   }
 
   public async loadBundle(bundle: BundleFile, seed = 42): Promise<void> {
+    this.lastSeed = seed;
     this.simGeneration++;
     this.currentBundle = bundle;
     this.activeToolId = bundle.tool_id || 'default';
@@ -491,15 +493,19 @@ export class PhysicsEngineWorker {
     this.activeToolId = toolId;
     if (toolPack) {
       this.currentBundle.tool_manifest = toolPack;
+    } else {
+      this.currentBundle.tool_manifest = composeRes.tool_manifest ?? null;
     }
     this.buildIndexer();
     this.indexSceneAndWelds();
-    this.extractGeomMetas();
 
     const tm = composeRes.tool_manifest || toolPack || {};
     const tcpOffset = tm.tcp_offset || [0, 0, 0];
     this.armdCore.setToolEnvelopeSync(tcpOffset, []);
-    this.armdCore.resetGuardsSync();
+
+    // Re-apply scene ready pose and reset guards/IO so TCP and rendered arm match immediately
+    this.resetScene(this.lastSeed);
+    this.extractGeomMetas();
 
     if (typeof self !== 'undefined' && typeof (self as any).postMessage === 'function') {
       (self as any).postMessage({ type: 'geomMetasUpdated', geomMetas: this.getGeomMetas() });
@@ -507,6 +513,7 @@ export class PhysicsEngineWorker {
   }
 
   public resetScene(seed = 42): void {
+    this.lastSeed = seed;
     const m = this.model;
     const d = this.data;
     const ix = this.idx;

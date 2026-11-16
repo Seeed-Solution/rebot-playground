@@ -38,7 +38,11 @@ describe('Real Physics & MuJoCo Engine Integration', () => {
     // Recommended config: hot-swap to wide silicone cup gripper
     const cfgRec = { ...LEVELS[0].initialConfig, ...LEVELS[0].recommendedConfig };
     await worker.hotSwapTool(cfgRec.toolId);
-    worker.resetScene(42);
+    const snapAfterSwap = worker.getSnapshot();
+    expect(snapAfterSwap.positions[1]).toBeCloseTo(-1.167, 2);
+    expect(snapAfterSwap.tcp[2]).toBeGreaterThan(0.25);
+    await worker.hotSwapTool('default');
+    await worker.hotSwapTool(cfgRec.toolId);
     const resRec = await worker.runJobProgram(cfgRec, undefined, true);
     expect(resRec.success).toBe(true);
     expect(resRec.stagesCompleted.cup_served).toBe(true);
