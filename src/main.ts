@@ -57,15 +57,19 @@ class App {
   private readonly header: Header;
   private viewport!: Viewport3D;
   private readonly stage: HTMLElement;
-  private readonly pipWrap: HTMLElement;
-  private readonly hud: HTMLElement;
+  private readonly hudLayer: HTMLElement;
   private readonly pip = new PolicyPip();
   private readonly diag = new DiagnosticBanner();
   private readonly bom: BomModal;
   private readonly armd: ArmdOverlay | null = null;
-  private readonly dock: HTMLElement;
-  private readonly drawerToggle: HTMLButtonElement;
-  private readonly layout: HTMLElement;
+  private readonly missionSlot: HTMLElement;
+  private readonly statusSlot: HTMLElement;
+  private readonly resultSlot: HTMLElement;
+  private readonly dockBar: HTMLElement;
+  private readonly paramsPopover: HTMLElement;
+  private readonly paramsTitle: HTMLElement;
+  private readonly paramsCloseBtn: HTMLButtonElement;
+  private readonly paramsBody: HTMLElement;
 
   private mode: AppMode = 'campaign';
   private spec: Spec = LEVELS[0];
@@ -84,31 +88,81 @@ class App {
   private lastSnap: SimSnapshot | null = null;
   private passed = loadProgress();
   private commitTimer = 0;
-  private drawerExpanded = false;
+  /** Params popover state survives every renderDock(). */
+  private paramsOpen = false;
+  private paramsKey = '';
+  /** A pointer is held inside the popover (slider drag): defer control rebuilds until release. */
+  private paramsPointerDown = false;
+  private paramsDirty = false;
+  private missionCollapsed = window.matchMedia('(max-width: 767px), (max-height: 500px)').matches;
 
   constructor(root: HTMLElement) {
     this.adapter = this.isArmd ? new ArmdLiveAdapter() : new StaticWasmAdapter();
 
-    this.header = new Header(this.isArmd, (m) => void this.setMode(m));
-    const stage = el('section', { class: 'stage' });
-    this.hud = el('div', { class: 'hud' });
-    const pipWrap = el('div', { class: 'pip-anchor' }, [this.pip.root]);
-    this.dock = el('div', { class: 'dock-scroll' });
-    this.drawerToggle = el('button', { class: 'drawer-toggle', 'data-testid': 'mobile-drawer-toggle', type: 'button', 'aria-expanded': 'false' }, [
-      el('span', { class: 'drawer-grip', 'aria-hidden': 'true' }),
-    ]);
-    this.drawerToggle.addEventListener('click', () => this.toggleDrawer());
-    const aside = el('aside', { class: 'dock' }, [this.drawerToggle, this.dock]);
-    this.layout = el('main', { class: 'layout' }, [stage, aside]);
+    this.header = new Header(this.isArmd, (m) => void this.setMode(m), () => this.viewport?.resetView());
+    this.stage = el('div', { class: 'viewport-wrap' });
     this.bom = new BomModal(() => this.exportZip());
 
     if (this.adapter instanceof ArmdLiveAdapter) {
       this.armd = new ArmdOverlay((snap) => this.applySnapshot(snap));
     }
 
-    root.replaceChildren(this.header.root, this.layout, this.bom.root, ...(this.armd ? [this.armd.confirmRoot] : []));
-    this.stage = stage;
-    this.pipWrap = pipWrap;
+    // Left column: persistent slots so stateful nodes (diag, armd banner) are never re-parented.
+    this.missionSlot = el('div', { class: 'hud-slot' });
+    this.statusSlot = el('div', { class: 'hud-slot' });
+    this.resultSlot = el('div', { class: 'hud-slot' });
+    const leftCol = el('div', { class: 'hud-left' }, [
+      this.missionSlot,
+      this.armd ? this.armd.root : null,
+      this.statusSlot,
+      this.diag.root,
+      this.resultSlot,
+    ]);
+
+    // Params popover: built once; only its body is rebuilt, and never mid-drag.
+    this.paramsTitle = el('h3', { class: 'popover-title', id: 'params-popover-title' });
+    this.paramsCloseBtn = el('button', { type: 'button', class: 'icon-btn', 'data-testid': 'params-close-btn' }, ['✕']);
+    this.paramsCloseBtn.addEventListener('click', () => this.setParamsOpen(false, true));
+    this.paramsBody = el('div', { class: 'popover-body' });
+    this.paramsPopover = el('section', {
+      class: 'glass-card params-popover',
+      id: 'params-popover',
+      'data-testid': 'params-popover',
+      role: 'dialog',
+      'aria-labelledby': 'params-popover-title',
+      hidden: '',
+    }, [el('div', { class: 'popover-head' }, [this.paramsTitle, this.paramsCloseBtn]), this.paramsBody]);
+    this.paramsPopover.addEventListener('pointerdown', () => {
+      this.paramsPointerDown = true;
+    });
+    const release = () => {
+      if (!this.paramsPointerDown) return;
+      this.paramsPointerDown = false;
+      if (this.paramsDirty) window.setTimeout(() => this.renderParams(), 0);
+    };
+    window.addEventListener('pointerup', release);
+    window.addEventListener('pointercancel', release);
+
+    const pipWrap = el('div', { class: 'pip-anchor' }, [this.pip.root]);
+    this.dockBar = el('nav', { class: 'glass-dock dock-bar' });
+    this.hudLayer = el('div', { class: 'hud-layer' }, [
+      this.header.root,
+      el('div', { class: 'hud-mid' }, [leftCol, pipWrap, this.paramsPopover]),
+      el('div', { class: 'hud-bottom' }, [this.dockBar]),
+    ]);
+
+    // Close the popover on a press on the 3D canvas (orbit drags start there) or Escape.
+    this.stage.addEventListener('pointerdown', () => {
+      if (this.paramsOpen) this.setParamsOpen(false, false);
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || !this.paramsOpen || this.bom.isOpen()) return;
+      if (this.armd && !this.armd.confirmRoot.hidden) return;
+      e.preventDefault();
+      this.setParamsOpen(false, true);
+    });
+
+    root.replaceChildren(this.stage, this.hudLayer, this.bom.root, ...(this.armd ? [this.armd.confirmRoot] : []));
 
     onLangChange(() => {
       this.header.render();
@@ -126,7 +180,7 @@ class App {
 
   async start(): Promise<void> {
     this.viewport = new Viewport3D(this.stage);
-    this.stage.append(this.hud, this.pipWrap);
+    this.viewport.setBaseUrl(this.baseUrl);
     this.viewport.onPolicyFrame((f) => this.pip.paintFrame(f));
     this.renderHud();
     this.renderDock();
@@ -149,6 +203,7 @@ class App {
     const adapter = this.adapter;
     adapter.onGeomMetasUpdated?.((metas) => {
       if (adapter !== this.adapter) return;
+      this.pushViewportContext();
       this.viewport.rebuildScene(metas);
       void adapter.getSnapshot().then((s) => this.applySnapshot(s));
     });
@@ -222,6 +277,7 @@ class App {
       this.keepoutBoxes = this.extractKeepouts(bundle);
 
       const metas = await this.adapter.getGeomMetas();
+      this.pushViewportContext();
       this.viewport.rebuildScene(metas);
       await this.adapter.setConfig(this.config);
       this.applySnapshot(await this.adapter.getSnapshot());
@@ -251,6 +307,18 @@ class App {
       .filter((b) => Array.isArray(b.min) && Array.isArray(b.max) && b.min.length === 3 && b.max.length === 3);
   }
 
+  /** Robot / scene / effective tool for the 3D visuals; must precede every rebuildScene(). */
+  private pushViewportContext(): void {
+    if (!this.viewport) return;
+    const s = this.spec;
+    this.viewport.setContext({
+      robot: this.bundle?.robot ?? ('robot' in s ? s.robot : 'b601dm'),
+      sceneId: this.bundle?.scene_id ?? s.id,
+      // The worker hot-swaps to config.toolId on setConfig, so that is the tool carried in sim.
+      toolId: this.config.toolId,
+    });
+  }
+
   private availableTools(): string[] {
     const packs = this.bundle?.tool_packs ? Object.keys(this.bundle.tool_packs) : [];
     if (packs.length > 0) return packs;
@@ -262,6 +330,7 @@ class App {
   private onConfigChange(patch: Partial<JobRunConfig>, commit: boolean): void {
     this.config = { ...this.config, ...patch, programId: this.spec.id };
     const keys = Object.keys(patch) as Array<keyof JobRunConfig>;
+    if (keys.includes('toolId')) this.pushViewportContext();
     if (!commit) {
       // Slider drag: preview the ghost path without re-rendering the dock
       window.clearTimeout(this.commitTimer);
@@ -457,13 +526,53 @@ class App {
     recordFunnelEvent('bundle_export', { levelId: this.spec.id, toolId: this.config.toolId });
   }
 
-  private toggleDrawer(): void {
-    this.drawerExpanded = !this.drawerExpanded;
-    this.layout.classList.toggle('drawer-expanded', this.drawerExpanded);
-    this.drawerToggle.setAttribute('aria-expanded', String(this.drawerExpanded));
+  // ------------------------------------------------------------------ render
+
+  private setParamsOpen(open: boolean, returnFocus: boolean): void {
+    if (open === this.paramsOpen) return;
+    this.paramsOpen = open;
+    this.paramsPointerDown = false;
+    this.paramsPopover.hidden = !open;
+    const toggle = this.dockBar.querySelector<HTMLButtonElement>('[data-testid="params-toggle-btn"]');
+    toggle?.setAttribute('aria-expanded', String(open));
+    toggle?.classList.toggle('is-open', open);
+    if (open) {
+      this.renderParams(true);
+      this.paramsPopover.querySelector<HTMLElement>('input:not(:disabled), button:not(:disabled)')?.focus({ preventScroll: true });
+    } else if (returnFocus) {
+      toggle?.focus({ preventScroll: true });
+    }
   }
 
-  // ------------------------------------------------------------------ render
+  /**
+   * Rebuilds the controls inside the popover only when their inputs changed, never while a
+   * pointer is held inside it (slider drag), and restores focus / scroll afterwards.
+   */
+  private renderParams(force = false): void {
+    const s = this.spec;
+    const controls = isLevel(s) ? s.controls : ALL_CONTROLS;
+    const tools = this.availableTools();
+    const disabled = this.running || this.loading;
+    const key = JSON.stringify([s.id, this.config, controls, tools, disabled, getLang()]);
+    if (!force && key === this.paramsKey) return;
+    if (this.paramsPointerDown) {
+      this.paramsDirty = true;
+      return;
+    }
+    this.paramsDirty = false;
+    this.paramsKey = key;
+    const active = document.activeElement as HTMLElement | null;
+    const focusId = active && this.paramsBody.contains(active) ? active.getAttribute('data-testid') : null;
+    const scrollTop = this.paramsBody.scrollTop;
+    this.paramsTitle.textContent = t('parameters');
+    this.paramsCloseBtn.setAttribute('aria-label', t('paramsClose'));
+    this.paramsCloseBtn.title = t('paramsClose');
+    this.paramsBody.replaceChildren(
+      buildControls({ config: this.config, controls, availableTools: tools, disabled, onChange: (patch, commit) => this.onConfigChange(patch, commit) })
+    );
+    this.paramsBody.scrollTop = scrollTop;
+    if (focusId) this.paramsBody.querySelector<HTMLElement>(`[data-testid="${focusId}"]`)?.focus({ preventScroll: true });
+  }
 
   private renderHud(): void {
     const s = this.lastSnap;
@@ -471,35 +580,34 @@ class App {
     const stages = s?.task?.stages ?? {};
     const done = Object.keys(stages).filter((k) => stages[k]);
     const stage = s?.task?.current_stage ?? (this.running ? done[done.length - 1] : null) ?? t('hudIdle');
-    const pill = (label: string, value: string) =>
-      el('div', { class: 'hud-pill' }, [el('span', { class: 'hud-label' }, [label]), el('span', { class: 'hud-value mono' }, [value])]);
-    this.hud.replaceChildren(
-      pill(t('hudTcp'), `${fmt(tcp[0], 3)}, ${fmt(tcp[1], 3)}, ${fmt(tcp[2], 3)} m`),
+    const pill = (label: string, value: string, cls = '') =>
+      el('div', { class: `glass-pill tele ${cls}` }, [el('span', { class: 'tele-label' }, [label]), el('span', { class: 'tele-value mono' }, [value])]);
+    const r = this.result;
+    const slot = this.header.telemetrySlot;
+    slot.setAttribute('aria-label', t('hudAria'));
+    slot.replaceChildren(
+      pill(t('hudTcp'), `${fmt(tcp[0], 3)}, ${fmt(tcp[1], 3)}, ${fmt(tcp[2], 3)}`, 'tele-tcp'),
       pill(t('hudSimTime'), `${fmt(s?.simTimeS ?? 0, 2)} s`),
-      pill(t('hudStage'), stage),
-      ...(this.result && this.result.cycleTimeS > 0 ? [pill(t('kpiCycle'), fmt(this.result.cycleTimeS, 2))] : [])
+      pill(t('hudStage'), stage, 'tele-stage'),
+      ...(r && r.cycleTimeS > 0 ? [pill(t('hudCycleUph'), `${fmt(r.cycleTimeS, 2)} s · ${Math.round(3600 / r.cycleTimeS)}`)] : [])
     );
   }
 
   private renderBatchProgress(): void {
-    const node = this.dock.querySelector('.batch-progress-value');
+    const node = this.resultSlot.querySelector('.batch-progress-value');
     if (node) node.textContent = `${this.batchProgress}/${BATCH_RUNS}`;
-    const bar = this.dock.querySelector<HTMLElement>('.batch-bar-fill');
+    const bar = this.resultSlot.querySelector<HTMLElement>('.batch-bar-fill');
     if (bar) bar.style.width = `${(this.batchProgress / BATCH_RUNS) * 100}%`;
   }
 
-  private renderDock(): void {
-    const scrollTop = this.dock.scrollTop;
+  private renderNav(): void {
     const s = this.spec;
-    const busy = this.running || this.loading;
-    const nodes: Array<HTMLElement | null> = [];
-
     if (this.mode === 'campaign') {
-      nodes.push(
-        el('nav', { class: 'steps', 'aria-label': t('modeCampaign') }, LEVELS.map((lv) => {
+      this.header.navSlot.replaceChildren(
+        el('div', { class: 'glass-pill seg level-pills', role: 'group', 'aria-label': t('levelsAria') }, LEVELS.map((lv) => {
           const b = el('button', {
             type: 'button',
-            class: `step ${lv.id === s.id ? 'is-active' : ''} ${this.passed.has(lv.id) ? 'is-passed' : ''}`,
+            class: `seg-btn step ${lv.id === s.id ? 'is-active' : ''} ${this.passed.has(lv.id) ? 'is-passed' : ''}`,
             'data-testid': `level-step-${lv.index}`,
             'aria-current': String(lv.id === s.id),
             title: pick(lv.titleZh, lv.titleEn),
@@ -511,87 +619,132 @@ class App {
         }))
       );
     } else {
-      nodes.push(
-        el('div', { class: 'templates' }, [
-          el('h3', { class: 'card-title' }, [t('templates')]),
-          el('div', { class: 'template-grid' }, SANDBOX_TEMPLATES.map((tp) => {
-            const b = el('button', {
-              type: 'button',
-              class: `template-card ${tp.id === s.id ? 'is-active' : ''}`,
-              'data-testid': `template-card-${tp.id}`,
-              'aria-pressed': String(tp.id === s.id),
-            }, [
-              el('span', { class: 'template-name' }, [pick(tp.nameZh, tp.nameEn)]),
-              el('span', { class: 'template-robot mono' }, [tp.robot === 'so-arm101' ? 'SO-ARM101' : 'B601-DM']),
-            ]);
-            b.addEventListener('click', () => {
-              if (tp.id !== this.spec.id) void this.loadSpec(tp);
-            });
-            return b;
-          })),
-        ])
+      this.header.navSlot.replaceChildren(
+        el('div', { class: 'glass-pill seg template-pills', role: 'group', 'aria-label': t('templates') }, SANDBOX_TEMPLATES.map((tp) => {
+          const b = el('button', {
+            type: 'button',
+            class: `seg-btn template-card ${tp.id === s.id ? 'is-active' : ''}`,
+            'data-testid': `template-card-${tp.id}`,
+            'aria-pressed': String(tp.id === s.id),
+            title: pick(tp.nameZh, tp.nameEn),
+          }, [
+            el('span', { class: 'template-name' }, [pick(tp.nameZh, tp.nameEn)]),
+            el('span', { class: 'template-robot mono' }, [tp.robot === 'so-arm101' ? 'SO-101' : 'B601']),
+          ]);
+          b.addEventListener('click', () => {
+            if (tp.id !== this.spec.id) void this.loadSpec(tp);
+          });
+          return b;
+        }))
       );
     }
+  }
 
-    // Scenario card
-    if (isLevel(s)) {
-      nodes.push(
-        el('section', { class: 'card scenario' }, [
-          el('div', { class: 'scenario-kicker mono' }, [`LEVEL ${s.index} / ${LEVELS.length}`]),
-          el('h2', { class: 'scenario-title' }, [pick(s.titleZh, s.titleEn)]),
-          el('p', { class: 'scenario-sub' }, [pick(s.subtitleZh, s.subtitleEn)]),
-          el('div', { class: 'scenario-label' }, [t('scenario')]),
-          el('p', { class: 'scenario-body' }, [pick(s.industrialScenarioZh, s.industrialScenarioEn)]),
-        ])
-      );
-    } else {
-      nodes.push(
-        el('section', { class: 'card scenario' }, [
-          el('div', { class: 'scenario-kicker mono' }, [s.robot === 'so-arm101' ? 'SO-ARM101' : 'reBot B601-DM']),
-          el('h2', { class: 'scenario-title' }, [pick(s.nameZh, s.nameEn)]),
-          el('p', { class: 'scenario-body' }, [pick(s.descriptionZh, s.descriptionEn)]),
-        ])
-      );
+  private renderMission(): void {
+    const s = this.spec;
+    const kicker = isLevel(s) ? `LEVEL ${s.index} / ${LEVELS.length}` : s.robot === 'so-arm101' ? 'SO-ARM101' : 'reBot B601-DM';
+    const title = isLevel(s) ? pick(s.titleZh, s.titleEn) : pick(s.nameZh, s.nameEn);
+    const toggle = el('button', {
+      type: 'button',
+      class: 'icon-btn mission-toggle',
+      'data-testid': 'mission-toggle-btn',
+      'aria-expanded': String(!this.missionCollapsed),
+      'aria-label': this.missionCollapsed ? t('missionExpand') : t('missionCollapse'),
+      title: this.missionCollapsed ? t('missionExpand') : t('missionCollapse'),
+    }, [this.missionCollapsed ? '▾' : '▴']);
+    const flip = () => {
+      this.missionCollapsed = !this.missionCollapsed;
+      this.renderMission();
+      this.missionSlot.querySelector<HTMLElement>('.mission-toggle')?.focus({ preventScroll: true });
+    };
+    toggle.addEventListener('click', flip);
+
+    if (this.missionCollapsed) {
+      const chip = el('div', { class: 'glass-pill mission-chip' }, [
+        el('span', { class: 'mission-chip-kicker mono' }, [isLevel(s) ? `L${s.index}` : t('mission')]),
+        el('span', { class: 'mission-chip-title' }, [title]),
+        toggle,
+      ]);
+      this.missionSlot.replaceChildren(chip);
+      return;
     }
+    const body: HTMLElement[] = isLevel(s)
+      ? [
+          el('p', { class: 'mission-sub' }, [pick(s.subtitleZh, s.subtitleEn)]),
+          el('div', { class: 'mission-label' }, [t('scenario')]),
+          el('p', { class: 'mission-body' }, [pick(s.industrialScenarioZh, s.industrialScenarioEn)]),
+        ]
+      : [el('p', { class: 'mission-body' }, [pick(s.descriptionZh, s.descriptionEn)])];
+    this.missionSlot.replaceChildren(
+      el('section', { class: 'glass-card mission' }, [
+        el('div', { class: 'mission-head' }, [
+          el('div', { class: 'mission-kicker mono' }, [el('span', { class: 'brand-dot', 'aria-hidden': 'true' }), kicker]),
+          toggle,
+        ]),
+        el('h2', { class: 'mission-title' }, [title]),
+        ...body,
+      ])
+    );
+  }
 
-    if (this.armd) nodes.push(this.armd.root);
-    if (this.loading) nodes.push(el('div', { class: 'notice' }, [t('loading')]));
-    if (this.loadError) nodes.push(el('div', { class: 'notice notice-fail', role: 'alert' }, [this.loadError]));
-    nodes.push(this.diag.root);
+  private renderDock(): void {
+    const active = document.activeElement as HTMLElement | null;
+    const focusId = active && this.hudLayer.contains(active) && !this.paramsBody.contains(active) ? active.getAttribute('data-testid') : null;
 
-    // Results
+    const s = this.spec;
+    const busy = this.running || this.loading;
+
+    this.renderNav();
+    this.renderMission();
+
+    // Loading / load error
+    this.statusSlot.replaceChildren(
+      ...(this.loading ? [el('div', { class: 'glass-pill notice' }, [el('span', { class: 'spinner', 'aria-hidden': 'true' }), t('loading')])] : []),
+      ...(this.loadError ? [el('div', { class: 'glass-card notice-fail', role: 'alert' }, [this.loadError])] : [])
+    );
+
+    // Pass card / KPI card, batch card
+    const results: HTMLElement[] = [];
+    let nextOffered = false;
     if (this.result && this.result.success && !this.running) {
       const sum = this.summary();
       const safetyCls = sum.safetyMargin === 'Pass' ? 'kpi-pass' : sum.safetyMargin === 'Warn' ? 'kpi-warn' : 'kpi-fail';
-      const strip = el('section', { class: 'kpi-strip' }, [
-        el('div', { class: 'kpi' }, [el('span', { class: 'kpi-label' }, [t('kpiCycle')]), el('span', { class: 'kpi-value mono' }, [fmt(sum.cycleTimeS)])]),
-        el('div', { class: 'kpi' }, [el('span', { class: 'kpi-label' }, [t('kpiUph')]), el('span', { class: 'kpi-value mono' }, [String(sum.uph)])]),
-        el('div', { class: `kpi ${safetyCls}` }, [el('span', { class: 'kpi-label' }, [t('kpiSafety')]), el('span', { class: 'kpi-value mono' }, [sum.safetyMargin.toUpperCase()])]),
+      const card = el('section', { class: 'glass-card pass-card', 'data-testid': 'pass-card' }, [
+        el('div', { class: 'pass-row' }, [
+          el('span', { class: 'badge badge-pass mono' }, ['PASS']),
+          el('span', { class: 'pass-title' }, [isLevel(s) ? t('levelPassed') : t('passTitle')]),
+        ]),
+        el('div', { class: 'kpi-strip' }, [
+          el('div', { class: 'kpi' }, [el('span', { class: 'kpi-label' }, [t('kpiCycle')]), el('span', { class: 'kpi-value mono' }, [fmt(sum.cycleTimeS)])]),
+          el('div', { class: 'kpi' }, [el('span', { class: 'kpi-label' }, [t('kpiUph')]), el('span', { class: 'kpi-value mono' }, [String(sum.uph)])]),
+          el('div', { class: `kpi ${safetyCls}` }, [el('span', { class: 'kpi-label' }, [t('kpiSafety')]), el('span', { class: 'kpi-value mono' }, [sum.safetyMargin.toUpperCase()])]),
+        ]),
       ]);
-      nodes.push(strip);
       if (isLevel(s)) {
         const next = LEVELS.find((l) => l.index === s.index + 1);
-        const row = el('div', { class: 'pass-row' }, [el('span', { class: 'badge badge-pass mono' }, ['PASS']), el('span', {}, [t('levelPassed')])]);
         if (next) {
-          const nb = el('button', { type: 'button', class: 'btn btn-sm' }, [`${t('nextLevel')} → L${next.index}`]);
+          nextOffered = true;
+          const nb = el('button', { type: 'button', class: 'glass-btn btn-primary btn-block', 'data-testid': 'next-level-btn' }, [`${t('nextLevel')} → L${next.index}`]);
           nb.addEventListener('click', () => void this.loadSpec(next));
-          row.append(nb);
+          card.append(nb);
+        } else {
+          card.append(el('p', { class: 'pass-note' }, [t('allLevelsPassed')]));
         }
-        nodes.push(row);
       }
+      results.push(card);
     }
-
-    // Batch panel (sandbox)
-    if (!isLevel(s)) {
+    if (!isLevel(s) && (this.batch || this.running)) {
       const b = this.batch;
-      const batchCard = el('section', { class: 'card batch' }, [
+      const n = b ? b.runs : this.batchProgress;
+      results.push(
+        el('section', { class: 'glass-card batch', 'data-testid': 'batch-card' }, [
           el('div', { class: 'batch-head' }, [
-            el('span', { class: 'ctl-label' }, [t('batchProgress')]),
-            el('span', { class: 'batch-progress-value mono' }, [`${b ? b.runs : this.batchProgress}/${BATCH_RUNS}`]),
+            el('span', { class: 'card-title' }, [b ? t('batchSummary') : t('batchProgress')]),
+            el('span', { class: 'batch-progress-value mono' }, [`${n}/${BATCH_RUNS}`]),
           ]),
-          el('div', { class: 'batch-bar' }, [el('div', { class: 'batch-bar-fill', style: `width:${((b ? b.runs : this.batchProgress) / BATCH_RUNS) * 100}%` })]),
+          el('div', { class: 'batch-bar' }, [el('div', { class: 'batch-bar-fill', style: `width:${(n / BATCH_RUNS) * 100}%` })]),
           b
-            ? el('div', { class: 'batch-stats' }, [
+            ? el('div', { class: 'kpi-strip' }, [
                 el('div', { class: 'kpi' }, [el('span', { class: 'kpi-label' }, [t('batchPassed')]), el('span', { class: 'kpi-value mono' }, [`${b.passed}/${b.runs}`])]),
                 el('div', { class: 'kpi' }, [el('span', { class: 'kpi-label' }, [t('batchMeanCycle')]), el('span', { class: 'kpi-value mono' }, [`${fmt(b.meanCycleTimeS)} s`])]),
                 el('div', { class: 'kpi' }, [el('span', { class: 'kpi-label' }, [t('batchUph')]), el('span', { class: 'kpi-value mono' }, [String(b.uph)])]),
@@ -601,53 +754,53 @@ class App {
                 ]),
               ])
             : null,
-      ]);
-      batchCard.hidden = !(b || this.running);
-      nodes.push(batchCard);
+        ])
+      );
     }
+    this.resultSlot.replaceChildren(...results);
 
-    nodes.push(
-      buildControls({
-        config: this.config,
-        controls: isLevel(s) ? s.controls : ALL_CONTROLS,
-        availableTools: this.availableTools(),
-        disabled: busy,
-        onChange: (patch, commit) => this.onConfigChange(patch, commit),
-      })
-    );
-
-    // Actions
-    const btn = (testid: string, label: string, cls: string, onClick: () => void, disabled: boolean, hidden = false) => {
-      const b = el('button', { type: 'button', class: `btn ${cls}`, 'data-testid': testid }, [label]);
+    // Bottom dock
+    const btn = (testid: string, icon: string, label: string, cls: string, onClick: () => void, disabled: boolean, hidden = false) => {
+      const b = el('button', { type: 'button', class: `glass-btn ${cls}`, 'data-testid': testid, 'aria-label': label, title: label }, [
+        el('span', { class: 'ico', 'aria-hidden': 'true' }, [icon]),
+        el('span', { class: 'lbl' }, [label]),
+      ]);
       b.disabled = disabled;
       b.hidden = hidden;
       b.addEventListener('click', onClick);
       return b;
     };
     const ready = this.reportReady();
-    nodes.push(
-      el('section', { class: 'actions' }, [
-        el('div', { class: 'action-row' }, [
-          btn('apply-recommended-btn', t('applyRecommended'), 'btn-ghost', () => this.applyRecommended(), busy),
-        ]),
-        el('div', { class: 'action-row' }, [
-          btn('run-cycle-btn', this.running ? t('running') : t('runCycle'), 'btn-primary', () => this.track(this.runCycle()), busy || !!this.loadError),
-          btn('stop-btn', t('stop'), 'btn-danger-ghost', () => void this.stop(), !this.running),
-          btn('reset-btn', t('reset'), 'btn-ghost', () => void this.reset(), this.loading),
-        ]),
-        el('div', { class: 'action-row' }, [
-          btn('run-batch-btn', t('runBatch'), '', () => this.track(this.runBatch()), busy || !!this.loadError || !this.adapter.runBatch, isLevel(s)),
-        ]),
-        el('div', { class: 'action-row' }, [
-          btn('open-bom-btn', t('openBom'), '', () => this.openBom(), !ready),
-          btn('export-zip-btn', t('exportZip'), 'btn-accent', () => this.exportZip(), !ready),
-        ]),
-      ])
+    const runLabel = this.running ? t('running') : nextOffered ? t('runAgain') : t('runCycle');
+    const toolKey = ({ default: 'toolDefault', wide_cup_gripper: 'toolWide', suction: 'toolSuction', screwdriver: 'toolScrewdriver' } as const)[
+      this.config.toolId as 'default'
+    ];
+    const paramsBtn = btn('params-toggle-btn', '⚙', t('paramsToggle'), `btn-params ${this.paramsOpen ? 'is-open' : ''}`, () => this.setParamsOpen(!this.paramsOpen, false), false);
+    paramsBtn.setAttribute('aria-expanded', String(this.paramsOpen));
+    paramsBtn.setAttribute('aria-controls', 'params-popover');
+    paramsBtn.append(
+      el('span', { class: 'params-badge mono' }, [`${toolKey ? t(toolKey) : this.config.toolId} · ${fmt(this.config.speedScale ?? 0.3, 2)}×`])
+    );
+    this.dockBar.setAttribute('aria-label', t('dockAria'));
+    this.dockBar.replaceChildren(
+      btn('run-cycle-btn', this.running ? '◌' : '▶', runLabel, nextOffered ? 'btn-run' : 'btn-primary btn-run', () => this.track(this.runCycle()), busy || !!this.loadError),
+      btn('stop-btn', '■', t('stop'), 'btn-danger-ghost btn-icon-sm', () => void this.stop(), !this.running),
+      btn('reset-btn', '↺', t('reset'), 'btn-icon-sm', () => void this.reset(), this.loading),
+      btn('apply-recommended-btn', '⚡', t('applyRecommended'), 'btn-apply', () => this.applyRecommended(), busy),
+      paramsBtn,
+      btn('run-batch-btn', '⧉', t('runBatch'), 'btn-batch', () => this.track(this.runBatch()), busy || !!this.loadError || !this.adapter.runBatch, isLevel(s)),
+      btn('open-bom-btn', '¥', t('openBom'), 'btn-report', () => this.openBom(), !ready, !ready),
+      btn('export-zip-btn', '⇩', t('exportZip'), 'btn-report btn-accent', () => this.exportZip(), !ready, !ready)
     );
 
-    this.dock.replaceChildren(...nodes.filter((n): n is HTMLElement => n !== null));
-    this.dock.scrollTop = scrollTop;
+    this.renderParams();
     this.renderHud();
+
+    // Restore focus if the focused HUD control was replaced by this render
+    if (focusId && active && !active.isConnected) {
+      const target = this.hudLayer.querySelector<HTMLElement>(`[data-testid="${focusId}"]`);
+      if (target && !(target as HTMLButtonElement).disabled && !target.hidden) target.focus({ preventScroll: true });
+    }
   }
 }
 
