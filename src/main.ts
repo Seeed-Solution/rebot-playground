@@ -1101,6 +1101,7 @@ class App {
   ): Promise<void> {
     if (this.running) await this.stop();
     if (this.runPromise) await this.runPromise.catch(() => {});
+    const prevArmdSnapshot = this.isArmd && this.bundle ? this.captureWorkspaceSnapshot() : null;
     this.spec = spec;
     this.sandboxActiveBlockIndex = null;
     this.sandboxFailedBlockId = null;
@@ -1186,7 +1187,30 @@ class App {
       }
       if (isLevel(spec)) recordFunnelEvent('level_start', { levelId: spec.id, toolId: this.config.toolId });
     } catch (err) {
-      if (token === this.loadToken) this.loadError = `${t('loadFailed')}: ${(err as Error)?.message ?? err}`;
+      if (token === this.loadToken) {
+        if (prevArmdSnapshot && this.bundle === prevArmdSnapshot.bundle) {
+          const prevMode: AppMode = isLevel(prevArmdSnapshot.spec) ? 'campaign' : 'sandbox';
+          this.mode = prevMode;
+          this.header.setMode(prevMode);
+          this.spec = prevArmdSnapshot.spec;
+          this.config = prevArmdSnapshot.config;
+          this.sandboxScene = prevArmdSnapshot.sandboxScene;
+          this.sandboxBlocks = prevArmdSnapshot.sandboxBlocks;
+          this.sandboxExpandedBlockId = prevArmdSnapshot.sandboxExpandedBlockId;
+          this.customSandboxAsset = prevArmdSnapshot.customSandboxAsset;
+          this.sandboxPassedKey = prevArmdSnapshot.sandboxPassedKey;
+          this.result = prevArmdSnapshot.result;
+          this.batch = prevArmdSnapshot.batch;
+          this.batchProgress = prevArmdSnapshot.batchProgress;
+          this.batchTotalRuns = prevArmdSnapshot.batchTotalRuns;
+          this.batchNgSampledCount = prevArmdSnapshot.batchNgSampledCount;
+          this.baseKeepoutBoxes = prevArmdSnapshot.baseKeepoutBoxes;
+          this.keepoutBoxes = prevArmdSnapshot.keepoutBoxes;
+          this.hudLeft.classList.toggle('is-sandbox', !isLevel(prevArmdSnapshot.spec));
+          this.pushViewportContext();
+        }
+        this.loadError = `${t('loadFailed')}: ${(err as Error)?.message ?? err}`;
+      }
     } finally {
       if (token === this.loadToken) {
         this.loading = false;

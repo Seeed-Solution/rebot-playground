@@ -1241,15 +1241,15 @@ export function validateSandboxPatch(
   }
 
   if (rawPatch.speedScale !== undefined) {
-    if (!isFiniteInRange(rawPatch.speedScale, 0.05, 1.0)) {
-      return failInvalid('speedScale must be a finite number between 0.05 and 1.0.');
+    if (!isFiniteInRange(rawPatch.speedScale, 0.1, 1.0)) {
+      return failInvalid('speedScale must be a finite number between 0.1 and 1.0.');
     }
     out.speedScale = rawPatch.speedScale;
   }
 
   if (rawPatch.linearSpeedMps !== undefined) {
-    if (!isFiniteInRange(rawPatch.linearSpeedMps, 0.01, 0.25)) {
-      return failInvalid('linearSpeedMps must be a finite number between 0.01 and 0.25.');
+    if (!isFiniteInRange(rawPatch.linearSpeedMps, 0.005, 0.15)) {
+      return failInvalid('linearSpeedMps must be a finite number between 0.005 and 0.15.');
     }
     out.linearSpeedMps = rawPatch.linearSpeedMps;
   }

@@ -52,6 +52,11 @@ export class ArmdLiveAdapter implements SimAdapter {
   private currentBundle: BundleFile | null = null;
   private confirmedBundle: BundleFile | null = null;
   private remoteBundleNeedsSync = false;
+  private follower: string | null = null;
+  private safetyDescribeFetched = false;
+  private endpointGeneration = 0;
+  private keepoutRevision: number | null = null;
+  private posesRevision: number | null = null;
   private latestSnapshot: SimSnapshot | null = null;
 
   private pendingLease = new Map<number, { resolve: (val: any) => void; reject: (err: any) => void }>();
@@ -82,6 +87,34 @@ export class ArmdLiveAdapter implements SimAdapter {
     return this.confirmedBundle;
   }
 
+  public getCurrentBundle(): BundleFile | null {
+    return this.currentBundle;
+  }
+
+  public getFollower(): string | null {
+    return this.follower;
+  }
+
+  public getKeepoutRevision(): number | null {
+    return this.keepoutRevision;
+  }
+
+  public getPosesRevision(): number | null {
+    return this.posesRevision;
+  }
+
+  private parseRevision(value: unknown): number | null {
+    return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null;
+  }
+
+  private extractFollower(safetyData: any): string | null {
+    const raw = safetyData?.device?.follower;
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      return raw.trim();
+    }
+    return null;
+  }
+
   public configureEndpoint(apiBaseUrl: string): void {
     const trimmed = apiBaseUrl.trim();
     if (!trimmed) return;
@@ -100,8 +133,14 @@ export class ArmdLiveAdapter implements SimAdapter {
     this.leaseHolder = null;
     this.leaseBusy = false;
     this.connected = false;
+    this.currentBundle = null;
     this.confirmedBundle = null;
     this.remoteBundleNeedsSync = false;
+    this.follower = null;
+    this.safetyDescribeFetched = false;
+    this.endpointGeneration += 1;
+    this.keepoutRevision = null;
+    this.posesRevision = null;
     this.apiBaseUrl = normalized;
     try {
       const u = new URL(this.apiBaseUrl);
@@ -159,19 +198,39 @@ export class ArmdLiveAdapter implements SimAdapter {
 
   public async init(baseUrl: string, options?: { apiBaseUrl?: string }): Promise<void> {
     this.setupUrls(baseUrl, options);
+    this.endpointGeneration += 1;
+    const gen = this.endpointGeneration;
+    this.currentBundle = null;
+    this.confirmedBundle = null;
+    this.remoteBundleNeedsSync = false;
+    this.follower = null;
+    this.safetyDescribeFetched = false;
+    this.keepoutRevision = null;
+    this.posesRevision = null;
     // Check connection via safety description
     try {
       const url = this.resolveApiUrl('api/v1/safety/describe');
       const res = await fetch(this.toFetchUrl(url));
+      if (gen !== this.endpointGeneration) return;
       if (res.ok) {
         this.connected = true;
+        const safetyData =
+          typeof (res as any).json === 'function' ? await res.json().catch(() => null) : null;
+        if (gen !== this.endpointGeneration) return;
+        this.follower = this.extractFollower(safetyData);
+        this.safetyDescribeFetched = true;
         this.initWs();
       } else {
         this.connected = false;
+        this.follower = null;
+        this.safetyDescribeFetched = false;
       }
     } catch (_) {
+      if (gen !== this.endpointGeneration) return;
       // Offline / unstarted live backend
       this.connected = false;
+      this.follower = null;
+      this.safetyDescribeFetched = false;
     }
   }
 
@@ -348,13 +407,7 @@ export class ArmdLiveAdapter implements SimAdapter {
             const { resolve, reject } = this.pendingCommands.get(reqId)!;
             this.pendingCommands.delete(reqId);
             if (data.ok === false) {
-              const errCode =
-                data.error === 'controller_busy' || data.error === 'preemption_cooldown'
-                  ? 'LEASE_BUSY'
-                  : (data.code || data.error || data.message || 'COMMAND_REJECTED');
-              const err = new Error(data.message || errCode);
-              (err as any).code = errCode;
-              reject(err);
+              reject(this.buildWsCommandError(data));
             } else {
               resolve(data);
             }
@@ -367,10 +420,7 @@ export class ArmdLiveAdapter implements SimAdapter {
           if (reqId && this.pendingCommands.has(reqId)) {
             const { reject } = this.pendingCommands.get(reqId)!;
             this.pendingCommands.delete(reqId);
-            const errCode = data.code || data.error || data.message || 'COMMAND_REJECTED';
-            const err = new Error(data.message || errCode);
-            (err as any).code = errCode;
-            reject(err);
+            reject(this.buildWsCommandError(data));
           }
           return;
         }
@@ -513,6 +563,23 @@ export class ArmdLiveAdapter implements SimAdapter {
     this.generation = 0;
   }
 
+  private buildWsCommandError(data: any): Error {
+    const errCode =
+      data?.error === 'controller_busy' || data?.error === 'preemption_cooldown'
+        ? 'LEASE_BUSY'
+        : (data?.code || data?.error || data?.message || 'COMMAND_REJECTED');
+    const err = new Error(data?.message || errCode);
+    (err as any).code = errCode;
+    if (typeof data?.status === 'number') {
+      (err as any).status = data.status;
+    }
+    const curRev = this.parseRevision(data?.current_revision);
+    if (curRev !== null) {
+      (err as any).current_revision = curRev;
+    }
+    return err;
+  }
+
   public async sendCommand(path: string, body: any): Promise<any> {
     await this.ensureWsConnected();
 
@@ -559,13 +626,7 @@ export class ArmdLiveAdapter implements SimAdapter {
     });
 
     if (ack && ack.ok === false) {
-      const errCode =
-        ack.error === 'controller_busy' || ack.error === 'preemption_cooldown'
-          ? 'LEASE_BUSY'
-          : (ack.code || ack.error || ack.message || 'COMMAND_REJECTED');
-      const err = new Error(ack.message || errCode);
-      (err as any).code = errCode;
-      throw err;
+      throw this.buildWsCommandError(ack);
     }
 
     const actionId = ack.action_id;
@@ -596,35 +657,77 @@ export class ArmdLiveAdapter implements SimAdapter {
 
   public async loadBundle(
     bundle: BundleFile,
-    _seed?: number,
+    seed?: number,
     opts?: { skipRemoteActivate?: boolean }
   ): Promise<void> {
-    this.currentBundle = bundle;
     if (opts?.skipRemoteActivate) {
+      this.currentBundle = bundle;
       this.remoteBundleNeedsSync = true;
       return;
     }
+
+    const gen = this.endpointGeneration;
+    if (!this.safetyDescribeFetched && !this.isMixedContentBlocked()) {
+      const descRes = await this.fetchJsonSafe('api/v1/safety/describe');
+      if (gen !== this.endpointGeneration) {
+        const err: any = new Error('Endpoint changed during safety probe');
+        err.code = 'ENDPOINT_CHANGED';
+        throw err;
+      }
+      if (descRes.ok) {
+        this.follower = this.extractFollower(descRes.data);
+        this.safetyDescribeFetched = true;
+      } else {
+        this.follower = null;
+        this.safetyDescribeFetched = false;
+      }
+    }
+
+    // Real arm or unknown follower: local preview only, 0 remote write requests.
+    // Keep remoteBundleNeedsSync=true so runCycle/runSandboxBlocksLive must verify remote state first.
+    if (this.follower !== 'sim') {
+      this.currentBundle = bundle;
+      this.remoteBundleNeedsSync = true;
+      return;
+    }
+
     const url = this.resolveApiUrl('api/v1/sandbox/activate');
-    const body = {
-      mode: 'armd',
+    const body: Record<string, unknown> = {
+      mode: 'sim',
       scene: bundle.scene_id,
       tool: bundle.tool_id,
     };
-    try {
-      const res = await fetch(this.toFetchUrl(url), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      if (res.ok) {
-        this.confirmedBundle = bundle;
-        this.remoteBundleNeedsSync = false;
-      } else {
-        this.remoteBundleNeedsSync = true;
-      }
-    } catch (_) {
-      this.remoteBundleNeedsSync = true;
+    if (typeof seed === 'number' && Number.isFinite(seed)) {
+      body.seed = seed;
     }
+
+    const res = await fetch(this.toFetchUrl(url), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (gen !== this.endpointGeneration) {
+      const err: any = new Error('Endpoint changed during sandbox activate');
+      err.code = 'ENDPOINT_CHANGED';
+      throw err;
+    }
+    if (!res.ok) {
+      const errData =
+        typeof (res as any).json === 'function' ? await res.json().catch(() => null) : null;
+      if (gen !== this.endpointGeneration) {
+        const err: any = new Error('Endpoint changed during sandbox activate');
+        err.code = 'ENDPOINT_CHANGED';
+        throw err;
+      }
+      const detail = errData?.error || errData?.message || res.statusText || `HTTP ${res.status}`;
+      const err = new Error(`Failed to activate sim sandbox (${res.status}): ${detail}`);
+      (err as any).code = errData?.code || 'CONNECTION';
+      throw err;
+    }
+
+    this.currentBundle = bundle;
+    this.confirmedBundle = bundle;
+    this.remoteBundleNeedsSync = false;
   }
 
   public async reset(_seed?: number): Promise<void> {
@@ -655,8 +758,108 @@ export class ArmdLiveAdapter implements SimAdapter {
     }
   }
 
+  private verifyRemoteBundleSyncState(
+    stateRes: { ok: boolean; status: number; data: any } | null,
+    expectedTool?: string,
+    expectedEndpointGen?: number
+  ): EpisodeRunResult | null {
+    if (expectedEndpointGen !== undefined && expectedEndpointGen !== this.endpointGeneration) {
+      return {
+        success: false,
+        code: 'ENDPOINT_CHANGED' as any,
+        message: 'Endpoint changed during sandbox state verification.',
+        cycleTimeS: 0,
+        simTimeS: 0,
+        stagesCompleted: {},
+        collisionOccurred: false,
+        torqueHoldOccurred: false,
+        finalIo: {},
+      };
+    }
+    if (!this.remoteBundleNeedsSync || !this.currentBundle) return null;
+    const st =
+      stateRes?.ok &&
+      stateRes.data &&
+      typeof stateRes.data === 'object' &&
+      !Array.isArray(stateRes.data)
+        ? stateRes.data
+        : null;
+    const wantedTool =
+      typeof expectedTool === 'string' && expectedTool.trim().length > 0
+        ? expectedTool.trim()
+        : typeof this.currentBundle.tool_id === 'string' && this.currentBundle.tool_id.trim().length > 0
+          ? this.currentBundle.tool_id.trim()
+          : '';
+    const activeTool =
+      typeof st?.active_tool === 'string' && st.active_tool.trim().length > 0
+        ? st.active_tool.trim()
+        : null;
+    const toolMatches = Boolean(wantedTool) && activeTool !== null && activeTool === wantedTool;
+    if (!st || st.active_scene !== this.currentBundle.scene_id || !toolMatches) {
+      return {
+        success: false,
+        code: 'PLAN_STALE',
+        message: st
+          ? st.active_scene !== this.currentBundle.scene_id
+            ? `Active armd scene '${String(st.active_scene ?? 'none')}' does not match loaded bundle '${this.currentBundle.scene_id}'.`
+            : `Active armd tool '${String(st.active_tool ?? 'none')}' does not match configured tool '${wantedTool || 'none'}'.`
+          : 'Unable to confirm active armd sandbox scene/tool before execution.',
+        cycleTimeS: 0,
+        simTimeS: 0,
+        stagesCompleted: {},
+        collisionOccurred: false,
+        torqueHoldOccurred: false,
+        finalIo: {},
+      };
+    }
+    this.remoteBundleNeedsSync = false;
+    this.confirmedBundle = this.currentBundle;
+    return null;
+  }
+
+  private assertEndpointGeneration(gen: number, phase = 'operation'): void {
+    if (gen !== this.endpointGeneration) {
+      const err: any = new Error(`Endpoint changed during ${phase}.`);
+      err.code = 'ENDPOINT_CHANGED';
+      throw err;
+    }
+  }
+
+  private endpointChangedRunResult(phase = 'operation'): EpisodeRunResult {
+    return {
+      success: false,
+      code: 'ENDPOINT_CHANGED' as any,
+      message: `Endpoint changed during ${phase}.`,
+      cycleTimeS: 0,
+      simTimeS: 0,
+      stagesCompleted: {},
+      collisionOccurred: false,
+      torqueHoldOccurred: false,
+      finalIo: {},
+    };
+  }
+
+  private wrapKeepoutSyncError(syncErr: any): Error {
+    const err: any = new Error(
+      `Failed to install keepout boxes before motion: ${syncErr?.message || String(syncErr)}`
+    );
+    err.code =
+      syncErr?.code === 'LEASE_BUSY' ||
+      syncErr?.code === 'CONNECTION' ||
+      syncErr?.code === 'TIMEOUT' ||
+      syncErr?.code === 'POLICY_REVISION_MISMATCH' ||
+      syncErr?.code === 'ENDPOINT_CHANGED'
+        ? syncErr.code
+        : 'KEEPOUT_SYNC_FAILED';
+    if (typeof syncErr?.current_revision === 'number') {
+      err.current_revision = syncErr.current_revision;
+    }
+    return err;
+  }
+
   public async runCycle(onProgress?: (snapshot: SimSnapshot) => void): Promise<EpisodeRunResult> {
     const startTime = Date.now();
+    const epGen = this.endpointGeneration;
     const stagesCompleted: Record<string, boolean> = {};
     let finalIo: Record<string, any> = {};
 
@@ -667,37 +870,13 @@ export class ArmdLiveAdapter implements SimAdapter {
     let cachedStateRes: { ok: boolean; status: number; data: any } | null = null;
     if ((this.remoteBundleNeedsSync && this.currentBundle) || requiredIo.length > 0) {
       cachedStateRes = await this.fetchJsonSafe('api/v1/sandbox/state');
+      if (epGen !== this.endpointGeneration) {
+        return this.endpointChangedRunResult('sandbox state verification');
+      }
     }
 
-    if (this.remoteBundleNeedsSync && this.currentBundle) {
-      const st =
-        cachedStateRes?.ok &&
-        cachedStateRes.data &&
-        typeof cachedStateRes.data === 'object' &&
-        !Array.isArray(cachedStateRes.data)
-          ? cachedStateRes.data
-          : null;
-      const expectedTool = this.currentConfig?.toolId;
-      const toolMatches =
-        !st?.mode || st.mode === 'none' || !expectedTool || st.active_tool === expectedTool;
-      if (!st || st.active_scene !== this.currentBundle.scene_id || !toolMatches) {
-        return {
-          success: false,
-          code: 'PLAN_STALE',
-          message: st
-            ? `Active armd scene '${String(st.active_scene ?? 'none')}' does not match loaded bundle '${this.currentBundle.scene_id}'.`
-            : 'Unable to confirm active armd sandbox scene after skipped remote activate.',
-          cycleTimeS: 0,
-          simTimeS: 0,
-          stagesCompleted: {},
-          collisionOccurred: false,
-          torqueHoldOccurred: false,
-          finalIo: {},
-        };
-      }
-      this.remoteBundleNeedsSync = false;
-      this.confirmedBundle = this.currentBundle;
-    }
+    const staleErr = this.verifyRemoteBundleSyncState(cachedStateRes, this.currentConfig?.toolId, epGen);
+    if (staleErr) return staleErr;
 
     if (requiredIo.length > 0) {
       const modeNow =
@@ -726,6 +905,9 @@ export class ArmdLiveAdapter implements SimAdapter {
       try {
         controlRes = await this.acquireLease(false);
       } catch (err: any) {
+        if (epGen !== this.endpointGeneration) {
+          return this.endpointChangedRunResult('lease acquisition');
+        }
         return {
           success: false,
           code: 'CONNECTION',
@@ -737,6 +919,9 @@ export class ArmdLiveAdapter implements SimAdapter {
           torqueHoldOccurred: false,
           finalIo: {},
         };
+      }
+      if (epGen !== this.endpointGeneration) {
+        return this.endpointChangedRunResult('lease acquisition');
       }
 
       if (!controlRes.ok) {
@@ -790,25 +975,19 @@ export class ArmdLiveAdapter implements SimAdapter {
             );
           }
         } catch (syncErr: any) {
-          const err: any = new Error(
-            `Failed to install keepout boxes before motion: ${syncErr?.message || String(syncErr)}`
-          );
-          err.code =
-            syncErr?.code === 'LEASE_BUSY' ||
-            syncErr?.code === 'CONNECTION' ||
-            syncErr?.code === 'TIMEOUT'
-              ? syncErr.code
-              : 'KEEPOUT_SYNC_FAILED';
-          throw err;
+          throw this.wrapKeepoutSyncError(syncErr);
         }
       }
 
+      this.assertEndpointGeneration(epGen, 'runCycle');
       // 3. Enable torque
       await this.sendCommand('/api/v1/torque', { enable: true });
+      this.assertEndpointGeneration(epGen, 'runCycle');
       stagesCompleted.torque_enabled = true;
 
       // 3. Move home
       await this.sendCommand('/api/v1/motion/home', {});
+      this.assertEndpointGeneration(epGen, 'runCycle');
       stagesCompleted.home = true;
 
       const snap0 = await this.getSnapshot();
@@ -1098,7 +1277,7 @@ export class ArmdLiveAdapter implements SimAdapter {
         }
       }
 
-      return {
+      const failRes: EpisodeRunResult = {
         success: false,
         code,
         message: rawMsg,
@@ -1109,12 +1288,18 @@ export class ArmdLiveAdapter implements SimAdapter {
         torqueHoldOccurred: code === 'TORQUE_HOLD',
         finalIo,
       };
+      if (typeof err?.current_revision === 'number') {
+        (failRes as any).current_revision = err.current_revision;
+      }
+      return failRes;
     } finally {
-      if (this.generation > 0) {
+      if (epGen === this.endpointGeneration && this.generation > 0) {
         await this.releaseLease().catch(() => {});
       }
-      this.leaseHolder = null;
-      this.stopHeartbeat();
+      if (epGen === this.endpointGeneration) {
+        this.leaseHolder = null;
+        this.stopHeartbeat();
+      }
     }
   }
 
@@ -1190,6 +1375,7 @@ export class ArmdLiveAdapter implements SimAdapter {
       };
     }
 
+    const gen = this.endpointGeneration;
     const [schemaRes, safetyRes, posesRes, keepoutRes, obsRes] = await Promise.all([
       this.fetchJsonSafe('api/v1/observation/schema'),
       this.fetchJsonSafe('api/v1/safety/describe'),
@@ -1198,11 +1384,24 @@ export class ArmdLiveAdapter implements SimAdapter {
       this.fetchJsonSafe('api/v1/observation'),
     ]);
 
+    if (gen !== this.endpointGeneration) {
+      return {
+        reachable: false,
+        apiBaseUrl: this.apiBaseUrl,
+        error: 'ENDPOINT_CHANGED',
+        capabilities: {},
+        poses: [],
+        keepoutCount: 0,
+      };
+    }
+
     const reachable = schemaRes.ok || safetyRes.ok || obsRes.ok;
     if (!reachable) {
       const errMsg =
         schemaRes.data?.error || safetyRes.data?.error || obsRes.data?.error || 'CONNECTION';
       this.connected = false;
+      this.follower = null;
+      this.safetyDescribeFetched = false;
       return {
         reachable: false,
         apiBaseUrl: this.apiBaseUrl,
@@ -1221,6 +1420,17 @@ export class ArmdLiveAdapter implements SimAdapter {
 
     const schema = schemaRes.ok ? schemaRes.data : {};
     const safetyRaw = safetyRes.ok ? safetyRes.data : null;
+    if (safetyRes.ok) {
+      this.follower = this.extractFollower(safetyRaw);
+      this.safetyDescribeFetched = true;
+    } else {
+      this.follower = null;
+      this.safetyDescribeFetched = false;
+    }
+    if (posesRes.ok) {
+      const posesRev = this.parseRevision(posesRes.data?.revision);
+      if (posesRev !== null) this.posesRevision = posesRev;
+    }
     const rawPoses = posesRes.ok
       ? Array.isArray(posesRes.data)
         ? posesRes.data
@@ -1233,6 +1443,10 @@ export class ArmdLiveAdapter implements SimAdapter {
         ...(Array.isArray(p.positions) ? { positions: p.positions.map(Number) } : {}),
       }));
 
+    if (keepoutRes.ok) {
+      const keepoutRev = this.parseRevision(keepoutRes.data?.revision);
+      if (keepoutRev !== null) this.keepoutRevision = keepoutRev;
+    }
     const keepoutBoxes = keepoutRes.ok
       ? Array.isArray(keepoutRes.data)
         ? keepoutRes.data
@@ -1270,8 +1484,13 @@ export class ArmdLiveAdapter implements SimAdapter {
   }
 
   public async listPoses(): Promise<Array<{ name: string; positions?: number[] }>> {
+    const gen = this.endpointGeneration;
     const res = await this.fetchJsonSafe('api/v1/poses');
     if (!res.ok) return [];
+    if (gen === this.endpointGeneration) {
+      const posesRev = this.parseRevision(res.data?.revision);
+      if (posesRev !== null) this.posesRevision = posesRev;
+    }
     const raw = Array.isArray(res.data) ? res.data : res.data?.poses ?? [];
     return raw
       .filter((p: any) => p && typeof p.name === 'string')
@@ -1501,6 +1720,81 @@ export class ArmdLiveAdapter implements SimAdapter {
     }
   }
 
+  private async sendRevisionedWrite(opts: {
+    wsPath: '/api/v1/workspace/keepout' | '/api/v1/poses/save';
+    getPath: 'api/v1/workspace/keepout' | 'api/v1/poses';
+    label: string;
+    body: Record<string, any>;
+    getRevision: () => number | null;
+    setRevision: (rev: number | null) => void;
+  }): Promise<any> {
+    const gen = this.endpointGeneration;
+    if (opts.getRevision() === null) {
+      const preRes = await this.fetchJsonSafe(opts.getPath);
+      this.assertEndpointGeneration(gen, `${opts.label.toLowerCase()} revision read`);
+      if (!preRes.ok) {
+        const err: any = new Error(
+          `Failed to observe current ${opts.label.toLowerCase()} revision (${preRes.status ? `HTTP ${preRes.status}` : preRes.data?.error || 'CONNECTION'}) before write.`
+        );
+        err.code = preRes.status && preRes.status < 500 ? 'INVALID_COMMAND' : 'CONNECTION';
+        throw err;
+      }
+      const rev = this.parseRevision(preRes.data?.revision);
+      if (rev === null) {
+        const err: any = new Error(
+          `Missing valid ${opts.label.toLowerCase()} revision from ${opts.getPath}; refusing unrevisioned write.`
+        );
+        err.code = 'INVALID_COMMAND';
+        throw err;
+      }
+      opts.setRevision(rev);
+    }
+
+    const expected = opts.getRevision();
+    if (expected === null) {
+      const err: any = new Error(`Missing ${opts.label.toLowerCase()} revision; refusing unrevisioned write.`);
+      err.code = 'INVALID_COMMAND';
+      throw err;
+    }
+
+    await this.requireLease(false);
+    this.assertEndpointGeneration(gen, `${opts.label.toLowerCase()} lease acquisition`);
+    const payload = { ...opts.body, expected_revision: expected };
+
+    try {
+      const ack = await this.sendCommand(opts.wsPath, payload);
+      this.assertEndpointGeneration(gen, `${opts.label.toLowerCase()} write`);
+      const nextRev = this.parseRevision(ack?.revision);
+      opts.setRevision(nextRev);
+      return ack;
+    } catch (err: any) {
+      if (err?.code === 'ENDPOINT_CHANGED' || gen !== this.endpointGeneration) {
+        if (err?.code === 'ENDPOINT_CHANGED') throw err;
+        this.assertEndpointGeneration(gen, `${opts.label.toLowerCase()} write`);
+      }
+      if (err?.code === 'POLICY_REVISION_MISMATCH') {
+        let currentRev = this.parseRevision(err?.current_revision);
+        if (currentRev === null) {
+          const latestRes = await this.fetchJsonSafe(opts.getPath);
+          this.assertEndpointGeneration(gen, `${opts.label.toLowerCase()} conflict refresh`);
+          currentRev = latestRes.ok ? this.parseRevision(latestRes.data?.revision) : null;
+        }
+        this.assertEndpointGeneration(gen, `${opts.label.toLowerCase()} conflict refresh`);
+        opts.setRevision(currentRev);
+        const revText = currentRev !== null ? ` (current_revision=${currentRev})` : '';
+        const mismatchErr = new Error(
+          `${opts.label} revision conflict${revText}: ${err?.message || 'POLICY_REVISION_MISMATCH'}. Reload state and retry.`
+        );
+        (mismatchErr as any).code = 'POLICY_REVISION_MISMATCH';
+        if (currentRev !== null) {
+          (mismatchErr as any).current_revision = currentRev;
+        }
+        throw mismatchErr;
+      }
+      throw err;
+    }
+  }
+
   public async savePose(name: string, positions?: number[]): Promise<any> {
     const clean = String(name ?? '').trim();
     if (!POSE_NAME_RE.test(clean)) {
@@ -1508,12 +1802,20 @@ export class ArmdLiveAdapter implements SimAdapter {
       err.code = 'INVALID_COMMAND';
       throw err;
     }
-    await this.requireLease(false);
     const body: Record<string, any> = { name: clean };
     if (positions) {
       body.positions = positions.map(Number);
     }
-    return await this.sendCommand('/api/v1/poses/save', body);
+    return await this.sendRevisionedWrite({
+      wsPath: '/api/v1/poses/save',
+      getPath: 'api/v1/poses',
+      label: 'Pose',
+      body,
+      getRevision: () => this.posesRevision,
+      setRevision: (rev) => {
+        this.posesRevision = rev;
+      },
+    });
   }
 
   public async moveToPose(name: string, speedScale = 0.25): Promise<any> {
@@ -1540,13 +1842,21 @@ export class ArmdLiveAdapter implements SimAdapter {
       err.code = 'INVALID_COMMAND';
       throw err;
     }
-    await this.requireLease(false);
-    return await this.sendCommand('/api/v1/workspace/keepout', {
-      boxes: boxes.map((b) => ({
-        name: b.name,
-        min_m: [b.min_m[0], b.min_m[1], b.min_m[2]],
-        max_m: [b.max_m[0], b.max_m[1], b.max_m[2]],
-      })),
+    return await this.sendRevisionedWrite({
+      wsPath: '/api/v1/workspace/keepout',
+      getPath: 'api/v1/workspace/keepout',
+      label: 'Keepout',
+      body: {
+        boxes: boxes.map((b) => ({
+          name: b.name,
+          min_m: [b.min_m[0], b.min_m[1], b.min_m[2]],
+          max_m: [b.max_m[0], b.max_m[1], b.max_m[2]],
+        })),
+      },
+      getRevision: () => this.keepoutRevision,
+      setRevision: (rev) => {
+        this.keepoutRevision = rev;
+      },
     });
   }
 
@@ -1665,6 +1975,7 @@ export class ArmdLiveAdapter implements SimAdapter {
     }
   ): Promise<EpisodeRunResult> {
     const startTime = Date.now();
+    const epGen = this.endpointGeneration;
     const stagesCompleted: Record<string, boolean> = {};
     const speedCap = Math.min(0.3, Math.max(0.1, opts?.speedScaleCap ?? 0.3));
     const speedScale = Math.min(speedCap, Math.max(0.1, config.speedScale ?? 0.3));
@@ -1702,9 +2013,21 @@ export class ArmdLiveAdapter implements SimAdapter {
       };
     }
 
+    if (this.remoteBundleNeedsSync && this.currentBundle) {
+      const stateRes = await this.fetchJsonSafe('api/v1/sandbox/state');
+      if (epGen !== this.endpointGeneration) {
+        return this.endpointChangedRunResult('sandbox state verification');
+      }
+      const staleErr = this.verifyRemoteBundleSyncState(stateRes, config.toolId, epGen);
+      if (staleErr) return staleErr;
+    }
+
     try {
       await this.requireLease(false);
     } catch (err: any) {
+      if (epGen !== this.endpointGeneration) {
+        return this.endpointChangedRunResult('lease acquisition');
+      }
       return {
         success: false,
         code: err?.code || 'CONNECTION',
@@ -1716,6 +2039,9 @@ export class ArmdLiveAdapter implements SimAdapter {
         torqueHoldOccurred: false,
         finalIo: {},
       };
+    }
+    if (epGen !== this.endpointGeneration) {
+      return this.endpointChangedRunResult('lease acquisition');
     }
 
     let failedBlockId: string | undefined;
@@ -1733,6 +2059,7 @@ export class ArmdLiveAdapter implements SimAdapter {
     };
 
     const checkAbort = () => {
+      this.assertEndpointGeneration(epGen, 'runSandboxBlocksLive');
       if (opts?.signal?.aborted) {
         const err: any = new Error('Execution aborted by user.');
         err.code = 'CANCELLED';
@@ -1764,16 +2091,7 @@ export class ArmdLiveAdapter implements SimAdapter {
           }
         } catch (syncErr: any) {
           if (syncErr?.code === 'CANCELLED') throw syncErr;
-          const err: any = new Error(
-            `Failed to install keepout boxes before motion: ${syncErr?.message || String(syncErr)}`
-          );
-          err.code =
-            syncErr?.code === 'LEASE_BUSY' ||
-            syncErr?.code === 'CONNECTION' ||
-            syncErr?.code === 'TIMEOUT'
-              ? syncErr.code
-              : 'KEEPOUT_SYNC_FAILED';
-          throw err;
+          throw this.wrapKeepoutSyncError(syncErr);
         }
       }
       checkAbort();
@@ -1976,7 +2294,7 @@ export class ArmdLiveAdapter implements SimAdapter {
         const match = rawMsg.match(/[A-Z][A-Z0-9_]{2,}/);
         code = match ? match[0] : 'FAILED';
       }
-      return {
+      const failRes: EpisodeRunResult = {
         success: false,
         code,
         message: rawMsg,
@@ -1989,12 +2307,18 @@ export class ArmdLiveAdapter implements SimAdapter {
         failedBlockId,
         failedBlockIndex,
       };
+      if (typeof err?.current_revision === 'number') {
+        (failRes as any).current_revision = err.current_revision;
+      }
+      return failRes;
     } finally {
-      if (this.generation > 0) {
+      if (epGen === this.endpointGeneration && this.generation > 0) {
         await this.releaseLease().catch(() => {});
       }
-      this.leaseHolder = null;
-      this.stopHeartbeat();
+      if (epGen === this.endpointGeneration) {
+        this.leaseHolder = null;
+        this.stopHeartbeat();
+      }
     }
   }
 

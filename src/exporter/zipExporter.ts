@@ -123,8 +123,8 @@ export function buildDeployProfileJson(
   const robot: RobotId = customAsset?.robot ?? ('robot' in levelOrTemplate ? levelOrTemplate.robot : 'b601dm');
 
   // Strict safety clamping: max speed_scale <= 0.3 for first real run on arm, linear <= 0.04 m/s
-  const safeSpeedScale = Math.min(0.3, Math.max(0.1, finiteOr(config.speedScale, 0.3)));
-  const safeLinearMps = Math.min(0.04, Math.max(0.005, finiteOr(config.linearSpeedMps, 0.04)));
+  const safeSpeedScale = clampFirstRunSpeedScale(config.speedScale);
+  const safeLinearMps = clampFirstRunLinearMps(config.linearSpeedMps);
 
   const keepoutBoxes: Array<{
     name: string;
@@ -286,6 +286,14 @@ function finiteOr(v: unknown, fallback: number): number {
   return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
 }
 
+function clampFirstRunSpeedScale(v: unknown): number {
+  return Math.min(0.3, Math.max(0.1, finiteOr(v, 0.3)));
+}
+
+function clampFirstRunLinearMps(v: unknown): number {
+  return Math.min(0.04, Math.max(0.005, finiteOr(v, 0.04)));
+}
+
 function commentSafe(s: string): string {
   return String(s).replace(/[\r\n]+/g, '');
 }
@@ -386,8 +394,8 @@ function renderSandboxPython38Script(params: {
   const usesSuctionIo = requiredIo.some((ch) => ch.toLowerCase().includes('vacuum'));
   const usesSpindleIo = requiredIo.some((ch) => ch.toLowerCase().includes('spindle'));
   const ioListLiteral = `[${requiredIo.map((ch) => pyStr(ch)).join(', ')}]`;
-  const speedScale = finiteOr(params.speedScale, 0.3);
-  const linearSpeedMps = finiteOr(params.linearSpeedMps, 0.04);
+  const speedScale = clampFirstRunSpeedScale(params.speedScale);
+  const linearSpeedMps = clampFirstRunLinearMps(params.linearSpeedMps);
   const viaPointZ = finiteOr(params.viaPointZ, 0.11);
   const dwellS = finiteOr(params.dwellS, 1.5);
   const maxBlockDwell = blocks.reduce((max, b) => {
@@ -780,8 +788,8 @@ export function generateSandboxPythonScript(templateId: string, config: JobRunCo
       ? config.sandboxBlocks.map((b) => ({ ...b }))
       : defaultBlocksForTemplate(tid);
   const robot: RobotId = config.robot ?? (tid === 'template_so101_pick' ? 'so-arm101' : 'b601dm');
-  const safeSpeedScale = Math.min(0.3, Math.max(0.1, finiteOr(config.speedScale, 0.3)));
-  const safeLinearMps = Math.min(0.04, Math.max(0.005, finiteOr(config.linearSpeedMps, 0.04)));
+  const safeSpeedScale = clampFirstRunSpeedScale(config.speedScale);
+  const safeLinearMps = clampFirstRunLinearMps(config.linearSpeedMps);
 
   return renderSandboxPython38Script({
     templateId: tid,
@@ -810,8 +818,8 @@ export function buildPython38MainPy(profile: DeployProfileV1): string {
       templateId: sceneId,
       robot: profile.robot,
       toolId: profile.tool_id || 'default',
-      speedScale: finiteOr(profile.motion.speed_scale, 0.3),
-      linearSpeedMps: finiteOr(profile.motion.linear_speed_mps, 0.04),
+      speedScale: clampFirstRunSpeedScale(profile.motion.speed_scale),
+      linearSpeedMps: clampFirstRunLinearMps(profile.motion.linear_speed_mps),
       viaPointZ: finiteOr(profile.program.via_point_z, 0.11),
       dwellS: finiteOr(profile.program.dwell_s, 1.5),
       ngSorting: profile.program.ng_sorting ?? false,
@@ -827,8 +835,8 @@ export function buildPython38MainPy(profile: DeployProfileV1): string {
   const viaPointZ = finiteOr(profile.program.via_point_z, 0.11);
   const dwellS = finiteOr(profile.program.dwell_s, 1.5);
   const ngSorting = profile.program.ng_sorting ?? false;
-  const speedScale = finiteOr(profile.motion.speed_scale, 0.3);
-  const linearSpeed = finiteOr(profile.motion.linear_speed_mps, 0.04);
+  const speedScale = clampFirstRunSpeedScale(profile.motion.speed_scale);
+  const linearSpeed = clampFirstRunLinearMps(profile.motion.linear_speed_mps);
   const maxCycles = Math.max(1, Math.round(finiteOr(profile.program.cycles, 10)));
   const ionBudgetMb = finiteOr(profile.vision?.ion_budget_mb, 29.5);
 

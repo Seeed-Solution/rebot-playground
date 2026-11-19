@@ -1,20 +1,24 @@
 import { describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import { ArmdLiveAdapter } from '../src/adapters/ArmdLiveAdapter.ts';
 import type {
   ArmdDetectionResult,
   ArmdProbeResult,
+  BundleFile,
   CustomSandboxAssetV1,
   JobRunConfig,
   RealArmRequirements,
   SandboxBlock,
 } from '../src/adapters/types.ts';
-import { SANDBOX_TEMPLATES, getTemplate } from '../src/engine/levels.ts';
+import { SANDBOX_TEMPLATES, getLevel, getTemplate } from '../src/engine/levels.ts';
 import {
   MAX_KEEPOUT_BOXES,
   SAMPLE_WORKSHOP_ASSET_JSON,
   armdSceneManifestToCustomAsset,
   buildCliDeployCommands,
+  computeEffectiveKeepoutBoxes,
   deriveRealArmRequirements,
   evaluatePreflightChecks,
   fetchAndConvertArmdSceneAsset,
@@ -25,6 +29,7 @@ import {
 import { validateSandboxPatch } from '../src/engine/sandboxSpec.ts';
 import {
   buildDeployProfileJson,
+  buildPython38MainPy,
   buildReadmeDeployMd,
   generateSandboxPythonScript,
 } from '../src/exporter/zipExporter.ts';
@@ -670,11 +675,11 @@ describe('ArmdLiveAdapter Device Probe, Pose Teaching, Detection & Live Block Ru
         return {
           ok: true,
           status: 200,
-          json: async () => [{ name: 'scan' }, { name: 'primary' }],
+          json: async () => ({ poses: [{ name: 'scan' }, { name: 'primary' }], revision: 1 }),
         } as any;
       }
       if (String(url).includes('/api/v1/workspace/keepout')) {
-        return { ok: true, status: 200, json: async () => ({ boxes: [] }) } as any;
+        return { ok: true, status: 200, json: async () => ({ boxes: [], revision: 1 }) } as any;
       }
       if (String(url).includes('/api/v1/observation')) {
         return {
@@ -1978,6 +1983,9 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
             }),
           } as Response;
         }
+        if (u.includes('/api/v1/workspace/keepout')) {
+          return { ok: true, status: 200, json: async () => ({ boxes: [], revision: 1 }) } as Response;
+        }
         return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
       }) as typeof fetch;
 
@@ -2304,6 +2312,9 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
           if (u.includes('/api/v1/sandbox/state') || u.includes('/api/v1/observation')) {
             return { ok: true, status: 200, json: async () => ({ epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }) } as Response;
           }
+          if (u.includes('/api/v1/workspace/keepout')) {
+            return { ok: true, status: 200, json: async () => ({ boxes: [], revision: 1 }) } as Response;
+          }
           return { ok: true, status: 200, json: async () => ({}) } as Response;
         }) as typeof fetch;
 
@@ -2437,6 +2448,9 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
           if (u.includes('/api/v1/sandbox/state') || u.includes('/api/v1/observation')) {
             return { ok: true, status: 200, json: async () => ({ mode: 'sim', epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }) } as Response;
           }
+          if (u.includes('/api/v1/workspace/keepout')) {
+            return { ok: true, status: 200, json: async () => ({ boxes: [], revision: 1 }) } as Response;
+          }
           return { ok: true, status: 200, json: async () => ({}) } as Response;
         }) as typeof fetch;
 
@@ -2551,6 +2565,9 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
           if (u.includes('/api/v1/sandbox/state') || u.includes('/api/v1/observation')) {
             return { ok: true, status: 200, json: async () => ({ epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }) } as Response;
           }
+          if (u.includes('/api/v1/workspace/keepout')) {
+            return { ok: true, status: 200, json: async () => ({ boxes: [], revision: 1 }) } as Response;
+          }
           return { ok: true, status: 200, json: async () => ({}) } as Response;
         }) as typeof fetch;
 
@@ -2613,6 +2630,9 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
           const u = String(url);
           if (u.includes('/api/v1/sandbox/state')) {
             return { ok: true, status: 200, json: async () => ({ mode: 'none', epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }) } as Response;
+          }
+          if (u.includes('/api/v1/workspace/keepout')) {
+            return { ok: true, status: 200, json: async () => ({ boxes: [], revision: 1 }) } as Response;
           }
           return { ok: true, status: 200, json: async () => ({}) } as Response;
         }) as typeof fetch;
@@ -3054,6 +3074,1038 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
         expect(wb.querySelector('[data-testid="sandbox-asset-source-badge"]')?.children.join('')).toBe('Agent');
         wb.remove();
       });
+    });
+
+    it('P0-T0.4: real-arm and unknown follower loadBundle paths produce 0 remote write requests and never send mode=armd', async () => {
+      const origWs = globalThis.WebSocket;
+      const origFetch = globalThis.fetch;
+      const bundleA: BundleFile = {
+        format: 'rebot-playground-bundle/v1',
+        bundle_id: 'b_real_1',
+        robot: 'so-arm101',
+        scene_id: 'template_so101_pick',
+        tool_id: 'default',
+        mjcf_xml: '<mujoco><worldbody/></mujoco>',
+        scene_manifest: {},
+        tool_manifest: {},
+      };
+
+      const writeRequests: Array<{ method: string; url: string; body?: string }> = [];
+      let wsInstances = 0;
+      let wsSends = 0;
+
+      class TrackingWs {
+        public static OPEN = 1;
+        public static CLOSED = 3;
+        public readyState = 1;
+        public onopen: any = null;
+        public onmessage: any = null;
+        public onerror: any = null;
+        public onclose: any = null;
+        constructor(_url: string) {
+          wsInstances += 1;
+        }
+        send() {
+          wsSends += 1;
+        }
+        close() {
+          this.readyState = 3;
+        }
+      }
+
+      try {
+        (globalThis as any).WebSocket = TrackingWs;
+
+        // Path 1: Confirmed real-arm follower ('so-arm101') via init() -> loadBundle makes 0 remote write requests
+        let describeFollower: string | undefined = 'so-arm101';
+        let describeOk = true;
+        globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+          const u = String(url);
+          const method = (init?.method ?? 'GET').toUpperCase();
+          if (method === 'POST' || method === 'PUT' || method === 'DELETE') {
+            writeRequests.push({
+              method,
+              url: u,
+              body: init?.body ? String(init.body) : undefined,
+            });
+          }
+          if (u.includes('api/v1/safety/describe')) {
+            if (!describeOk) {
+              return { ok: false, status: 500, json: async () => ({ error: 'boom' }) } as Response;
+            }
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                describe_version: 1,
+                device: describeFollower ? { follower: describeFollower, dof: 6 } : { dof: 6 },
+              }),
+            } as Response;
+          }
+          if (u.includes('/api/v1/workspace/keepout')) {
+            return { ok: true, status: 200, json: async () => ({ boxes: [], revision: 1 }) } as Response;
+          }
+          return { ok: true, status: 200, json: async () => ({}) } as Response;
+        }) as typeof fetch;
+
+        const realAdapter = new ArmdLiveAdapter();
+        await realAdapter.init('./', { apiBaseUrl: 'http://192.168.42.1:8080' });
+        expect(realAdapter.getFollower()).toBe('so-arm101');
+        await realAdapter.loadBundle(bundleA, 42);
+        expect(writeRequests).toHaveLength(0);
+        expect(wsSends).toBe(0);
+        expect(realAdapter.getCurrentBundle()).toBe(bundleA);
+        expect(realAdapter.getConfirmedBundle()).toBeNull();
+        await realAdapter.destroy();
+
+        // Path 2a: Unknown follower (safety/describe lacks device.follower after init) -> 0 remote writes
+        describeFollower = undefined;
+        wsInstances = 0;
+        const unknownAfterInit = new ArmdLiveAdapter();
+        await unknownAfterInit.init('./', { apiBaseUrl: 'http://192.168.42.1:8080' });
+        expect(unknownAfterInit.getFollower()).toBeNull();
+        await unknownAfterInit.loadBundle(bundleA, 42);
+        expect(writeRequests).toHaveLength(0);
+        expect(wsSends).toBe(0);
+        expect(unknownAfterInit.getCurrentBundle()).toBe(bundleA);
+        expect(unknownAfterInit.getConfirmedBundle()).toBeNull();
+        await unknownAfterInit.destroy();
+
+        // Path 2b: Unknown follower (configureEndpoint only, lazy GET safety/describe returns HTTP 500) -> 0 remote writes & 0 WS
+        describeOk = false;
+        wsInstances = 0;
+        const unknownLazy = new ArmdLiveAdapter();
+        unknownLazy.configureEndpoint('http://192.168.42.2:8080');
+        await unknownLazy.loadBundle(bundleA, 42);
+        expect(writeRequests).toHaveLength(0);
+        expect(wsInstances).toBe(0);
+        expect(wsSends).toBe(0);
+        expect(unknownLazy.getCurrentBundle()).toBe(bundleA);
+        expect(unknownLazy.getConfirmedBundle()).toBeNull();
+        await unknownLazy.destroy();
+      } finally {
+        (globalThis as any).WebSocket = origWs;
+        globalThis.fetch = origFetch;
+      }
+    });
+
+    it('P0-T0.4: sim follower loadBundle sends mode=sim + seed, throws on activate failure, and keeps previous confirmed bundle', async () => {
+      const origWs = globalThis.WebSocket;
+      const origFetch = globalThis.fetch;
+      const bundleA: BundleFile = {
+        format: 'rebot-playground-bundle/v1',
+        bundle_id: 'b_sim_a',
+        robot: 'b601dm',
+        scene_id: 'pcb_suction',
+        tool_id: 'suction',
+        mjcf_xml: '<mujoco><worldbody/></mujoco>',
+        scene_manifest: {},
+        tool_manifest: {},
+      };
+      const bundleB: BundleFile = {
+        format: 'rebot-playground-bundle/v1',
+        bundle_id: 'b_sim_b',
+        robot: 'b601dm',
+        scene_id: 'coffee_kiosk',
+        tool_id: 'wide_cup_gripper',
+        mjcf_xml: '<mujoco><worldbody/></mujoco>',
+        scene_manifest: {},
+        tool_manifest: {},
+      };
+
+      const activatePayloads: any[] = [];
+      let activateMode: 'ok' | 'http503' | 'network_err' = 'ok';
+
+      try {
+        (globalThis as any).WebSocket = undefined;
+        globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+          const u = String(url);
+          if (u.includes('api/v1/safety/describe')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                describe_version: 1,
+                device: { follower: 'sim', dof: 7 },
+              }),
+            } as Response;
+          }
+          if (u.includes('api/v1/sandbox/activate')) {
+            activatePayloads.push(JSON.parse(String(init?.body || '{}')));
+            if (activateMode === 'network_err') {
+              throw new Error('ECONNREFUSED');
+            }
+            if (activateMode === 'http503') {
+              return {
+                ok: false,
+                status: 503,
+                statusText: 'Service Unavailable',
+                json: async () => ({ error: 'SIM_NOT_CONFIGURED' }),
+              } as Response;
+            }
+            return { ok: true, status: 200, json: async () => ({ ok: true, mode: 'sim' }) } as Response;
+          }
+          if (u.includes('/api/v1/workspace/keepout')) {
+            return { ok: true, status: 200, json: async () => ({ boxes: [], revision: 1 }) } as Response;
+          }
+          return { ok: true, status: 200, json: async () => ({}) } as Response;
+        }) as typeof fetch;
+
+        const adapter = new ArmdLiveAdapter();
+        await adapter.init('./', { apiBaseUrl: 'http://127.0.0.1:8080' });
+        expect(adapter.getFollower()).toBe('sim');
+
+        // 1. Successful loadBundle forwards mode='sim' and seed=42 (never 'armd')
+        await adapter.loadBundle(bundleA, 42);
+        expect(activatePayloads[0]).toEqual({
+          mode: 'sim',
+          scene: 'pcb_suction',
+          tool: 'suction',
+          seed: 42,
+        });
+        expect(adapter.getConfirmedBundle()).toBe(bundleA);
+        expect(adapter.getCurrentBundle()).toBe(bundleA);
+
+        // 1b. Seed 0 is preserved (not dropped as falsy)
+        await adapter.loadBundle(bundleA, 0);
+        expect(activatePayloads[1].seed).toBe(0);
+
+        // 2. Non-2xx activate throws and preserves previous confirmed bundleA
+        activateMode = 'http503';
+        await expect(adapter.loadBundle(bundleB, 99)).rejects.toThrow(/SIM_NOT_CONFIGURED|503/);
+        expect(activatePayloads[2]).toEqual({
+          mode: 'sim',
+          scene: 'coffee_kiosk',
+          tool: 'wide_cup_gripper',
+          seed: 99,
+        });
+        expect(adapter.getConfirmedBundle()).toBe(bundleA);
+        expect(adapter.getCurrentBundle()).toBe(bundleA);
+
+        // 3. Network error during activate throws and preserves previous confirmed bundleA
+        activateMode = 'network_err';
+        await expect(adapter.loadBundle(bundleB, 7)).rejects.toThrow(/ECONNREFUSED/);
+        expect(adapter.getConfirmedBundle()).toBe(bundleA);
+        expect(adapter.getCurrentBundle()).toBe(bundleA);
+
+        await adapter.destroy();
+      } finally {
+        (globalThis as any).WebSocket = origWs;
+        globalThis.fetch = origFetch;
+      }
+    });
+
+    it('P0-T0.4: aligns speedScale (0.1..1.0) & linearSpeedMps (0.005..0.15) with deploy_profile.py while preserving first-cycle safety clamps', () => {
+      // validateSandboxPatch rejects speeds outside deploy_profile.py bounds
+      expect(validateSandboxPatch({ speedScale: 0.05 }, 'template_pcb').ok).toBe(false);
+      expect(validateSandboxPatch({ speedScale: 0.099 }, 'template_pcb').ok).toBe(false);
+      expect(validateSandboxPatch({ speedScale: 1.01 }, 'template_pcb').ok).toBe(false);
+      expect(validateSandboxPatch({ speedScale: 0.1 }, 'template_pcb').ok).toBe(true);
+      expect(validateSandboxPatch({ speedScale: 1.0 }, 'template_pcb').ok).toBe(true);
+
+      expect(validateSandboxPatch({ linearSpeedMps: 0.004 }, 'template_pcb').ok).toBe(false);
+      expect(validateSandboxPatch({ linearSpeedMps: 0.16 }, 'template_pcb').ok).toBe(false);
+      expect(validateSandboxPatch({ linearSpeedMps: 0.25 }, 'template_pcb').ok).toBe(false);
+      expect(validateSandboxPatch({ linearSpeedMps: 0.005 }, 'template_pcb').ok).toBe(true);
+      expect(validateSandboxPatch({ linearSpeedMps: 0.15 }, 'template_pcb').ok).toBe(true);
+
+      // Exported deploy_profile.json preserves first-cycle safety clamps (<= 0.3 / <= 0.04) within 0.1..1.0 / 0.005..0.15
+      const tplPcb = getTemplate('template_pcb')!;
+      const highProf = buildDeployProfileJson(
+        { ...tplPcb.initialConfig, speedScale: 0.95, linearSpeedMps: 0.14 },
+        tplPcb
+      );
+      expect(highProf.motion.speed_scale).toBe(0.3);
+      expect(highProf.motion.linear_speed_mps).toBe(0.04);
+      expect(highProf.motion.speed_scale).toBeGreaterThanOrEqual(0.1);
+      expect(highProf.motion.speed_scale).toBeLessThanOrEqual(1.0);
+      expect(highProf.motion.linear_speed_mps).toBeGreaterThanOrEqual(0.005);
+      expect(highProf.motion.linear_speed_mps).toBeLessThanOrEqual(0.15);
+
+      const lowProf = buildDeployProfileJson(
+        { ...tplPcb.initialConfig, speedScale: 0.01, linearSpeedMps: 0.001 },
+        tplPcb
+      );
+      expect(lowProf.motion.speed_scale).toBe(0.1);
+      expect(lowProf.motion.linear_speed_mps).toBe(0.005);
+
+      const pyFast = generateSandboxPythonScript('template_pcb', {
+        ...tplPcb.initialConfig,
+        speedScale: 0.9,
+        linearSpeedMps: 0.15,
+      });
+      expect(pyFast).toContain('"speed_scale": 0.30');
+      expect(pyFast).toContain('"linear_speed_mps": 0.040');
+
+      const pyClampedFromProfile = buildPython38MainPy({
+        ...highProf,
+        motion: { speed_scale: 1.5, linear_speed_mps: 0.25 },
+      });
+      expect(pyClampedFromProfile).toContain('"speed_scale": 0.30');
+      expect(pyClampedFromProfile).toContain('"linear_speed_mps": 0.040');
+
+      const pyClampedNonSandbox = buildPython38MainPy({
+        ...buildDeployProfileJson({ ...getLevel(3)!.initialConfig, speedScale: 0.9, linearSpeedMps: 0.14 }, getLevel(3)!),
+        motion: { speed_scale: 0.9, linear_speed_mps: 0.14 },
+      });
+      expect(pyClampedNonSandbox).toContain('"speed_scale": 0.30');
+      expect(pyClampedNonSandbox).toContain('"linear_speed_mps": 0.040');
+    });
+
+    it('P0-T0.4: verifies pcb_suction effective keepout coordinates match rebot-companion scene.json with conditional playground aoi_column', () => {
+      const companionScenePath = path.resolve(
+        process.cwd(),
+        '../rebot-companion/rebot_companion/scenes/builtin/scenes/pcb_suction/scene.json'
+      );
+      if (fs.existsSync(companionScenePath)) {
+        const companionScene = JSON.parse(fs.readFileSync(companionScenePath, 'utf8'));
+        const companionDivider = companionScene.keepout_boxes.find((b: any) => b.name === 'divider_wall');
+        expect(companionDivider).toEqual({
+          name: 'divider_wall',
+          min: [0.175, -0.07, 0.0],
+          max: [0.325, -0.06, 0.055],
+        });
+      }
+
+      // 1. level5_policy (clean pcb_suction) matches companion divider_wall with zero drift and no aoi_column
+      const b5 = JSON.parse(
+        fs.readFileSync(path.resolve(process.cwd(), 'public/bundles/level5_policy/bundle.json'), 'utf8')
+      );
+      const prof5 = buildDeployProfileJson(
+        { ...getLevel(5)!.initialConfig, keepoutActive: true },
+        getLevel(5)!,
+        undefined,
+        b5
+      );
+      expect(prof5.keepout_boxes).toEqual([
+        {
+          name: 'divider_wall',
+          min_m: [0.175, -0.07, 0.0],
+          max_m: [0.325, -0.06, 0.055],
+        },
+      ]);
+
+      // 2. level3_pcb (pcb_suction + playground AOI pillar) keeps identical divider_wall + exact aoi_column
+      const b3 = JSON.parse(
+        fs.readFileSync(path.resolve(process.cwd(), 'public/bundles/level3_pcb/bundle.json'), 'utf8')
+      );
+      const prof3 = buildDeployProfileJson(
+        { ...getLevel(3)!.initialConfig, keepoutActive: true },
+        getLevel(3)!,
+        undefined,
+        b3
+      );
+      expect(prof3.keepout_boxes).toEqual([
+        {
+          name: 'divider_wall',
+          min_m: [0.175, -0.07, 0.0],
+          max_m: [0.325, -0.06, 0.055],
+        },
+        {
+          name: 'aoi_column',
+          min_m: [0.242, -0.082, 0.0],
+          max_m: [0.292, -0.048, 0.155],
+        },
+      ]);
+
+      // 3. template_pcb conditional aoi_column generation produces identical divider_wall and aoi_column coordinates
+      const withoutAoi = computeEffectiveKeepoutBoxes({
+        templateId: 'template_pcb',
+        baseKeepouts: b5.scene_manifest.keepout_boxes,
+        sandboxScene: { dividerHeightMm: 50, aoiColumnEnabled: false, shuttleMode: 'off', jitterMm: 0, ngRatePct: 0 },
+        keepoutActive: true,
+      });
+      expect(withoutAoi.map((b) => b.name)).toEqual(['divider_wall']);
+      expect(withoutAoi[0].min).toEqual([0.175, -0.07, 0]);
+      expect(withoutAoi[0].max).toEqual([0.325, -0.06, 0.055]);
+
+      const withAoi = computeEffectiveKeepoutBoxes({
+        templateId: 'template_pcb',
+        baseKeepouts: b5.scene_manifest.keepout_boxes,
+        sandboxScene: { dividerHeightMm: 50, aoiColumnEnabled: true, shuttleMode: 'off', jitterMm: 0, ngRatePct: 0 },
+        keepoutActive: true,
+      });
+      expect(withAoi).toEqual([
+        { name: 'divider_wall', min: [0.175, -0.07, 0], max: [0.325, -0.06, 0.055] },
+        { name: 'aoi_column', min: [0.242, -0.082, 0], max: [0.292, -0.048, 0.155] },
+      ]);
+    });
+
+    it('T0.1 revision contract: sends observed expected_revision on keepout & pose writes, updates on ACK, and refreshes + surfaces POLICY_REVISION_MISMATCH on conflict', async () => {
+      const origWs = globalThis.WebSocket;
+      const origFetch = globalThis.fetch;
+      const sentCmds: Array<{ path: string; body: any }> = [];
+      let serverKeepoutRev = 3;
+      let serverPosesRev = 5;
+      let injectKeepoutConflictRev: number | null = null;
+      let omitKeepoutAckRevision = false;
+
+      class RevisionMockWs {
+        public static OPEN = 1;
+        public static CLOSED = 3;
+        public readyState = 1;
+        public onopen: any = null;
+        public onmessage: any = null;
+        public onclose: any = null;
+        public onerror: any = null;
+        constructor(_url: string) {
+          setTimeout(() => {
+            this.onopen?.({});
+            this.emit({ type: 'epoch_sync', epoch_id: 9 });
+          }, 0);
+        }
+        private emit(obj: any) {
+          this.onmessage?.({ data: JSON.stringify(obj) });
+        }
+        send(raw: string) {
+          const msg = JSON.parse(raw);
+          if (msg.type === 'acquire_lease') {
+            setTimeout(
+              () =>
+                this.emit({
+                  type: 'lease_granted',
+                  seq: msg.seq,
+                  generation: 1,
+                  client_id: msg.client_id,
+                }),
+              0
+            );
+            return;
+          }
+          if (msg.type === 'release_lease') {
+            setTimeout(() => this.emit({ type: 'lease_released', ok: true }), 0);
+            return;
+          }
+          if (msg.type === 'command') {
+            sentCmds.push({ path: msg.path, body: msg.body });
+            if (msg.path === '/api/v1/workspace/keepout') {
+              if (typeof msg.body?.expected_revision !== 'number') {
+                setTimeout(
+                  () =>
+                    this.emit({
+                      type: 'command_reject',
+                      request_id: msg.request_id,
+                      status: 400,
+                      code: 'INVALID_COMMAND',
+                      message: 'expected_revision is required',
+                    }),
+                  0
+                );
+                return;
+              }
+              if (injectKeepoutConflictRev !== null) {
+                const cur = injectKeepoutConflictRev;
+                serverKeepoutRev = cur;
+                setTimeout(
+                  () =>
+                    this.emit({
+                      type: 'command_reject',
+                      request_id: msg.request_id,
+                      status: 409,
+                      code: 'POLICY_REVISION_MISMATCH',
+                      error: 'policy_revision_mismatch',
+                      message: `expected revision ${msg.body.expected_revision}, current is ${cur}`,
+                      current_revision: cur,
+                    }),
+                  0
+                );
+                return;
+              }
+              if (msg.body.expected_revision !== serverKeepoutRev) {
+                setTimeout(
+                  () =>
+                    this.emit({
+                      type: 'command_reject',
+                      request_id: msg.request_id,
+                      status: 409,
+                      code: 'POLICY_REVISION_MISMATCH',
+                      message: `expected revision ${msg.body.expected_revision}, current is ${serverKeepoutRev}`,
+                      current_revision: serverKeepoutRev,
+                    }),
+                  0
+                );
+                return;
+              }
+              serverKeepoutRev += 1;
+              setTimeout(
+                () =>
+                  this.emit({
+                    type: 'command_ack',
+                    request_id: msg.request_id,
+                    ok: true,
+                    boxes: msg.body.boxes,
+                    source: 'runtime',
+                    ...(omitKeepoutAckRevision ? {} : { revision: serverKeepoutRev }),
+                  }),
+                0
+              );
+              return;
+            }
+            if (msg.path === '/api/v1/poses/save') {
+              if (typeof msg.body?.expected_revision !== 'number') {
+                setTimeout(
+                  () =>
+                    this.emit({
+                      type: 'command_reject',
+                      request_id: msg.request_id,
+                      status: 400,
+                      code: 'INVALID_COMMAND',
+                      message: 'expected_revision is required',
+                    }),
+                  0
+                );
+                return;
+              }
+              if (msg.body.expected_revision !== serverPosesRev) {
+                setTimeout(
+                  () =>
+                    this.emit({
+                      type: 'command_reject',
+                      request_id: msg.request_id,
+                      status: 409,
+                      code: 'POLICY_REVISION_MISMATCH',
+                      message: `expected revision ${msg.body.expected_revision}, current is ${serverPosesRev}`,
+                      current_revision: serverPosesRev,
+                    }),
+                  0
+                );
+                return;
+              }
+              serverPosesRev += 1;
+              setTimeout(
+                () =>
+                  this.emit({
+                    type: 'command_ack',
+                    request_id: msg.request_id,
+                    ok: true,
+                    pose: { name: msg.body.name },
+                    revision: serverPosesRev,
+                  }),
+                0
+              );
+              return;
+            }
+            setTimeout(
+              () => this.emit({ type: 'command_ack', request_id: msg.request_id, ok: true }),
+              0
+            );
+          }
+        }
+        close() {
+          this.readyState = 3;
+          this.onclose?.();
+        }
+      }
+
+      try {
+        (globalThis as any).WebSocket = RevisionMockWs;
+        globalThis.fetch = (async (url: RequestInfo | URL) => {
+          const u = String(url);
+          if (u.includes('/api/v1/workspace/keepout')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ boxes: [], source: 'profile', revision: serverKeepoutRev }),
+            } as Response;
+          }
+          if (u.includes('/api/v1/poses')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ poses: [{ name: 'scan' }], revision: serverPosesRev }),
+            } as Response;
+          }
+          if (u.includes('/api/v1/observation/schema')) {
+            return { ok: true, status: 200, json: async () => ({ robot: 'b601dm', dof: 7 }) } as Response;
+          }
+          if (u.includes('/api/v1/safety/describe')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ device: { follower: 'b601dm', dof: 7 } }),
+            } as Response;
+          }
+          if (u.includes('/api/v1/observation')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ epoch_id: 9, safety_state: 'idle', positions: [0, 0, 0, 0, 0, 0, 0] }),
+            } as Response;
+          }
+          if (u.includes('/api/v1/workspace/keepout')) {
+            return { ok: true, status: 200, json: async () => ({ boxes: [], revision: 1 }) } as Response;
+          }
+          return { ok: true, status: 200, json: async () => ({}) } as Response;
+        }) as typeof fetch;
+
+        const adapter = new ArmdLiveAdapter();
+        adapter.configureEndpoint('http://192.168.42.1:8080');
+        await adapter.probeDevice();
+        expect(adapter.getKeepoutRevision()).toBe(3);
+        expect(adapter.getPosesRevision()).toBe(5);
+
+        // 1. First keepout write carries expected_revision=3 and updates to 4 on ACK
+        const box1 = [{ name: 'wall_a', min_m: [0.2, -0.02, 0] as [number, number, number], max_m: [0.3, 0.02, 0.1] as [number, number, number] }];
+        await adapter.setKeepout(box1);
+        expect(sentCmds[0]).toEqual({
+          path: '/api/v1/workspace/keepout',
+          body: { boxes: box1, expected_revision: 3 },
+        });
+        expect(adapter.getKeepoutRevision()).toBe(4);
+
+        // 2. Second keepout write carries incremented expected_revision=4 and updates to 5 on ACK
+        await adapter.setKeepout(box1);
+        expect(sentCmds[1].body.expected_revision).toBe(4);
+        expect(adapter.getKeepoutRevision()).toBe(5);
+
+        // 3. Pose save carries expected_revision=5 and updates to 6 on ACK
+        await adapter.savePose('bin_a');
+        expect(sentCmds[2]).toEqual({
+          path: '/api/v1/poses/save',
+          body: { name: 'bin_a', expected_revision: 5 },
+        });
+        expect(adapter.getPosesRevision()).toBe(6);
+
+        // 4. Conflict (409 POLICY_REVISION_MISMATCH) refreshes keepoutRevision to current_revision=9 and surfaces error without overwriting
+        injectKeepoutConflictRev = 9;
+        let caught: any = null;
+        try {
+          await adapter.setKeepout(box1);
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).not.toBeNull();
+        expect(caught.code).toBe('POLICY_REVISION_MISMATCH');
+        expect(caught.current_revision).toBe(9);
+        expect(caught.message).toContain('current_revision=9');
+        expect(adapter.getKeepoutRevision()).toBe(9);
+        // Only one WS attempt was sent (no silent retry/overwrite)
+        expect(sentCmds.filter((c) => c.path === '/api/v1/workspace/keepout')).toHaveLength(3);
+
+        // 5. Subsequent explicit write after conflict uses refreshed expected_revision=9
+        injectKeepoutConflictRev = null;
+        await adapter.setKeepout(box1);
+        expect(sentCmds[4].body.expected_revision).toBe(9);
+        expect(adapter.getKeepoutRevision()).toBe(10);
+
+        // 6. ACK omitting revision invalidates cached revision to null (never fabricates expected+1) and forces re-GET
+        omitKeepoutAckRevision = true;
+        await adapter.setKeepout(box1);
+        expect(sentCmds[5].body.expected_revision).toBe(10);
+        expect(adapter.getKeepoutRevision()).toBeNull();
+        omitKeepoutAckRevision = false;
+        await adapter.setKeepout(box1);
+        expect(sentCmds[6].body.expected_revision).toBe(11);
+        expect(adapter.getKeepoutRevision()).toBe(12);
+
+        await adapter.destroy();
+      } finally {
+        (globalThis as any).WebSocket = origWs;
+        globalThis.fetch = origFetch;
+      }
+    });
+
+    it('Codex Review Remediation: endpointGeneration race guard, failed safety probe reset, local-preview PLAN_STALE gate, HTTP 503 revision guard, and POLICY_REVISION_MISMATCH preservation in runCycle/runSandboxBlocksLive', async () => {
+      const origWs = globalThis.WebSocket;
+      const origFetch = globalThis.fetch;
+      const bundleA: BundleFile = {
+        format: 'rebot-playground-bundle/v1',
+        bundle_id: 'b_rev_a',
+        robot: 'b601dm',
+        scene_id: 'template_coffee',
+        tool_id: 'default',
+        mjcf_xml: '<mujoco><worldbody/></mujoco>',
+        scene_manifest: { keepout_boxes: [{ name: 'wall_a', min: [0.2, -0.02, 0], max: [0.3, 0.02, 0.1] }] },
+        tool_manifest: {},
+      };
+
+      try {
+        // 1. Endpoint switch race + failed safety probe resets cached follower='sim'
+        let resolveSlowDescribe!: (r: Response) => void;
+        const slowDescribePromise = new Promise<Response>((r) => {
+          resolveSlowDescribe = r;
+        });
+        const activateUrls: string[] = [];
+
+        (globalThis as any).WebSocket = undefined;
+        globalThis.fetch = (async (url: RequestInfo | URL) => {
+          const u = String(url);
+          if (u.startsWith('http://old-sim:8080/') && u.includes('api/v1/safety/describe')) {
+            return await slowDescribePromise;
+          }
+          if (u.startsWith('http://new-real:8080/') && u.includes('api/v1/safety/describe')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ device: { follower: 'so-arm101', dof: 6 } }),
+            } as Response;
+          }
+          if (u.includes('api/v1/sandbox/activate')) {
+            activateUrls.push(u);
+            return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+          }
+          return { ok: true, status: 200, json: async () => ({}) } as Response;
+        }) as typeof fetch;
+
+        const raceAdapter = new ArmdLiveAdapter();
+        raceAdapter.configureEndpoint('http://old-sim:8080');
+        const pendingLoad = raceAdapter.loadBundle(bundleA, 42);
+        await new Promise((r) => setTimeout(r, 10));
+        // Switch endpoint mid-flight before old-sim safety/describe resolves
+        raceAdapter.configureEndpoint('http://new-real:8080');
+        resolveSlowDescribe({
+          ok: true,
+          status: 200,
+          json: async () => ({ device: { follower: 'sim', dof: 7 } }),
+        } as Response);
+        await expect(pendingLoad).rejects.toThrow(/Endpoint changed/);
+        expect(activateUrls).toHaveLength(0);
+        expect(raceAdapter.getFollower()).toBeNull();
+
+        // Now confirm new-real probe and test failed safety probe resets prior cached follower='sim'
+        globalThis.fetch = (async (url: RequestInfo | URL) => {
+          const u = String(url);
+          if (u.includes('api/v1/safety/describe')) {
+            return { ok: true, status: 200, json: async () => ({ device: { follower: 'sim', dof: 7 } }) } as Response;
+          }
+          return { ok: true, status: 200, json: async () => ({}) } as Response;
+        }) as typeof fetch;
+        await raceAdapter.probeDevice();
+        expect(raceAdapter.getFollower()).toBe('sim');
+
+        // Next probe fails safety/describe -> must clear cached 'sim' immediately
+        globalThis.fetch = (async (url: RequestInfo | URL) => {
+          const u = String(url);
+          if (u.includes('api/v1/safety/describe')) {
+            return { ok: false, status: 503, json: async () => ({ error: 'unavailable' }) } as Response;
+          }
+          if (u.includes('api/v1/sandbox/activate')) {
+            activateUrls.push(u);
+          }
+          return { ok: true, status: 200, json: async () => ({}) } as Response;
+        }) as typeof fetch;
+        await raceAdapter.probeDevice();
+        expect(raceAdapter.getFollower()).toBeNull();
+        await raceAdapter.loadBundle(bundleA, 42);
+        expect(activateUrls).toHaveLength(0);
+        await raceAdapter.destroy();
+
+        // 2. Local preview on real arm keeps remoteBundleNeedsSync=true -> runCycle & runSandboxBlocksLive enforce remote scene match before lease/keepout/torque/home
+        let wsCalls = 0;
+        let activeScene = 'default';
+        class GuardWs {
+          public static OPEN = 1;
+          public static CLOSED = 3;
+          public readyState = 1;
+          public onopen: any = null;
+          public onmessage: any = null;
+          public onclose: any = null;
+          public onerror: any = null;
+          constructor(_url: string) {
+            wsCalls += 1;
+            setTimeout(() => {
+              this.onopen?.({});
+              this.onmessage?.({ data: JSON.stringify({ type: 'epoch_sync', epoch_id: 1 }) });
+            }, 0);
+          }
+          send(raw: string) {
+            wsCalls += 1;
+            const msg = JSON.parse(raw);
+            if (msg.type === 'acquire_lease') {
+              setTimeout(
+                () =>
+                  this.onmessage?.({
+                    data: JSON.stringify({ type: 'lease_granted', seq: msg.seq, generation: 1, client_id: msg.client_id }),
+                  }),
+                0
+              );
+              return;
+            }
+            if (msg.type === 'release_lease') {
+              setTimeout(() => this.onmessage?.({ data: JSON.stringify({ type: 'lease_released', ok: true }) }), 0);
+              return;
+            }
+            if (msg.type === 'command') {
+              if (msg.path === '/api/v1/workspace/keepout') {
+                setTimeout(
+                  () =>
+                    this.onmessage?.({
+                      data: JSON.stringify({
+                        type: 'command_reject',
+                        request_id: msg.request_id,
+                        status: 409,
+                        code: 'POLICY_REVISION_MISMATCH',
+                        message: 'stale rev',
+                        current_revision: 12,
+                      }),
+                    }),
+                  0
+                );
+                return;
+              }
+              setTimeout(
+                () => this.onmessage?.({ data: JSON.stringify({ type: 'command_ack', request_id: msg.request_id, ok: true }) }),
+                0
+              );
+            }
+          }
+          close() {
+            this.readyState = 3;
+          }
+        }
+        (globalThis as any).WebSocket = GuardWs;
+
+        let keepoutGetStatus = 200;
+        globalThis.fetch = (async (url: RequestInfo | URL) => {
+          const u = String(url);
+          if (u.includes('api/v1/safety/describe')) {
+            return { ok: true, status: 200, json: async () => ({ device: { follower: 'b601dm', dof: 7 } }) } as Response;
+          }
+          if (u.includes('api/v1/sandbox/state')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ mode: 'none', active_scene: activeScene, active_tool: 'default', epoch_id: 1 }),
+            } as Response;
+          }
+          if (u.includes('api/v1/workspace/keepout')) {
+            if (keepoutGetStatus !== 200) {
+              return { ok: false, status: keepoutGetStatus, json: async () => ({ error: 'HTTP 503' }) } as Response;
+            }
+            return { ok: true, status: 200, json: async () => ({ boxes: [], revision: 4 }) } as Response;
+          }
+          if (u.includes('api/v1/poses')) {
+            return { ok: false, status: 503, json: async () => ({ error: 'HTTP 503' }) } as Response;
+          }
+          if (u.includes('api/v1/observation')) {
+            return { ok: true, status: 200, json: async () => ({ epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }) } as Response;
+          }
+          return { ok: true, status: 200, json: async () => ({}) } as Response;
+        }) as typeof fetch;
+
+        const realAdapter = new ArmdLiveAdapter();
+        await realAdapter.init('./', { apiBaseUrl: 'http://192.168.42.1:8080' });
+        wsCalls = 0;
+        await realAdapter.loadBundle(bundleA, 42);
+        await realAdapter.setConfig({ ...getTemplate('template_coffee')!.initialConfig, toolId: 'default', keepoutActive: true });
+
+        // Mismatched remote scene -> PLAN_STALE in BOTH runCycle and runSandboxBlocksLive with 0 WS commands
+        const staleCyc = await realAdapter.runCycle();
+        expect(staleCyc.success).toBe(false);
+        expect(staleCyc.code).toBe('PLAN_STALE');
+        expect(wsCalls).toBe(0);
+
+        const blocks: SandboxBlock[] = [
+          { id: 'd1', kind: 'detect', vision: 'fixed' },
+          { id: 'p1', kind: 'pick' },
+          { id: 'pl1', kind: 'place', target: 'primary' },
+        ];
+        const staleBlk = await realAdapter.runSandboxBlocksLive(
+          blocks,
+          { ...getTemplate('template_coffee')!.initialConfig, toolId: 'default', keepoutActive: true }
+        );
+        expect(staleBlk.success).toBe(false);
+        expect(staleBlk.code).toBe('PLAN_STALE');
+        expect(wsCalls).toBe(0);
+
+        // 3. HTTP 503 on GET keepout/poses refuses write BEFORE acquiring lease or sending WS write
+        const noRevAdapter = new ArmdLiveAdapter();
+        noRevAdapter.configureEndpoint('http://192.168.42.1:8080');
+        keepoutGetStatus = 503;
+        wsCalls = 0;
+        await expect(noRevAdapter.setKeepout([])).rejects.toThrow(/HTTP 503/);
+        await expect(noRevAdapter.savePose('bin_a')).rejects.toThrow(/HTTP 503/);
+        expect(wsCalls).toBe(0);
+        await noRevAdapter.destroy();
+
+        // 4. Matched scene + keepout revision conflict preserves POLICY_REVISION_MISMATCH + current_revision in runCycle and runSandboxBlocksLive
+        keepoutGetStatus = 200;
+        activeScene = 'template_coffee';
+        const conflictCyc: any = await realAdapter.runCycle();
+        expect(conflictCyc.success).toBe(false);
+        expect(conflictCyc.code).toBe('POLICY_REVISION_MISMATCH');
+        expect(conflictCyc.current_revision).toBe(12);
+        expect(realAdapter.getKeepoutRevision()).toBe(12);
+
+        const conflictBlk: any = await realAdapter.runSandboxBlocksLive(
+          blocks,
+          { ...getTemplate('template_coffee')!.initialConfig, toolId: 'default', keepoutActive: true }
+        );
+        expect(conflictBlk.success).toBe(false);
+        expect(conflictBlk.code).toBe('POLICY_REVISION_MISMATCH');
+        expect(conflictBlk.current_revision).toBe(12);
+
+        await realAdapter.destroy();
+      } finally {
+        (globalThis as any).WebSocket = origWs;
+        globalThis.fetch = origFetch;
+      }
+    });
+
+    it('Codex R2 Remediation: rejects omitted active_tool (even for default), aborts mid-verify endpoint switch in runCycle/runSandboxBlocksLive, and aborts mid-GET endpoint switch in sendRevisionedWrite', async () => {
+      const origWs = globalThis.WebSocket;
+      const origFetch = globalThis.fetch;
+      const bundleA: BundleFile = {
+        format: 'rebot-playground-bundle/v1',
+        bundle_id: 'b_r2_a',
+        robot: 'b601dm',
+        scene_id: 'template_coffee',
+        tool_id: 'default',
+        mjcf_xml: '<mujoco><worldbody/></mujoco>',
+        scene_manifest: {},
+        tool_manifest: {},
+      };
+      const blocks: SandboxBlock[] = [
+        { id: 'd1', kind: 'detect', vision: 'fixed' },
+        { id: 'p1', kind: 'pick' },
+        { id: 'pl1', kind: 'place', target: 'primary' },
+      ];
+
+      let wsCalls = 0;
+      class R2GuardWs {
+        public static OPEN = 1;
+        public static CLOSED = 3;
+        public readyState = 1;
+        public onopen: any = null;
+        public onmessage: any = null;
+        public onclose: any = null;
+        public onerror: any = null;
+        constructor(_url: string) {
+          wsCalls += 1;
+          setTimeout(() => {
+            this.onopen?.({});
+            this.onmessage?.({ data: JSON.stringify({ type: 'epoch_sync', epoch_id: 1 }) });
+          }, 0);
+        }
+        send() {
+          wsCalls += 1;
+        }
+        close() {
+          this.readyState = 3;
+        }
+      }
+
+      try {
+        (globalThis as any).WebSocket = R2GuardWs;
+
+        // 1. Omitted active_tool in /api/v1/sandbox/state MUST fail with PLAN_STALE even when expectedTool === 'default'
+        globalThis.fetch = (async (url: RequestInfo | URL) => {
+          const u = String(url);
+          if (u.includes('api/v1/safety/describe')) {
+            return { ok: true, status: 200, json: async () => ({ device: { follower: 'b601dm', dof: 7 } }) } as Response;
+          }
+          if (u.includes('api/v1/sandbox/state')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ mode: 'none', active_scene: 'template_coffee' }),
+            } as Response;
+          }
+          return { ok: true, status: 200, json: async () => ({}) } as Response;
+        }) as typeof fetch;
+
+        const missingToolAdapter = new ArmdLiveAdapter();
+        await missingToolAdapter.init('./', { apiBaseUrl: 'http://192.168.42.1:8080' });
+        await missingToolAdapter.loadBundle(bundleA, 42);
+        await missingToolAdapter.setConfig({ ...getTemplate('template_coffee')!.initialConfig, toolId: 'default', keepoutActive: false });
+        wsCalls = 0;
+
+        const missCyc = await missingToolAdapter.runCycle();
+        expect(missCyc.success).toBe(false);
+        expect(missCyc.code).toBe('PLAN_STALE');
+        const missBlk = await missingToolAdapter.runSandboxBlocksLive(
+          blocks,
+          { ...getTemplate('template_coffee')!.initialConfig, toolId: 'default', keepoutActive: false }
+        );
+        expect(missBlk.success).toBe(false);
+        expect(missBlk.code).toBe('PLAN_STALE');
+        expect(wsCalls).toBe(0);
+        await missingToolAdapter.destroy();
+
+        // 2. Endpoint switch during verifyRemoteBundleSyncState (GET sandbox/state) aborts runCycle & runSandboxBlocksLive with ENDPOINT_CHANGED and 0 WS calls
+        let resolveSlowState!: (r: Response) => void;
+        globalThis.fetch = (async (url: RequestInfo | URL) => {
+          const u = String(url);
+          if (u.includes('api/v1/safety/describe')) {
+            return { ok: true, status: 200, json: async () => ({ device: { follower: 'b601dm', dof: 7 } }) } as Response;
+          }
+          if (u.includes('api/v1/sandbox/state')) {
+            return await new Promise<Response>((r) => {
+              resolveSlowState = r;
+            });
+          }
+          return { ok: true, status: 200, json: async () => ({}) } as Response;
+        }) as typeof fetch;
+
+        const switchSyncAdapter = new ArmdLiveAdapter();
+        await switchSyncAdapter.init('./', { apiBaseUrl: 'http://192.168.42.1:8080' });
+        await switchSyncAdapter.loadBundle(bundleA, 42);
+        await switchSyncAdapter.setConfig({ ...getTemplate('template_coffee')!.initialConfig, toolId: 'default', keepoutActive: false });
+        wsCalls = 0;
+
+        const cycPromise = switchSyncAdapter.runCycle();
+        await new Promise((r) => setTimeout(r, 10));
+        switchSyncAdapter.configureEndpoint('http://192.168.42.2:8080');
+        resolveSlowState({
+          ok: true,
+          status: 200,
+          json: async () => ({ mode: 'sim', active_scene: 'template_coffee', active_tool: 'default' }),
+        } as Response);
+        const switchedCyc = await cycPromise;
+        expect(switchedCyc.success).toBe(false);
+        expect(switchedCyc.code).toBe('ENDPOINT_CHANGED');
+        expect(wsCalls).toBe(0);
+
+        // Repeat for runSandboxBlocksLive
+        await switchSyncAdapter.loadBundle(bundleA, 42);
+        const blkPromise = switchSyncAdapter.runSandboxBlocksLive(
+          blocks,
+          { ...getTemplate('template_coffee')!.initialConfig, toolId: 'default', keepoutActive: false }
+        );
+        await new Promise((r) => setTimeout(r, 10));
+        switchSyncAdapter.configureEndpoint('http://192.168.42.3:8080');
+        resolveSlowState({
+          ok: true,
+          status: 200,
+          json: async () => ({ mode: 'sim', active_scene: 'template_coffee', active_tool: 'default' }),
+        } as Response);
+        const switchedBlk = await blkPromise;
+        expect(switchedBlk.success).toBe(false);
+        expect(switchedBlk.code).toBe('ENDPOINT_CHANGED');
+        expect(wsCalls).toBe(0);
+        await switchSyncAdapter.destroy();
+
+        // 3. Endpoint switch during sendRevisionedWrite (GET workspace/keepout) rejects with ENDPOINT_CHANGED, keeps keepoutRevision null, and opens 0 WS
+        let resolveSlowKeepoutGet!: (r: Response) => void;
+        globalThis.fetch = (async (url: RequestInfo | URL) => {
+          const u = String(url);
+          if (u.includes('api/v1/workspace/keepout')) {
+            return await new Promise<Response>((r) => {
+              resolveSlowKeepoutGet = r;
+            });
+          }
+          return { ok: true, status: 200, json: async () => ({}) } as Response;
+        }) as typeof fetch;
+
+        const revRaceAdapter = new ArmdLiveAdapter();
+        revRaceAdapter.configureEndpoint('http://192.168.42.10:8080');
+        wsCalls = 0;
+        const keepoutWritePromise = revRaceAdapter.setKeepout([]);
+        await new Promise((r) => setTimeout(r, 10));
+        revRaceAdapter.configureEndpoint('http://192.168.42.11:8080');
+        resolveSlowKeepoutGet({
+          ok: true,
+          status: 200,
+          json: async () => ({ boxes: [], revision: 77 }),
+        } as Response);
+        await expect(keepoutWritePromise).rejects.toThrow(/Endpoint changed/);
+        expect(revRaceAdapter.getKeepoutRevision()).toBeNull();
+        expect(wsCalls).toBe(0);
+        await revRaceAdapter.destroy();
+      } finally {
+        (globalThis as any).WebSocket = origWs;
+        globalThis.fetch = origFetch;
+      }
     });
   });
 });
