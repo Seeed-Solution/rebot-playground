@@ -4,14 +4,21 @@
  */
 
 import type {
+  ArmdDetectionHit,
+  ArmdDetectionResult,
+  ArmdProbeResult,
   BundleFile,
   EpisodeRunResult,
   GeomMeta,
   JobRunConfig,
+  RobotId,
+  SandboxBlock,
   SimAdapter,
   SimMode,
   SimSnapshot,
 } from './types.ts';
+
+const POSE_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
 export class ArmdLiveAdapter implements SimAdapter {
   public readonly mode: SimMode = 'armd';
@@ -53,6 +60,38 @@ export class ArmdLiveAdapter implements SimAdapter {
 
   public getBaseUrl(): string {
     return this.baseUrl;
+  }
+
+  public getApiBaseUrl(): string {
+    return this.apiBaseUrl;
+  }
+
+  public configureEndpoint(apiBaseUrl: string): void {
+    const trimmed = apiBaseUrl.trim();
+    if (!trimmed) return;
+    const normalized = trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
+    if (normalized === this.apiBaseUrl) return;
+    this.stopHeartbeat();
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch (_) {}
+      this.ws = null;
+    }
+    this.generation = 0;
+    this.epochId = 0;
+    this.epochSeen = false;
+    this.leaseHolder = null;
+    this.leaseBusy = false;
+    this.connected = false;
+    this.apiBaseUrl = normalized;
+    try {
+      const u = new URL(this.apiBaseUrl);
+      const wsProto = u.protocol === 'https:' ? 'wss:' : 'ws:';
+      this.wsUrl = `${wsProto}//${u.host}/api/v1/ws?obs_hz=10`;
+    } catch (_) {
+      this.wsUrl = 'ws://127.0.0.1:8080/api/v1/ws?obs_hz=10';
+    }
   }
 
   public resolveApiUrl(relPath: string): string {
@@ -958,6 +997,594 @@ export class ArmdLiveAdapter implements SimAdapter {
       try {
         await this.sendCommand('/api/v1/motion/stop', {});
       } catch (_) {}
+    }
+  }
+
+  public async emergencyStop(): Promise<void> {
+    await this.stop().catch(() => {});
+    try {
+      const url = this.resolveApiUrl('api/v1/safety/e_stop');
+      await fetch(this.toFetchUrl(url), { method: 'POST' });
+    } catch (_) {}
+  }
+
+  private async fetchJsonSafe(relPath: string, timeoutMs = 4000): Promise<{ ok: boolean; status: number; data: any }> {
+    const url = this.toFetchUrl(this.resolveApiUrl(relPath));
+    const hasAbort = typeof AbortController !== 'undefined';
+    const ctl = hasAbort ? new AbortController() : null;
+    const timer = ctl ? setTimeout(() => ctl.abort(), timeoutMs) : null;
+    try {
+      const res = await fetch(url, ctl ? { signal: ctl.signal } : undefined);
+      const data = await res.json().catch(() => null);
+      return { ok: Boolean(res.ok), status: res.status ?? (res.ok ? 200 : 500), data };
+    } catch (err: any) {
+      return { ok: false, status: 0, data: { error: err?.message || 'FETCH_ERROR' } };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  private inferRobotFromSchema(schema: any): RobotId | null {
+    if (!schema || typeof schema !== 'object') return null;
+    const rawName = String(
+      schema.robot ?? schema.profile ?? schema.arm ?? schema.model ?? ''
+    ).toLowerCase();
+    if (rawName.includes('so-arm101') || rawName.includes('so101')) return 'so-arm101';
+    if (rawName.includes('b601')) return 'b601dm';
+    const dof = Number(schema.dof ?? schema.arm_dof);
+    if (dof === 6) return 'so-arm101';
+    if (dof === 7) return 'b601dm';
+    return null;
+  }
+
+  public async probeDevice(): Promise<ArmdProbeResult> {
+    if (typeof window !== 'undefined' && typeof location !== 'undefined') {
+      try {
+        const target = new URL(this.apiBaseUrl);
+        const isLoopback =
+          target.hostname === '127.0.0.1' ||
+          target.hostname === 'localhost' ||
+          target.hostname === '[::1]';
+        if (location.protocol === 'https:' && target.protocol === 'http:' && !isLoopback) {
+          return {
+            reachable: false,
+            apiBaseUrl: this.apiBaseUrl,
+            mixedContentBlocked: true,
+            error: 'MIXED_CONTENT',
+            capabilities: {},
+            poses: [],
+            keepoutCount: 0,
+          };
+        }
+      } catch (_) {}
+    }
+
+    const [schemaRes, safetyRes, posesRes, keepoutRes, obsRes] = await Promise.all([
+      this.fetchJsonSafe('api/v1/observation/schema'),
+      this.fetchJsonSafe('api/v1/safety/describe'),
+      this.fetchJsonSafe('api/v1/poses'),
+      this.fetchJsonSafe('api/v1/workspace/keepout'),
+      this.fetchJsonSafe('api/v1/observation'),
+    ]);
+
+    const reachable = schemaRes.ok || safetyRes.ok || obsRes.ok;
+    if (!reachable) {
+      const errMsg =
+        schemaRes.data?.error || safetyRes.data?.error || obsRes.data?.error || 'CONNECTION';
+      this.connected = false;
+      return {
+        reachable: false,
+        apiBaseUrl: this.apiBaseUrl,
+        error: String(errMsg),
+        capabilities: {},
+        poses: [],
+        keepoutCount: 0,
+      };
+    }
+
+    this.connected = true;
+    if (obsRes.ok && typeof obsRes.data?.epoch_id === 'number' && Number.isFinite(obsRes.data.epoch_id)) {
+      this.epochId = obsRes.data.epoch_id;
+      this.epochSeen = true;
+    }
+
+    const schema = schemaRes.ok ? schemaRes.data : {};
+    const safetyRaw = safetyRes.ok ? safetyRes.data : null;
+    const rawPoses = posesRes.ok
+      ? Array.isArray(posesRes.data)
+        ? posesRes.data
+        : posesRes.data?.poses ?? []
+      : [];
+    const poses = rawPoses
+      .filter((p: any) => p && typeof p.name === 'string')
+      .map((p: any) => ({
+        name: String(p.name),
+        ...(Array.isArray(p.positions) ? { positions: p.positions.map(Number) } : {}),
+      }));
+
+    const keepoutBoxes = keepoutRes.ok
+      ? Array.isArray(keepoutRes.data)
+        ? keepoutRes.data
+        : keepoutRes.data?.boxes ?? []
+      : [];
+
+    const obs = obsRes.ok ? obsRes.data : null;
+    const physicalEstop = Boolean(
+      safetyRaw?.hardware?.physical_estop ?? safetyRaw?.physical_estop ?? true
+    );
+
+    return {
+      reachable: true,
+      apiBaseUrl: this.apiBaseUrl,
+      robot: this.inferRobotFromSchema(schema),
+      dof: typeof schema?.dof === 'number' ? schema.dof : undefined,
+      armDof: typeof schema?.arm_dof === 'number' ? schema.arm_dof : undefined,
+      capabilities: schema?.capabilities && typeof schema.capabilities === 'object' ? schema.capabilities : {},
+      safety: safetyRaw
+        ? { physical_estop: physicalEstop, limits: safetyRaw.limits, raw: safetyRaw }
+        : undefined,
+      poses,
+      keepoutCount: Array.isArray(keepoutBoxes) ? keepoutBoxes.length : 0,
+      observation: obs
+        ? {
+            safety_state: obs.safety_state,
+            is_torqued: obs.is_torqued,
+            fault: obs.fault ?? null,
+            lease_owner: obs.lease_owner ?? obs.lease_holder ?? null,
+            lease_busy: Boolean(obs.lease_busy),
+            positions: obs.positions ?? obs.state?.positions,
+          }
+        : undefined,
+    };
+  }
+
+  public async listPoses(): Promise<Array<{ name: string; positions?: number[] }>> {
+    const res = await this.fetchJsonSafe('api/v1/poses');
+    if (!res.ok) return [];
+    const raw = Array.isArray(res.data) ? res.data : res.data?.poses ?? [];
+    return raw
+      .filter((p: any) => p && typeof p.name === 'string')
+      .map((p: any) => ({
+        name: String(p.name),
+        ...(Array.isArray(p.positions) ? { positions: p.positions.map(Number) } : {}),
+      }));
+  }
+
+  public async ensureLease(force = false): Promise<{ ok: boolean; holder?: string; generation?: number }> {
+    if (!force && this.generation > 0 && !this.leaseBusy) {
+      return { ok: true, holder: this.leaseHolder ?? this.clientId, generation: this.generation };
+    }
+    const res = await this.acquireLease(force);
+    if (res.ok) {
+      this.leaseBusy = false;
+      this.leaseHolder = this.clientId;
+    }
+    return res;
+  }
+
+  private async requireLease(force = false): Promise<void> {
+    const res = await this.ensureLease(force);
+    if (!res.ok) {
+      const err: any = new Error(`Control lease held by '${res.holder || 'other'}'.`);
+      err.code = 'LEASE_BUSY';
+      err.holder = res.holder || 'other';
+      throw err;
+    }
+  }
+
+  public async savePose(name: string, positions?: number[]): Promise<any> {
+    const clean = String(name ?? '').trim();
+    if (!POSE_NAME_RE.test(clean)) {
+      const err: any = new Error(`Invalid pose name '${clean}'. Expected /^[A-Za-z0-9_-]{1,64}$/.`);
+      err.code = 'INVALID_COMMAND';
+      throw err;
+    }
+    await this.requireLease(false);
+    const body: Record<string, any> = { name: clean };
+    if (positions) {
+      body.positions = positions.map(Number);
+    }
+    return await this.sendCommand('/api/v1/poses/save', body);
+  }
+
+  public async moveToPose(name: string, speedScale = 0.25): Promise<any> {
+    const clean = String(name ?? '').trim();
+    if (!POSE_NAME_RE.test(clean)) {
+      const err: any = new Error(`Invalid pose name '${clean}'.`);
+      err.code = 'INVALID_COMMAND';
+      throw err;
+    }
+    const safeSpeed = Math.min(0.3, Math.max(0.1, Number.isFinite(speedScale) ? speedScale : 0.25));
+    await this.requireLease(false);
+    await this.sendCommand('/api/v1/torque', { enable: true });
+    return await this.sendCommand('/api/v1/action/move_to_pose', {
+      name: clean,
+      speed_scale: safeSpeed,
+    });
+  }
+
+  public async setKeepout(
+    boxes: Array<{ name: string; min_m: [number, number, number]; max_m: [number, number, number] }>
+  ): Promise<any> {
+    if (boxes.length > 16) {
+      const err: any = new Error('Keepout box count cannot exceed 16.');
+      err.code = 'INVALID_COMMAND';
+      throw err;
+    }
+    await this.requireLease(false);
+    return await this.sendCommand('/api/v1/workspace/keepout', {
+      boxes: boxes.map((b) => ({
+        name: b.name,
+        min_m: [b.min_m[0], b.min_m[1], b.min_m[2]],
+        max_m: [b.max_m[0], b.max_m[1], b.max_m[2]],
+      })),
+    });
+  }
+
+  public async setCollisionGuard(
+    enabled: boolean,
+    sensitivity: 'low' | 'medium' | 'high' = 'medium'
+  ): Promise<any> {
+    await this.requireLease(false);
+    return await this.sendCommand('/api/v1/safety/collision', { enabled, sensitivity });
+  }
+
+  public async triggerDetection(opts?: {
+    label?: string | null;
+    minScore?: number;
+    waitMs?: number;
+  }): Promise<ArmdDetectionResult> {
+    const waitMs = Math.max(0, Math.min(5000, Math.round(opts?.waitMs ?? 2500)));
+    const minScore = typeof opts?.minScore === 'number' ? opts.minScore : 0.3;
+    const wantLabel = opts?.label ? opts.label.trim().toLowerCase() : null;
+
+    let body: any = null;
+    try {
+      const trigUrl = this.toFetchUrl(this.resolveApiUrl(`api/v1/detection/trigger?wait_ms=${waitMs}`));
+      let res = await fetch(trigUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pipelines: ['yolo'] }),
+      });
+      if (res.status === 404) {
+        const latestUrl = this.toFetchUrl(this.resolveApiUrl(`api/v1/detection/latest?wait_ms=${waitMs}`));
+        res = await fetch(latestUrl);
+      }
+      if (!res.ok) {
+        return {
+          ok: false,
+          detections: [],
+          allLabels: [],
+          error: `HTTP ${res.status}`,
+        };
+      }
+      body = await res.json();
+    } catch (err: any) {
+      return {
+        ok: false,
+        detections: [],
+        allLabels: [],
+        error: err?.message || 'CONNECTION',
+      };
+    }
+
+    const frameId = typeof body?.frame_id === 'number' ? body.frame_id : undefined;
+    const tsMs = typeof body?.ts_ms === 'number' ? body.ts_ms : undefined;
+    const rawList: any[] = Array.isArray(body?.detections)
+      ? body.detections
+      : Array.isArray(body?.results)
+        ? body.results
+        : [];
+
+    const allLabelSet = new Set<string>();
+    const hits: ArmdDetectionHit[] = [];
+
+    for (const d of rawList) {
+      if (!d || typeof d !== 'object') continue;
+      const lbl = String(d.label ?? d.class_name ?? d.name ?? '').trim();
+      if (lbl) allLabelSet.add(lbl);
+      const score = Number(d.score ?? d.confidence ?? d.prob ?? 0);
+      const rawBox = d.box_norm ?? d.bbox_norm ?? d.box;
+      if (!Array.isArray(rawBox) || rawBox.length < 4) continue;
+      const boxNorm: [number, number, number, number] = [
+        Number(rawBox[0]),
+        Number(rawBox[1]),
+        Number(rawBox[2]),
+        Number(rawBox[3]),
+      ];
+      if (!boxNorm.every((n) => Number.isFinite(n))) continue;
+      if (score < minScore) continue;
+      if (wantLabel && lbl.toLowerCase() !== wantLabel) continue;
+      hits.push({
+        label: lbl || 'object',
+        score,
+        box_norm: boxNorm,
+        ...(typeof d.frame_id === 'number' ? { frame_id: d.frame_id } : frameId !== undefined ? { frame_id: frameId } : {}),
+        ...(typeof d.ts_ms === 'number' ? { ts_ms: d.ts_ms } : tsMs !== undefined ? { ts_ms: tsMs } : {}),
+      });
+    }
+
+    hits.sort((a, b) => b.score - a.score);
+    return {
+      ok: true,
+      detections: hits,
+      allLabels: Array.from(allLabelSet),
+      frameId,
+      tsMs,
+    };
+  }
+
+  public async runSandboxBlocksLive(
+    blocks: SandboxBlock[],
+    config: JobRunConfig,
+    opts?: {
+      speedScaleCap?: number;
+      targetLabel?: string | null;
+      onBlockStart?: (index: number, block: SandboxBlock) => void;
+      onProgress?: (snapshot: SimSnapshot) => void;
+      signal?: AbortSignal;
+    }
+  ): Promise<EpisodeRunResult> {
+    const startTime = Date.now();
+    const stagesCompleted: Record<string, boolean> = {};
+    const speedCap = Math.min(0.3, Math.max(0.1, opts?.speedScaleCap ?? 0.3));
+    const speedScale = Math.min(speedCap, Math.max(0.1, config.speedScale ?? 0.3));
+
+    if (config.policyEnabled) {
+      return {
+        success: false,
+        code: 'INVALID_COMMAND',
+        message: 'Learned policy closed-loop servoing requires rebot-policy daemon.',
+        cycleTimeS: 0,
+        simTimeS: 0,
+        stagesCompleted,
+        collisionOccurred: false,
+        torqueHoldOccurred: false,
+        finalIo: {},
+      };
+    }
+
+    if (config.toolId === 'suction' || config.toolId === 'screwdriver') {
+      return {
+        success: false,
+        code: 'INVALID_COMMAND',
+        message: `Tool '${config.toolId}' requires external hardware IO not driven by armd in live mode.`,
+        cycleTimeS: 0,
+        simTimeS: 0,
+        stagesCompleted,
+        collisionOccurred: false,
+        torqueHoldOccurred: false,
+        finalIo: {},
+      };
+    }
+
+    try {
+      await this.requireLease(false);
+    } catch (err: any) {
+      return {
+        success: false,
+        code: err?.code || 'CONNECTION',
+        message: err?.message || 'Unable to acquire armd lease.',
+        cycleTimeS: 0,
+        simTimeS: 0,
+        stagesCompleted,
+        collisionOccurred: false,
+        torqueHoldOccurred: false,
+        finalIo: {},
+      };
+    }
+
+    let failedBlockId: string | undefined;
+    let failedBlockIndex: number | undefined;
+    let detectedHit: ArmdDetectionHit | null = null;
+    let approachHeightM = 0.08;
+
+    const checkAbort = () => {
+      if (opts?.signal?.aborted) {
+        const err: any = new Error('Execution aborted by user.');
+        err.code = 'CANCELLED';
+        throw err;
+      }
+    };
+
+    try {
+      checkAbort();
+      await this.sendCommand('/api/v1/torque', { enable: true });
+      stagesCompleted.torque_enabled = true;
+
+      await this.sendCommand('/api/v1/motion/home', {});
+      stagesCompleted.home = true;
+
+      const snap0 = await this.getSnapshot();
+      if (snap0 && opts?.onProgress) opts.onProgress(snap0);
+
+      for (let idx = 0; idx < blocks.length; idx++) {
+        checkAbort();
+        const blk = blocks[idx];
+        failedBlockId = blk.id;
+        failedBlockIndex = idx;
+        opts?.onBlockStart?.(idx, blk);
+        const stepTag = `Step ${idx + 1}/${blocks.length}: ${blk.kind}`;
+
+        switch (blk.kind) {
+          case 'detect': {
+            const vision = blk.vision ?? 'fixed';
+            if (vision === 'fixed') {
+              detectedHit = null;
+              stagesCompleted.detect_fixed = true;
+            } else {
+              await this.sendCommand('/api/v1/action/move_to_pose', {
+                name: 'scan',
+                speed_scale: speedScale,
+                tag: `${stepTag} (scan)`,
+              });
+              stagesCompleted.scan = true;
+              const detRes = await this.triggerDetection({
+                label: blk.targetLabel?.trim() || opts?.targetLabel || null,
+                minScore: 0.35,
+                waitMs: 2500,
+              });
+              if (!detRes.ok || detRes.detections.length === 0) {
+                const err: any = new Error(
+                  detRes.error
+                    ? `Detection error: ${detRes.error}`
+                    : `No matching target detected (saw: ${detRes.allLabels.join(', ') || 'none'}).`
+                );
+                err.code = 'TARGET_LOST';
+                throw err;
+              }
+              detectedHit = detRes.detections[0];
+              stagesCompleted.detected = true;
+            }
+            break;
+          }
+
+          case 'pick': {
+            if (detectedHit) {
+              const dryUrl = this.toFetchUrl(this.resolveApiUrl('api/v1/action/grasp'));
+              const dryBody: Record<string, any> = {
+                label: detectedHit.label,
+                box_norm: detectedHit.box_norm,
+                dry_run: true,
+              };
+              if (detectedHit.frame_id !== undefined) dryBody.frame_id = detectedHit.frame_id;
+              if (detectedHit.ts_ms !== undefined) dryBody.ts_ms = detectedHit.ts_ms;
+              const dryRes = await fetch(dryUrl, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(dryBody),
+              });
+              if (dryRes.ok) {
+                const dryJson = await dryRes.json().catch(() => null);
+                if (dryJson && dryJson.reachable === false) {
+                  const err: any = new Error(dryJson.message || 'Detected target is out of reach.');
+                  err.code = dryJson.code || 'IK_UNREACHABLE';
+                  throw err;
+                }
+              }
+              const graspBody: Record<string, any> = {
+                label: detectedHit.label,
+                box_norm: detectedHit.box_norm,
+                tag: `${stepTag} (${detectedHit.label})`,
+              };
+              if (detectedHit.frame_id !== undefined) graspBody.frame_id = detectedHit.frame_id;
+              if (detectedHit.ts_ms !== undefined) graspBody.ts_ms = detectedHit.ts_ms;
+              const graspRes = await this.sendCommand('/api/v1/action/grasp', graspBody);
+              if (graspRes?.action?.holding === false || graspRes?.holding === false) {
+                const err: any = new Error('Gripper closed without holding detected target.');
+                err.code = 'NOT_HOLDING';
+                throw err;
+              }
+              stagesCompleted.picked = true;
+            } else {
+              await this.sendCommand('/api/v1/action/gripper', { command: 'open', tag: `${stepTag} (open)` });
+              await this.sendCommand('/api/v1/action/move_to_pose', {
+                name: 'pick_target',
+                speed_scale: speedScale,
+                tag: `${stepTag} (pick_target)`,
+              });
+              const closeRes = await this.sendCommand('/api/v1/action/gripper', {
+                command: 'close',
+                grasp: true,
+                tag: `${stepTag} (close)`,
+              });
+              if (closeRes?.action?.holding === false || closeRes?.holding === false) {
+                const err: any = new Error('Gripper closed without holding workpiece at pick_target.');
+                err.code = 'NOT_HOLDING';
+                throw err;
+              }
+              stagesCompleted.picked = true;
+            }
+            break;
+          }
+
+          case 'via': {
+            if (blk.clearance !== 'bypass' && typeof blk.viaZ === 'number' && Number.isFinite(blk.viaZ)) {
+              approachHeightM = Math.max(0.03, Math.min(0.25, blk.viaZ));
+            } else {
+              approachHeightM = 0.08;
+            }
+            stagesCompleted.via = true;
+            break;
+          }
+
+          case 'station': {
+            const ms = Math.min(3000, Math.max(100, Math.round((blk.dwellS ?? config.dwellS ?? 1.0) * 1000)));
+            const endAt = Date.now() + ms;
+            while (Date.now() < endAt) {
+              checkAbort();
+              await new Promise((r) => setTimeout(r, Math.min(50, Math.max(5, endAt - Date.now()))));
+            }
+            stagesCompleted.station = true;
+            break;
+          }
+
+          case 'place': {
+            const tgt = blk.target ?? 'primary';
+            const poseName = tgt === 'ng_bin' ? 'bin_ng' : tgt === 'tray' ? 'tray' : 'primary';
+            await this.sendCommand('/api/v1/action/place', {
+              pose: poseName,
+              approach_height_m: approachHeightM,
+              release: true,
+              retreat: true,
+              speed_scale: speedScale,
+              tag: `${stepTag} (${poseName})`,
+            });
+            stagesCompleted[`placed_${poseName}`] = true;
+            break;
+          }
+        }
+
+        const stepSnap = await this.getSnapshot();
+        if (stepSnap && opts?.onProgress) opts.onProgress(stepSnap);
+      }
+
+      checkAbort();
+      await this.sendCommand('/api/v1/motion/home', {});
+      stagesCompleted.returned_home = true;
+
+      const finalSnap = await this.getSnapshot();
+      if (finalSnap && opts?.onProgress) opts.onProgress(finalSnap);
+
+      const elapsedS = (Date.now() - startTime) / 1000;
+      return {
+        success: true,
+        code: null,
+        cycleTimeS: elapsedS,
+        simTimeS: elapsedS,
+        stagesCompleted,
+        collisionOccurred: false,
+        torqueHoldOccurred: false,
+        finalIo: finalSnap?.io ?? {},
+      };
+    } catch (err: any) {
+      await this.stop().catch(() => {});
+      const elapsedS = (Date.now() - startTime) / 1000;
+      const rawMsg = err?.message || String(err);
+      let code: any = err?.code || null;
+      if (!code) {
+        const match = rawMsg.match(/[A-Z][A-Z0-9_]{2,}/);
+        code = match ? match[0] : 'FAILED';
+      }
+      return {
+        success: false,
+        code,
+        message: rawMsg,
+        cycleTimeS: elapsedS,
+        simTimeS: elapsedS,
+        stagesCompleted,
+        collisionOccurred: code === 'COLLISION',
+        torqueHoldOccurred: code === 'TORQUE_HOLD',
+        finalIo: {},
+        failedBlockId,
+        failedBlockIndex,
+      };
+    } finally {
+      if (this.generation > 0) {
+        await this.releaseLease().catch(() => {});
+      }
+      this.leaseHolder = null;
+      this.stopHeartbeat();
     }
   }
 

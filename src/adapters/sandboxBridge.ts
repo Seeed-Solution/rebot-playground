@@ -1,0 +1,503 @@
+/**
+ * Standardized Host / Agent Bridge (`rebot-sandbox/v1`) for reBot Cyclops.
+ * Exposes both `window.__REBOT_SANDBOX__` and a typed `postMessage` JSON-RPC channel.
+ */
+
+import type {
+  EpisodeRunResult,
+  JobRunConfig,
+  SandboxBlock,
+  SandboxSceneSpec,
+  SandboxTemplateId,
+} from './types.ts';
+import type { TemplateSandboxCapabilities } from '../engine/sandboxSpec.ts';
+import {
+  PageBridgeClient,
+  extractHashConnectTarget,
+  stripBridgeHashFromUrl,
+  type ConnectTarget,
+  type HashWindowLike,
+  type PageBridgeEventDescriptor,
+  type PageBridgeMethodDescriptor,
+  type PageBridgeStatus,
+  type PageBridgeWebSocketFactory,
+} from './pageBridgeClient.ts';
+
+export type MethodDescriptor = PageBridgeMethodDescriptor;
+
+export const SANDBOX_BRIDGE_PROTOCOL = 'rebot-sandbox/v1' as const;
+
+export type SandboxBridgeMethod =
+  | 'getState'
+  | 'applyPatch'
+  | 'runTest'
+  | 'runBatch'
+  | 'reset'
+  | 'exportArtifact';
+
+export type SandboxBridgeEventName =
+  | 'ready'
+  | 'stateChanged'
+  | 'runStarted'
+  | 'runCompleted'
+  | 'batchCompleted'
+  | 'reset'
+  | (string & {});
+
+export interface SandboxBridgeRequest {
+  protocol: typeof SANDBOX_BRIDGE_PROTOCOL;
+  id: string;
+  method: SandboxBridgeMethod;
+  params?: unknown;
+}
+
+export interface SandboxBridgeError {
+  code: string;
+  message: string;
+}
+
+export interface SandboxBridgeResponse {
+  protocol: typeof SANDBOX_BRIDGE_PROTOCOL;
+  id: string;
+  ok: boolean;
+  result?: unknown;
+  error?: SandboxBridgeError;
+}
+
+export interface SandboxBridgeEvent {
+  protocol: typeof SANDBOX_BRIDGE_PROTOCOL;
+  event: SandboxBridgeEventName;
+  payload: unknown;
+}
+
+export interface SandboxStateSnapshot {
+  mode: 'campaign' | 'sandbox';
+  templateId: SandboxTemplateId;
+  scene: SandboxSceneSpec;
+  blocks: SandboxBlock[];
+  config: JobRunConfig;
+  lastResult: EpisodeRunResult | null;
+  capabilities: TemplateSandboxCapabilities;
+}
+
+export interface SandboxArtifactExport {
+  protocol: typeof SANDBOX_BRIDGE_PROTOCOL;
+  templateId: SandboxTemplateId;
+  deployProfile: unknown;
+  pythonScript: string;
+  scene: SandboxSceneSpec;
+  blocks: SandboxBlock[];
+}
+
+export interface SandboxBridgeController {
+  getState: () => SandboxStateSnapshot;
+  applyPatch: (
+    patch: unknown
+  ) => Promise<{ ok: boolean; state?: SandboxStateSnapshot; error?: { code: string; message: string } }>;
+  runTest: (seed?: number) => Promise<EpisodeRunResult>;
+  runBatch: (count?: number) => Promise<unknown>;
+  reset: (seed?: number) => Promise<SandboxStateSnapshot>;
+  exportArtifact: () => SandboxArtifactExport;
+}
+
+export type SandboxBridgeListener = (event: SandboxBridgeEvent) => void;
+
+export interface SandboxBridgeApi {
+  readonly protocol: typeof SANDBOX_BRIDGE_PROTOCOL;
+  getState: () => SandboxStateSnapshot;
+  applyPatch: (
+    patch: unknown
+  ) => Promise<{ ok: boolean; state?: SandboxStateSnapshot; error?: { code: string; message: string } }>;
+  runTest: (seed?: number) => Promise<EpisodeRunResult>;
+  runBatch: (count?: number) => Promise<unknown>;
+  reset: (seed?: number) => Promise<SandboxStateSnapshot>;
+  exportArtifact: () => SandboxArtifactExport;
+  subscribe: (fn: SandboxBridgeListener) => () => void;
+}
+
+declare global {
+  interface Window {
+    __REBOT_SANDBOX__?: SandboxBridgeApi;
+  }
+}
+
+const ALLOWED_METHODS = new Set<string>([
+  'getState',
+  'applyPatch',
+  'runTest',
+  'runBatch',
+  'reset',
+  'exportArtifact',
+]);
+
+export const SANDBOX_BRIDGE_METHODS: MethodDescriptor[] = [
+  {
+    name: 'getState',
+    kind: 'read',
+    summary: 'Return current cell mode, template, scene obstacles/chaos, workflow blocks, config, last result, and capabilities.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {},
+    },
+    examples: [{}],
+    timeoutMs: 5000,
+  },
+  {
+    name: 'applyPatch',
+    kind: 'write',
+    summary: 'Atomically validate and apply a partial update to template, scene, blocks, tool, or process/safety parameters.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        templateId: {
+          type: 'string',
+          enum: ['template_coffee', 'template_pcb', 'template_so101_pick', 'template_screwdriver'],
+        },
+        scene: {
+          type: 'object',
+          properties: {
+            dividerHeightMm: { type: 'integer', enum: [0, 50, 80, 110] },
+            aoiColumnEnabled: { type: 'boolean' },
+            shuttleMode: { type: 'string', enum: ['off', 'normal', 'fast'] },
+            jitterMm: { type: 'integer', enum: [0, 15, 28] },
+            ngRatePct: { type: 'integer', enum: [0, 30, 100] },
+          },
+        },
+        blocks: { type: 'array' },
+        toolId: { type: 'string' },
+        speedScale: { type: 'number', minimum: 0.1, maximum: 1.0 },
+        linearSpeedMps: { type: 'number', minimum: 0.01, maximum: 0.5 },
+        viaPointZ: { type: 'number' },
+        dwellS: { type: 'number' },
+        ngSorting: { type: 'boolean' },
+        keepoutActive: { type: 'boolean' },
+        collisionGuard: { type: 'boolean' },
+      },
+    },
+    examples: [
+      { scene: { dividerHeightMm: 80, aoiColumnEnabled: true } },
+      { templateId: 'template_pcb', viaPointZ: 0.11, dwellS: 1.5 },
+    ],
+    timeoutMs: 15000,
+  },
+  {
+    name: 'runTest',
+    kind: 'action',
+    summary: 'Run a single simulated workcell episode and return pass/fail status, cycle time, and diagnostics.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        seed: { type: 'integer', description: 'Optional RNG seed for deterministic episode execution.' },
+      },
+    },
+    examples: [{ seed: 42 }],
+    timeoutMs: 120000,
+  },
+  {
+    name: 'runBatch',
+    kind: 'action',
+    summary: 'Run a batch of 1 to 50 simulated episodes and return aggregated UPH, pass count, and safety metrics.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        count: { type: 'integer', minimum: 1, maximum: 50, description: 'Number of episodes to run (default 10).' },
+      },
+    },
+    examples: [{ count: 10 }],
+    timeoutMs: 300000,
+  },
+  {
+    name: 'reset',
+    kind: 'action',
+    summary: 'Reset the simulation cell to its initial pose and return the updated state snapshot.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        seed: { type: 'integer', description: 'Optional RNG seed for reset.' },
+      },
+    },
+    examples: [{ seed: 42 }],
+    timeoutMs: 30000,
+  },
+  {
+    name: 'exportArtifact',
+    kind: 'read',
+    summary: 'Export the deploy profile JSON, Python 3.8 script, and active scene/block specification.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {},
+    },
+    examples: [{}],
+    timeoutMs: 10000,
+  },
+];
+
+export const SANDBOX_BRIDGE_EVENTS: PageBridgeEventDescriptor[] = [
+  { name: 'ready', summary: 'Emitted once when the simulation engine and scene finish initial load.' },
+  { name: 'stateChanged', summary: 'Emitted after blocks, scene, template, or parameters change.' },
+  { name: 'runStarted', summary: 'Emitted when a single test episode starts.' },
+  { name: 'runCompleted', summary: 'Emitted when a single test episode settles with an EpisodeRunResult.' },
+  { name: 'batchCompleted', summary: 'Emitted when a batch run finishes with a BatchRunResult.' },
+  { name: 'reset', summary: 'Emitted when the simulation cell is reset.' },
+];
+
+export interface InstallSandboxBridgeOptions {
+  webSocketFactory?: PageBridgeWebSocketFactory;
+  autoConnect?: boolean;
+}
+
+export interface InstalledSandboxBridge {
+  emitEvent: (event: SandboxBridgeEvent['event'], payload: unknown) => void;
+  dispose: () => void;
+  connectPageBridge: (target: string | ConnectTarget) => ConnectTarget | null;
+  disconnectPageBridge: () => void;
+  getPageBridgeStatus: () => PageBridgeStatus;
+  onPageBridgeStatusChange: (cb: (status: PageBridgeStatus) => void) => () => void;
+  initialHashTarget?: string | null;
+}
+
+export class BridgeRpcError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = code;
+    this.name = 'BridgeRpcError';
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function extractSeedParam(params: unknown): number | undefined {
+  if (typeof params === 'number' && Number.isFinite(params)) return params;
+  if (isRecord(params) && typeof params.seed === 'number' && Number.isFinite(params.seed)) {
+    return params.seed;
+  }
+  return undefined;
+}
+
+function validateBatchCount(rawCount: unknown): number | undefined {
+  if (rawCount === undefined) return undefined;
+  if (
+    typeof rawCount !== 'number' ||
+    !Number.isInteger(rawCount) ||
+    rawCount < 1 ||
+    rawCount > 50
+  ) {
+    throw new BridgeRpcError(
+      'INVALID_PARAMS',
+      'runBatch count must be an integer between 1 and 50.'
+    );
+  }
+  return rawCount;
+}
+
+function extractCountParam(params: unknown): unknown {
+  if (params === undefined) return undefined;
+  if (isRecord(params)) {
+    if (!('count' in params) || params.count === undefined) return undefined;
+    return params.count;
+  }
+  return params;
+}
+
+/**
+ * Install the `rebot-sandbox/v1` global API, `postMessage` listener, and
+ * `sensecraft-page/v1` WebSocket Page Bridge client on `targetWindow`.
+ */
+export function installSandboxBridge(
+  controller: SandboxBridgeController,
+  targetWindow: Window = window,
+  options: InstallSandboxBridgeOptions = {}
+): InstalledSandboxBridge {
+  const listeners = new Set<SandboxBridgeListener>();
+
+  const runBatch = async (count?: number): Promise<unknown> => {
+    const validCount = validateBatchCount(count);
+    return controller.runBatch(validCount);
+  };
+
+  const dispatchMethod = async (method: string, params: unknown): Promise<unknown> => {
+    if (!ALLOWED_METHODS.has(method)) {
+      throw new BridgeRpcError('UNKNOWN_METHOD', `Unknown bridge method: '${method}'.`);
+    }
+    switch (method as SandboxBridgeMethod) {
+      case 'getState':
+        return controller.getState();
+      case 'applyPatch': {
+        const patchRes = await controller.applyPatch(params);
+        if (!patchRes.ok) {
+          const err = patchRes.error ?? {
+            code: 'INVALID_PATCH',
+            message: 'Patch rejected.',
+          };
+          throw new BridgeRpcError(err.code, err.message);
+        }
+        return patchRes.state ?? patchRes;
+      }
+      case 'runTest':
+        return controller.runTest(extractSeedParam(params));
+      case 'runBatch':
+        return runBatch(extractCountParam(params) as number | undefined);
+      case 'reset':
+        return controller.reset(extractSeedParam(params));
+      case 'exportArtifact':
+        return controller.exportArtifact();
+    }
+  };
+
+  const api: SandboxBridgeApi = {
+    protocol: SANDBOX_BRIDGE_PROTOCOL,
+    getState: () => controller.getState(),
+    applyPatch: (patch: unknown) => controller.applyPatch(patch),
+    runTest: (seed?: number) => controller.runTest(seed),
+    runBatch,
+    reset: (seed?: number) => controller.reset(seed),
+    exportArtifact: () => controller.exportArtifact(),
+    subscribe: (fn: SandboxBridgeListener) => {
+      if (typeof fn !== 'function') return () => {};
+      listeners.add(fn);
+      return () => {
+        listeners.delete(fn);
+      };
+    },
+  };
+
+  targetWindow.__REBOT_SANDBOX__ = api;
+
+  const hashTarget = extractHashConnectTarget(targetWindow as unknown as HashWindowLike);
+
+  const pageBridge = new PageBridgeClient({
+    app: 'rebot-cyclops',
+    version: '1.0.0',
+    title: () => targetWindow.document?.title ?? 'reBot Cyclops',
+    url: () => stripBridgeHashFromUrl(targetWindow.location?.href ?? ''),
+    methods: SANDBOX_BRIDGE_METHODS,
+    events: SANDBOX_BRIDGE_EVENTS,
+    onCall: (method, params) => dispatchMethod(method, params),
+    webSocketFactory: options.webSocketFactory,
+    targetWindow,
+  });
+
+  if (hashTarget && options.autoConnect !== false) {
+    try {
+      pageBridge.connect(hashTarget);
+    } catch {
+      // Status is already recorded as 'error' on PageBridgeClient.
+    }
+  }
+
+  const postResponse = (ev: MessageEvent, response: SandboxBridgeResponse): void => {
+    const replyTarget =
+      ev.source && typeof (ev.source as { postMessage?: unknown }).postMessage === 'function'
+        ? (ev.source as Window)
+        : targetWindow;
+    const targetOrigin = ev.origin && ev.origin !== 'null' ? ev.origin : '*';
+    if (typeof replyTarget?.postMessage === 'function') {
+      replyTarget.postMessage(response, targetOrigin);
+    }
+  };
+
+  const handler: EventListener = (rawEv: Event): void => {
+    const ev = rawEv as MessageEvent;
+    const data = ev.data;
+    if (
+      !isRecord(data) ||
+      data.protocol !== SANDBOX_BRIDGE_PROTOCOL ||
+      typeof data.id !== 'string' ||
+      typeof data.method !== 'string'
+    ) {
+      return;
+    }
+
+    const { id, method, params } = data;
+    if (!ALLOWED_METHODS.has(method)) {
+      postResponse(ev, {
+        protocol: SANDBOX_BRIDGE_PROTOCOL,
+        id,
+        ok: false,
+        error: {
+          code: 'UNKNOWN_METHOD',
+          message: `Unknown bridge method: '${method}'.`,
+        },
+      });
+      return;
+    }
+
+    void (async () => {
+      try {
+        const result = await dispatchMethod(method, params);
+        postResponse(ev, {
+          protocol: SANDBOX_BRIDGE_PROTOCOL,
+          id,
+          ok: true,
+          result,
+        });
+      } catch (err) {
+        const code = err instanceof BridgeRpcError ? err.code : 'BRIDGE_ERROR';
+        const message = err instanceof Error ? err.message : String(err);
+        postResponse(ev, {
+          protocol: SANDBOX_BRIDGE_PROTOCOL,
+          id,
+          ok: false,
+          error: {
+            code,
+            message,
+          },
+        });
+      }
+    })();
+  };
+
+  targetWindow.addEventListener('message', handler);
+
+  const emitEvent = (event: SandboxBridgeEvent['event'], payload: unknown): void => {
+    const msg: SandboxBridgeEvent = {
+      protocol: SANDBOX_BRIDGE_PROTOCOL,
+      event,
+      payload,
+    };
+    for (const fn of Array.from(listeners)) {
+      try {
+        fn(msg);
+      } catch {
+        // Ignore subscriber failures so other listeners continue receiving events.
+      }
+    }
+    const postTarget =
+      targetWindow.parent && targetWindow.parent !== targetWindow
+        ? targetWindow.parent
+        : targetWindow;
+    if (typeof postTarget?.postMessage === 'function') {
+      postTarget.postMessage(msg, '*');
+    }
+    pageBridge.emitEvent(event, payload);
+  };
+
+  const dispose = (): void => {
+    targetWindow.removeEventListener('message', handler);
+    listeners.clear();
+    pageBridge.dispose();
+    if (targetWindow.__REBOT_SANDBOX__ === api) {
+      delete targetWindow.__REBOT_SANDBOX__;
+    }
+  };
+
+  return {
+    emitEvent,
+    dispose,
+    connectPageBridge: (target: string | ConnectTarget) => pageBridge.connect(target),
+    disconnectPageBridge: () => pageBridge.disconnect(),
+    getPageBridgeStatus: () => pageBridge.getStatus(),
+    onPageBridgeStatusChange: (cb: (status: PageBridgeStatus) => void) => pageBridge.onStatusChange(cb),
+    initialHashTarget: hashTarget,
+  };
+}

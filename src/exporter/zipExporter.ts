@@ -7,13 +7,35 @@
 import { strToU8, zipSync } from 'fflate';
 import type {
   BundleFile,
+  CustomSandboxAssetV1,
   EpisodeRunResult,
   FeasibilitySummary,
   JobRunConfig,
+  KeepoutBoxSpec,
   LevelSpec,
   RobotId,
+  SandboxBlock,
+  SandboxSceneSpec,
   SandboxTemplateSpec,
+  SandboxWorkflowSpec,
+  VisionDetectorKind,
+  VisionPresetId,
+  WorkflowPickVision,
 } from '../adapters/types.ts';
+import {
+  computeVisionIonBudget,
+  derivePickVisionFromConfig,
+  resolveVisionPipeline,
+} from '../engine/levels.ts';
+import { deriveRealArmRequirements } from '../engine/realArmDeploy.ts';
+import {
+  defaultBlocksForTemplate,
+  defaultSandboxSceneForTemplate,
+  getTemplateObstacleLayout,
+  isSandboxTemplateId,
+  normalizeSandboxSceneForTemplate,
+  patchSceneWorldXmlAndKeepouts,
+} from '../engine/sandboxSpec.ts';
 
 export interface DeployProfileV1 {
   format: 'rebot-deploy-profile/v1';
@@ -45,12 +67,30 @@ export interface DeployProfileV1 {
       max_m: [number, number, number];
     }>;
   };
+  vision: {
+    preset: VisionPresetId | WorkflowPickVision;
+    detector: VisionDetectorKind;
+    depth: boolean;
+    mask_focus: boolean;
+    onnx_servo: boolean;
+    ion_budget_mb: number;
+    ion_limit_mb: number;
+  };
   program: {
     cycles?: number;
     via_point_z?: number;
     dwell_s?: number;
     ng_sorting?: boolean;
     policy_enabled?: boolean;
+    target_label?: string;
+    custom_asset?: {
+      id: string;
+      name: string;
+      target_label?: string;
+    };
+    workflow?: SandboxWorkflowSpec;
+    sandbox_scene?: SandboxSceneSpec;
+    sandbox_blocks?: SandboxBlock[];
   };
 }
 
@@ -75,13 +115,14 @@ export function buildDeployProfileJson(
   config: JobRunConfig,
   levelOrTemplate: LevelSpec | SandboxTemplateSpec,
   _result?: EpisodeRunResult,
-  bundle?: BundleFile
+  bundle?: BundleFile,
+  customAsset?: CustomSandboxAssetV1 | null
 ): DeployProfileV1 {
-  const robot: RobotId = 'robot' in levelOrTemplate ? levelOrTemplate.robot : 'b601dm';
+  const robot: RobotId = customAsset?.robot ?? ('robot' in levelOrTemplate ? levelOrTemplate.robot : 'b601dm');
 
   // Strict safety clamping: max speed_scale <= 0.3 for first real run on arm, linear <= 0.04 m/s
-  const safeSpeedScale = Math.min(0.3, Math.max(0.1, config.speedScale));
-  const safeLinearMps = Math.min(0.04, Math.max(0.005, config.linearSpeedMps));
+  const safeSpeedScale = Math.min(0.3, Math.max(0.1, finiteOr(config.speedScale, 0.3)));
+  const safeLinearMps = Math.min(0.04, Math.max(0.005, finiteOr(config.linearSpeedMps, 0.04)));
 
   const keepoutBoxes: Array<{
     name: string;
@@ -112,11 +153,22 @@ export function buildDeployProfileJson(
           min_m: [0.198, 0.09, 0.0],
           max_m: [0.212, 0.19, 0.042],
         });
-      } else if (sceneId === 'level5_policy' || sceneId === 'level3_pcb') {
+      } else if (sceneId === 'level5_policy') {
         keepoutBoxes.push({
           name: 'divider_wall',
           min_m: [0.175, -0.07, 0.0],
           max_m: [0.325, -0.06, 0.055],
+        });
+      } else if (sceneId === 'level3_pcb') {
+        keepoutBoxes.push({
+          name: 'divider_wall',
+          min_m: [0.175, -0.07, 0.0],
+          max_m: [0.325, -0.06, 0.055],
+        });
+        keepoutBoxes.push({
+          name: 'aoi_column',
+          min_m: [0.242, -0.082, 0.0],
+          max_m: [0.292, -0.048, 0.155],
         });
       } else if (sceneId.includes('coffee') || sceneId.includes('speed')) {
         keepoutBoxes.push({
@@ -136,7 +188,53 @@ export function buildDeployProfileJson(
     }
   }
 
+  if (config.keepoutActive && isSandboxTemplateId(levelOrTemplate.id) && config.sandboxScene) {
+    const baseSpecs: KeepoutBoxSpec[] = keepoutBoxes.map((b) => ({
+      name: b.name,
+      min: [...b.min_m] as [number, number, number],
+      max: [...b.max_m] as [number, number, number],
+    }));
+    const patched = patchSceneWorldXmlAndKeepouts(
+      '<mujoco><worldbody></worldbody></mujoco>',
+      baseSpecs,
+      levelOrTemplate.id,
+      config.sandboxScene
+    );
+    keepoutBoxes.length = 0;
+    for (const box of patched.keepouts) {
+      keepoutBoxes.push({
+        name: box.name,
+        min_m: box.min_m || box.min,
+        max_m: box.max_m || box.max,
+      });
+    }
+  }
+
+  if (config.keepoutActive && customAsset?.keepoutBoxes?.length) {
+    const existingNames = new Set(keepoutBoxes.map((b) => b.name));
+    for (const box of customAsset.keepoutBoxes) {
+      if (existingNames.has(box.name)) continue;
+      existingNames.add(box.name);
+      keepoutBoxes.push({
+        name: box.name,
+        min_m: (box.min_m || box.min) as [number, number, number],
+        max_m: (box.max_m || box.max) as [number, number, number],
+      });
+    }
+  }
+
   const poses = { ...defaultPosesForRobot(robot), ...(config.taughtPoses || {}) };
+
+  const visionPipe = resolveVisionPipeline(config);
+  const ion = computeVisionIonBudget(visionPipe);
+  const derivedVision =
+    config.sandboxWorkflow?.pickVision ?? derivePickVisionFromConfig(config);
+  const visionPreset =
+    config.visionPreset ?? (config.policyEnabled ? 'closed_loop' : derivedVision);
+  const explicitTargetLabel =
+    config.sandboxBlocks?.find((b) => b.kind === 'detect')?.targetLabel?.trim() ||
+    customAsset?.targetLabel?.trim() ||
+    undefined;
 
   const profile: DeployProfileV1 = {
     format: 'rebot-deploy-profile/v1',
@@ -160,237 +258,57 @@ export function buildDeployProfileJson(
         physical_estop: robot !== 'so-arm101',
       },
     },
+    vision: {
+      preset: visionPreset,
+      detector: visionPipe.detector,
+      depth: visionPipe.depth,
+      mask_focus: visionPipe.maskFocus,
+      onnx_servo: visionPipe.onnxServo,
+      ion_budget_mb: ion.usedMb,
+      ion_limit_mb: ion.totalMb,
+    },
     program: {
       cycles: 10,
-      via_point_z: config.viaPointZ ?? 0.11,
-      dwell_s: config.dwellS ?? 1.5,
+      via_point_z: finiteOr(config.viaPointZ, 0.11),
+      dwell_s: finiteOr(config.dwellS, 1.5),
       ng_sorting: config.ngSorting ?? false,
       policy_enabled: config.policyEnabled ?? false,
+      ...(explicitTargetLabel ? { target_label: explicitTargetLabel } : {}),
+      ...(customAsset
+        ? {
+            custom_asset: {
+              id: customAsset.id,
+              name: customAsset.name,
+              ...(customAsset.targetLabel ? { target_label: customAsset.targetLabel } : {}),
+            },
+          }
+        : {}),
+      ...(config.sandboxWorkflow ? { workflow: { ...config.sandboxWorkflow } } : {}),
+      ...(config.sandboxScene
+        ? { sandbox_scene: normalizeSandboxSceneForTemplate(levelOrTemplate.id, config.sandboxScene) }
+        : {}),
+      ...(config.sandboxBlocks && config.sandboxBlocks.length > 0
+        ? { sandbox_blocks: config.sandboxBlocks.map((b) => ({ ...b })) }
+        : {}),
     },
   };
 
   return profile;
 }
 
-export function buildPython38MainPy(profile: DeployProfileV1): string {
-  const sceneId = profile.scene_id || '';
-  const toolId = profile.tool_id || 'default';
-  const isSo101 = profile.robot === 'so-arm101';
-  const autoYaw = isSo101 ? ', auto_yaw=True' : '';
-  const viaPointZ = profile.program.via_point_z ?? 0.11;
-  const dwellS = profile.program.dwell_s ?? 1.5;
-  const ngSorting = profile.program.ng_sorting ?? false;
-  const speedScale = profile.motion.speed_scale;
-  const linearSpeed = profile.motion.linear_speed_mps;
-
-  const isCoffee =
-    sceneId.includes('coffee') ||
-    sceneId.includes('speed') ||
-    sceneId === 'level1_coffee' ||
-    sceneId === 'level2_speed';
-  const isBrew =
-    sceneId === 'level1_coffee' ||
-    sceneId === 'template_coffee' ||
-    (isCoffee && !sceneId.includes('speed'));
-  const isPCB =
-    sceneId.includes('pcb') ||
-    sceneId.includes('inspection') ||
-    sceneId.includes('level3') ||
-    sceneId.includes('level4') ||
-    sceneId.includes('level5');
-  const isInspection =
-    sceneId === 'level4_inspection' || sceneId === 'template_pcb' || sceneId.includes('inspection');
-  const isPolicy = sceneId === 'level5_policy' || Boolean(profile.program.policy_enabled);
-  const isScrewdriver = sceneId.includes('screwdriver') || toolId === 'screwdriver';
-  const isSo101Pick = sceneId.includes('so101') || isSo101;
-
-  let cycleBody = '';
-
-  if (isCoffee) {
-    cycleBody = `    # 1. Grasp cup from pickup table
-    run_step(arm, "Move to scan pose", lambda: arm.move_to_pose("scan", speed_scale=speed_scale))
-    run_step(arm, "Open gripper", lambda: arm.gripper_open())
-    run_step(arm, "Approach cup above", lambda: arm.move_to((0.27, -0.10, 0.13), speed=linear_speed${autoYaw}))
-    run_step(arm, "Descend to cup", lambda: arm.move_to((0.27, -0.10, 0.042), speed=linear_speed${autoYaw}))
-    def _grasp_cup():
-        res = arm.gripper_close()
-        if not res.holding:
-            raise ActionFailed("NOT_HOLDING", "Gripper closed but cup workpiece not holding")
-    run_step(arm, "Close gripper on cup", _grasp_cup)
-    run_step(arm, "Lift cup", lambda: arm.move_to((0.27, -0.10, 0.13), speed=linear_speed${autoYaw}))
-
-    # 2. Transit to drip tray [0.315, 0.085]
-    run_step(arm, "Transit intermediate", lambda: arm.move_to((0.25, 0.0, 0.13), speed=linear_speed${autoYaw}))
-    run_step(arm, "Approach drip tray", lambda: arm.move_to((0.315, 0.085, 0.115), speed=linear_speed${autoYaw}))
-    run_step(arm, "Lower cup onto drip tray", lambda: arm.move_to((0.315, 0.085, 0.050), speed=linear_speed${autoYaw}))
-    run_step(arm, "Release cup on tray", lambda: arm.gripper_open())
-    run_step(arm, "Retract above tray", lambda: arm.move_to((0.315, 0.085, 0.115), speed=linear_speed${autoYaw}))
-${
-  isBrew
-    ? `
-    # 3. Brew button press
-    run_step(arm, "Move above brew button", lambda: arm.move_to((0.25, 0.17, 0.145), speed=linear_speed${autoYaw}))
-    run_step(arm, "Close gripper for plunger", lambda: arm.gripper_close())
-    run_step(arm, "Depress brew button", lambda: arm.move_to((0.25, 0.17, 0.093), speed=linear_speed${autoYaw}))
-    time.sleep(0.25)
-    if os.environ.get("REBOT_SIM_IO_URL") or os.environ.get("REBOT_ALLOW_DRY_IO") == "1":
-        set_tool_io("brew_button_pressed", True)
-        set_tool_io("brew_led", True)
-    run_step(arm, "Retract above brew button", lambda: arm.move_to((0.25, 0.17, 0.145), speed=linear_speed${autoYaw}))
-    run_step(arm, "Open gripper", lambda: arm.gripper_open())
-`
-    : ''
-}
-    # 4. Regrasp cup from drip tray
-    run_step(arm, "Approach drip tray for regrasp", lambda: arm.move_to((0.315, 0.085, 0.115), speed=linear_speed${autoYaw}))
-    run_step(arm, "Descend onto cup at tray", lambda: arm.move_to((0.315, 0.085, 0.050), speed=linear_speed${autoYaw}))
-    def _regrasp_cup():
-        res = arm.gripper_close()
-        if not res.holding:
-            raise ActionFailed("NOT_HOLDING", "Failed to regrasp cup from drip tray")
-    run_step(arm, "Regrasp cup", _regrasp_cup)
-    run_step(arm, "Lift cup from tray", lambda: arm.move_to((0.315, 0.085, 0.115), speed=linear_speed${autoYaw}))
-
-    # 5. Place at pickup counter [0.25, -0.16]
-    run_step(arm, "Transit to counter", lambda: arm.move_to((0.25, 0.0, 0.13), speed=linear_speed${autoYaw}))
-    run_step(arm, "Approach pickup counter", lambda: arm.move_to((0.25, -0.16, 0.115), speed=linear_speed${autoYaw}))
-    run_step(arm, "Lower cup to counter", lambda: arm.move_to((0.25, -0.16, 0.048), speed=linear_speed${autoYaw}))
-    run_step(arm, "Release cup at counter", lambda: arm.gripper_open())
-    run_step(arm, "Retract to home", lambda: arm.move_to_pose("home", speed_scale=speed_scale))`;
-  } else if (isPCB) {
-    cycleBody = `    # 1. Approach infeed with divider clearance via_z
-    run_step(arm, "Move to scan pose", lambda: arm.move_to_pose("scan", speed_scale=speed_scale))
-    run_step(arm, "Approach infeed above divider", lambda: arm.move_to((0.23, -0.14, via_z), speed=linear_speed${autoYaw}))
-    run_step(arm, "Descend to PCB", lambda: arm.move_to((0.23, -0.14, 0.018), speed=linear_speed${autoYaw}))
-    run_step(arm, "Engage suction", lambda: set_tool_io("vacuum", True))
-    run_step(arm, "Lift over divider", lambda: arm.move_to((0.23, -0.14, via_z), speed=linear_speed${autoYaw}))
-${
-  isPolicy
-    ? `
-    # Policy servoing: check detections or run onnx policy
-    print("[POLICY] Closed-loop ONNX vision guidance: run via 'rebot-policy --policy onnx:...'")
-    try:
-        detections = arm.detect(min_score=0.4)
-        if detections:
-            print(f"Detected {len(detections)} workpiece(s): best={detections[0].label} ({detections[0].score:.2f})")
-    except Exception as det_err:
-        print(f"[POLICY] Vision detection check: {det_err}")
-`
-    : ''
-}${
-  isInspection
-    ? `
-    # 2. Place on test fixture and dwell
-    run_step(arm, "Approach test fixture", lambda: arm.move_to((0.27, 0.01, via_z), speed=linear_speed${autoYaw}))
-    run_step(arm, "Place on fixture", lambda: arm.move_to((0.27, 0.01, 0.030), speed=linear_speed${autoYaw}))
-    run_step(arm, "Release suction on fixture", lambda: set_tool_io("vacuum", False))
-    run_step(arm, f"Fixture test dwell ({dwell_s}s)", lambda: time.sleep(dwell_s))
-    run_step(arm, "Regrasp tested PCB", lambda: set_tool_io("vacuum", True))
-    run_step(arm, "Lift tested PCB", lambda: arm.move_to((0.27, 0.01, via_z), speed=linear_speed${autoYaw}))
-
-    # 3. NG / PASS sorting
-    if os.environ.get("REBOT_SIM_IO_URL"):
-        sim_io = get_sim_io()
-        is_ng = sim_io.get("board_ng") is True or sim_io.get("fixture_test_pass") is False
-    else:
-        fixture_env = os.environ.get("REBOT_FIXTURE_RESULT", "").strip().upper()
-        if fixture_env not in ("PASS", "NG"):
-            raise RuntimeError(
-                "Missing or invalid REBOT_FIXTURE_RESULT environment variable ('PASS' or 'NG' required when REBOT_SIM_IO_URL is unset)"
-            )
-        is_ng = (fixture_env == "NG")
-
-    if is_ng and not ng_sorting:
-        raise ActionFailed("INVALID_COMMAND", "Defective NG board detected with NG sorting disabled")
-
-    if is_ng:
-        dest = (0.16, 0.14, 0.030)
-        print("-> Routing NG board to NG bin (0.16, 0.14)...")
-    else:
-        dest = (0.26, 0.14, 0.030)
-        print("-> Routing PASS board to PASS bin (0.26, 0.14)...")
-
-    run_step(arm, "Transit to destination bin", lambda: arm.move_to((dest[0], dest[1], via_z), speed=linear_speed${autoYaw}))
-    run_step(arm, "Lower into bin", lambda: arm.move_to(dest, speed=linear_speed${autoYaw}))
-    run_step(arm, "Release into bin", lambda: set_tool_io("vacuum", False))
-    run_step(arm, "Retract above bin", lambda: arm.move_to((dest[0], dest[1], via_z), speed=linear_speed${autoYaw}))`
-    : `
-    # Standard transfer across divider wall
-    run_step(arm, "Transit across divider", lambda: arm.move_to((0.27, 0.01, via_z), speed=linear_speed${autoYaw}))
-    run_step(arm, "Lower to target", lambda: arm.move_to((0.27, 0.01, 0.030), speed=linear_speed${autoYaw}))
-    run_step(arm, "Release vacuum", lambda: set_tool_io("vacuum", False))
-    run_step(arm, "Retract above target", lambda: arm.move_to((0.27, 0.01, via_z), speed=linear_speed${autoYaw}))`
-}
-    run_step(arm, "Retract to home", lambda: arm.move_to_pose("home", speed_scale=speed_scale))`;
-  } else if (isScrewdriver) {
-    cycleBody = `    run_step(arm, "Move to scan pose", lambda: arm.move_to_pose("scan", speed_scale=speed_scale))
-
-    # Fasten screw 1 at (0.23, -0.025)
-    run_step(arm, "Approach screw 1", lambda: arm.move_to((0.23, -0.025, 0.09), speed=linear_speed${autoYaw}))
-    run_step(arm, "Descend to screw 1", lambda: arm.move_to((0.23, -0.025, 0.022), speed=linear_speed${autoYaw}))
-    set_tool_io("spindle_rpm", 300)
-    time.sleep(0.5)
-    set_tool_io("spindle_rpm", 0)
-    run_step(arm, "Retract from screw 1", lambda: arm.move_to((0.23, -0.025, 0.09), speed=linear_speed${autoYaw}))
-
-    # Fasten screw 2 at (0.27, 0.025)
-    run_step(arm, "Approach screw 2", lambda: arm.move_to((0.27, 0.025, 0.09), speed=linear_speed${autoYaw}))
-    run_step(arm, "Descend to screw 2", lambda: arm.move_to((0.27, 0.025, 0.022), speed=linear_speed${autoYaw}))
-    set_tool_io("spindle_rpm", 300)
-    time.sleep(0.5)
-    set_tool_io("spindle_rpm", 0)
-    run_step(arm, "Retract from screw 2", lambda: arm.move_to((0.27, 0.025, 0.09), speed=linear_speed${autoYaw}))
-    run_step(arm, "Retract to home", lambda: arm.move_to_pose("home", speed_scale=speed_scale))`;
-  } else if (isSo101Pick) {
-    cycleBody = `    run_step(arm, "Move to scan pose", lambda: arm.move_to_pose("scan", speed_scale=speed_scale))
-    run_step(arm, "Open gripper", lambda: arm.gripper_open())
-    run_step(arm, "Approach cube above", lambda: arm.move_to((0.22, -0.05, 0.09), speed=linear_speed, auto_yaw=True))
-    run_step(arm, "Descend to cube", lambda: arm.move_to((0.22, -0.05, 0.026), speed=linear_speed, auto_yaw=True))
-    def _grasp_cube():
-        res = arm.gripper_close()
-        if not res.holding:
-            raise ActionFailed("NOT_HOLDING", "SO-ARM101 parallel jaws missed cube")
-    run_step(arm, "Close gripper on cube", _grasp_cube)
-    run_step(arm, "Lift cube", lambda: arm.move_to((0.22, -0.05, 0.09), speed=linear_speed, auto_yaw=True))
-    run_step(arm, "Transit to place pose", lambda: arm.move_to((0.22, 0.08, 0.09), speed=linear_speed, auto_yaw=True))
-    run_step(arm, "Lower cube into place", lambda: arm.move_to((0.22, 0.08, 0.035), speed=linear_speed, auto_yaw=True))
-    run_step(arm, "Open gripper to release cube", lambda: arm.gripper_open())
-    run_step(arm, "Retract to home", lambda: arm.move_to_pose("home", speed_scale=speed_scale))`;
-  } else {
-    cycleBody = `    run_step(arm, "Move to scan pose", lambda: arm.move_to_pose("scan", speed_scale=speed_scale))
-    run_step(arm, "Nominal motion", lambda: arm.move_to((0.25, 0.0, 0.12), speed=linear_speed${autoYaw}))
-    run_step(arm, "Retract to home", lambda: arm.move_to_pose("home", speed_scale=speed_scale))`;
-  }
-
-  return `#!/usr/bin/env python3
-"""Auto-generated deployment script for reBot companion arm.
-Generated by reBot Cyclops. Compatible with Python 3.8+ stdlib and rebot SDK only.
-"""
-from __future__ import annotations
-
-import json
-import os
-import sys
-import time
-import urllib.error
-import urllib.request
-from rebot import ActionFailed, Arm, ArmFaultError, RebotError
-
-SCENE_ID = "${sceneId}"
-TOOL_ID = "${toolId}"
-
-CONFIG = {
-    "speed_scale": ${speedScale.toFixed(2)},
-    "linear_speed_mps": ${linearSpeed.toFixed(3)},
-    "via_point_z": ${viaPointZ.toFixed(3)},
-    "dwell_s": ${dwellS.toFixed(2)},
-    "ng_sorting": ${ngSorting ? 'True' : 'False'},
-    "max_cycles": ${profile.program.cycles ?? 10},
-    "guard_timeout_s": 15.0,
+function finiteOr(v: unknown, fallback: number): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
 }
 
+function commentSafe(s: string): string {
+  return String(s).replace(/[\r\n]+/g, '');
+}
 
-def run_step(arm: Arm, label: str, fn):
+function pyStr(s: string): string {
+  return JSON.stringify(String(s));
+}
+
+const SANDBOX_RUNTIME_HELPERS_PY = `def run_step(arm: Arm, label: str, fn):
     """Execute a single motion/action step, retrying only this step once on COLLISION."""
     arm.feed()
     print(f"-> {label}...")
@@ -451,11 +369,778 @@ def get_sim_io() -> dict:
     except urllib.error.HTTPError as err:
         raise RuntimeError(f"HTTP {err.code} reading IO from {target}: {err.reason}") from err
     except (urllib.error.URLError, OSError) as err:
-        raise RuntimeError(f"Failed to connect to IO proxy at {target}: {err}") from err
+        raise RuntimeError(f"Failed to connect to IO proxy at {target}: {err}") from err`;
+
+function renderSandboxPython38Script(params: {
+  templateId: string;
+  robot: RobotId;
+  toolId: string;
+  speedScale: number;
+  linearSpeedMps: number;
+  viaPointZ: number;
+  dwellS: number;
+  ngSorting: boolean;
+  cycles: number;
+  scene: SandboxSceneSpec;
+  blocks: SandboxBlock[];
+}): string {
+  const {
+    templateId,
+    robot,
+    toolId,
+    ngSorting,
+    scene,
+    blocks,
+  } = params;
+  const speedScale = finiteOr(params.speedScale, 0.3);
+  const linearSpeedMps = finiteOr(params.linearSpeedMps, 0.04);
+  const viaPointZ = finiteOr(params.viaPointZ, 0.11);
+  const dwellS = finiteOr(params.dwellS, 1.5);
+  const maxBlockDwell = blocks.reduce((max, b) => {
+    if (b.kind === 'station' && (b.station ?? 'dwell') !== 'aoi') {
+      return Math.max(max, finiteOr(b.dwellS, dwellS));
+    }
+    return max;
+  }, dwellS);
+  const guardTimeoutS = Math.max(15.0, Math.ceil(maxBlockDwell + 10.0));
+  const cycles = Math.max(1, Math.round(finiteOr(params.cycles, 10)));
+
+  const isSo101 = robot === 'so-arm101' || templateId === 'template_so101_pick';
+  const autoYaw = isSo101 ? ', auto_yaw=True' : '';
+  const layout = getTemplateObstacleLayout(templateId);
+
+  const pickXyz: [number, number, number] =
+    templateId === 'template_coffee'
+      ? [0.27, -0.1, 0.052]
+      : templateId === 'template_screwdriver'
+        ? [0.23, -0.025, 0.022]
+        : templateId === 'template_so101_pick'
+          ? [0.22, -0.068, 0.015]
+          : [0.23, -0.14, 0.018];
+  const stationXyz: [number, number, number] =
+    templateId === 'template_coffee'
+      ? [0.32, 0.088, 0.058]
+      : templateId === 'template_screwdriver'
+        ? [0.27, 0.025, 0.022]
+        : templateId === 'template_so101_pick'
+          ? [0.22, 0.01, 0.085]
+          : [0.27, 0.01, 0.03];
+  const primaryXyz: [number, number, number] =
+    templateId === 'template_coffee'
+      ? [0.255, -0.14, 0.05]
+      : templateId === 'template_screwdriver'
+        ? [0.25, 0.0, 0.09]
+        : templateId === 'template_so101_pick'
+          ? [0.22, 0.08, 0.045]
+          : [0.26, 0.14, 0.03];
+  const ngBinXyz: [number, number, number] = [0.16, 0.14, 0.03];
+
+  const hasNgPlace = blocks.some((b) => b.kind === 'place' && b.target === 'ng_bin');
+  const hasPrimaryPlace = blocks.some(
+    (b) => b.kind === 'place' && (b.target === 'primary' || b.target === 'tray' || !b.target)
+  );
+  const fmtTuple = (p: [number, number, number]): string =>
+    `(${p[0].toFixed(3)}, ${p[1].toFixed(3)}, ${p[2].toFixed(3)})`;
+
+  const stepLines: string[] = [
+    `    detected = None`,
+    `    is_ng = False`,
+    `    placed = False`,
+    `    run_step(arm, "Move to scan pose", lambda: arm.move_to_pose("scan", speed_scale=speed_scale, tag="scan"))`,
+  ];
+
+  blocks.forEach((block, idx) => {
+    const stepNum = idx + 1;
+    const tagPrefix = `Step ${stepNum}/${blocks.length}: ${commentSafe(block.kind)}`;
+    stepLines.push('');
+    stepLines.push(`    # Block ${stepNum}: ${commentSafe(block.kind)} (${commentSafe(block.id)})`);
+
+    switch (block.kind) {
+      case 'detect': {
+        const vision = block.vision ?? 'fixed';
+        if (vision === 'fixed') {
+          stepLines.push(
+            `    # Fixed nominal pick pose (no camera detection)`,
+            `    detected = None`,
+            `    is_ng = False`
+          );
+        } else {
+          const blkLabel = block.targetLabel?.trim() || '';
+          const detectCall = blkLabel
+            ? `arm.detect(label=${pyStr(blkLabel)}, min_score=0.4)`
+            : `arm.detect(min_score=0.4)`;
+          stepLines.push(
+            `    # Vision localization (${commentSafe(vision)}) via reCamera`,
+            `    detections = run_step(arm, ${pyStr(`Detect workpiece (${vision})`)}, lambda: ${detectCall})`,
+            `    detected = detections[0] if detections else None`,
+            `    if detected is not None:`,
+            `        print(f"Detected {detected.label} (score={detected.score:.2f})")`,
+            `        is_ng = "ng" in str(getattr(detected, "label", "")).lower()`,
+            `    if os.environ.get("REBOT_SIM_IO_URL"):`,
+            `        sim_io = get_sim_io()`,
+            `        is_ng = is_ng or bool(sim_io.get("board_ng"))`
+          );
+        }
+        break;
+      }
+
+      case 'pick': {
+        if (templateId === 'template_screwdriver') {
+          stepLines.push(
+            `    run_step(arm, "Approach screw 1", lambda: arm.move_to((${pickXyz[0].toFixed(3)}, ${pickXyz[1].toFixed(3)}, 0.090), speed=linear_speed${autoYaw}))`,
+            `    run_step(arm, "Descend to screw 1", lambda: arm.move_to(${fmtTuple(pickXyz)}, speed=linear_speed${autoYaw}))`,
+            `    set_tool_io("spindle_rpm", 300)`,
+            `    time.sleep(0.40)`,
+            `    set_tool_io("spindle_rpm", 0)`,
+            `    run_step(arm, "Retract from screw 1", lambda: arm.move_to((${pickXyz[0].toFixed(3)}, ${pickXyz[1].toFixed(3)}, 0.090), speed=linear_speed${autoYaw}))`
+          );
+        } else if (templateId === 'template_pcb' || toolId === 'suction') {
+          stepLines.push(
+            `    if detected is not None:`,
+            `        grasp_res = run_step(arm, "Grasp detected workpiece", lambda: arm.grasp(detected))`,
+            `        if not grasp_res.holding:`,
+            `            raise ActionFailed("NOT_HOLDING", "Vacuum suction did not hold detected PCB")`,
+            `    else:`,
+            `        run_step(arm, "Approach pick above", lambda: arm.move_to((${pickXyz[0].toFixed(3)}, ${pickXyz[1].toFixed(3)}, 0.080), speed=linear_speed${autoYaw}))`,
+            `        run_step(arm, "Descend to PCB", lambda: arm.move_to(${fmtTuple(pickXyz)}, speed=linear_speed${autoYaw}))`,
+            `        run_step(arm, "Engage suction", lambda: set_tool_io("vacuum", True))`,
+            `        run_step(arm, "Lift PCB", lambda: arm.move_to((${pickXyz[0].toFixed(3)}, ${pickXyz[1].toFixed(3)}, 0.080), speed=linear_speed${autoYaw}))`
+          );
+        } else {
+          stepLines.push(
+            `    if detected is not None:`,
+            `        grasp_res = run_step(arm, "Grasp detected workpiece", lambda: arm.grasp(detected))`,
+            `        if not grasp_res.holding:`,
+            `            raise ActionFailed("NOT_HOLDING", "Gripper missed detected workpiece")`,
+            `    else:`,
+            `        run_step(arm, "Open gripper", lambda: arm.gripper_open(tag=${pyStr(`${tagPrefix} (open)`)}))`,
+            `        run_step(arm, "Approach pick above", lambda: arm.move_to((${pickXyz[0].toFixed(3)}, ${pickXyz[1].toFixed(3)}, 0.095), speed=linear_speed${autoYaw}, tag=${pyStr(`${tagPrefix} (approach)`)}))`,
+            `        run_step(arm, "Descend to workpiece", lambda: arm.move_to(${fmtTuple(pickXyz)}, speed=linear_speed${autoYaw}, tag=${pyStr(`${tagPrefix} (descend)`)}))`,
+            `        def _close_grasp():`,
+            `            res = arm.gripper_close(tag=${pyStr(`${tagPrefix} (close)`)})`,
+            `            if not res.holding:`,
+            `                raise ActionFailed("NOT_HOLDING", "Gripper closed without holding workpiece")`,
+            `        run_step(arm, "Close gripper", _close_grasp)`,
+            `        run_step(arm, "Lift workpiece", lambda: arm.move_to((${pickXyz[0].toFixed(3)}, ${pickXyz[1].toFixed(3)}, 0.095), speed=linear_speed${autoYaw}, tag=${pyStr(`${tagPrefix} (lift)`)}))`
+          );
+        }
+        break;
+      }
+
+      case 'via': {
+        const clearance = block.clearance ?? (finiteOr(block.viaZ, 0.11) >= 0.09 ? 'high' : 'low');
+        const viaZ = finiteOr(block.viaZ, clearance === 'low' ? 0.06 : 0.11);
+        if (clearance === 'bypass') {
+          const [wp0, wp1] = layout.bypassWaypoints;
+          const safeBypassZ = Math.max(viaZ, scene.dividerHeightMm > 0 ? scene.dividerHeightMm / 1000 + 0.035 : viaZ);
+          stepLines.push(
+            `    # Lateral bypass around divider & AOI gantry`,
+            `    run_step(arm, "Bypass waypoint 1", lambda: arm.move_to((${wp0[0].toFixed(3)}, ${wp0[1].toFixed(3)}, ${safeBypassZ.toFixed(3)}), speed=linear_speed${autoYaw}, tag=${pyStr(`${tagPrefix} (bypass 1)`)}))`,
+            `    run_step(arm, "Bypass waypoint 2", lambda: arm.move_to((${wp1[0].toFixed(3)}, ${wp1[1].toFixed(3)}, ${safeBypassZ.toFixed(3)}), speed=linear_speed${autoYaw}, tag=${pyStr(`${tagPrefix} (bypass 2)`)}))`
+          );
+        } else {
+          stepLines.push(
+            `    # Over-wall transit (${commentSafe(clearance)}, viaZ=${viaZ.toFixed(3)} m)`,
+            `    run_step(arm, ${pyStr(`Transit via clearance (${Math.round(viaZ * 1000)}mm)`)}, lambda: arm.move_to((${layout.wallXY[0].toFixed(3)}, ${layout.wallXY[1].toFixed(3)}, ${viaZ.toFixed(3)}), speed=linear_speed${autoYaw}, tag=${pyStr(`${tagPrefix} (${Math.round(viaZ * 1000)}mm)`)}))`
+          );
+        }
+        break;
+      }
+
+      case 'station': {
+        const stKind = block.station ?? 'dwell';
+        if (stKind === 'aoi') {
+          const aoiPt = layout.aoiPos ?? [0.266, -0.065, 0];
+          stepLines.push(
+            `    # AOI camera inspection & shuttle interlock`,
+            `    run_step(arm, "Move to AOI inspection vantage", lambda: arm.move_to((${(aoiPt[0] - 0.055).toFixed(3)}, ${(aoiPt[1] + 0.04).toFixed(3)}, 0.120), speed=linear_speed${autoYaw}))`,
+            `    aoi_dets = run_step(arm, "AOI quality scan", lambda: arm.detect(min_score=0.4))`,
+            `    if aoi_dets and "ng" in str(getattr(aoi_dets[0], "label", "")).lower():`,
+            `        is_ng = True`,
+            `    if os.environ.get("REBOT_SIM_IO_URL") or os.environ.get("REBOT_ALLOW_DRY_IO") == "1":`,
+            `        set_tool_io("shuttle_interlock", True)`
+          );
+        } else {
+          const blockDwell = finiteOr(block.dwellS, dwellS);
+          if (templateId === 'template_screwdriver') {
+            stepLines.push(
+              `    # Fasten screw 2 at assembly carrier`,
+              `    run_step(arm, "Approach screw 2", lambda: arm.move_to((${stationXyz[0].toFixed(3)}, ${stationXyz[1].toFixed(3)}, 0.090), speed=linear_speed${autoYaw}))`,
+              `    run_step(arm, "Descend to screw 2", lambda: arm.move_to(${fmtTuple(stationXyz)}, speed=linear_speed${autoYaw}))`,
+              `    set_tool_io("spindle_rpm", 300)`,
+              `    time.sleep(${blockDwell.toFixed(2)})`,
+              `    arm.feed()`,
+              `    set_tool_io("spindle_rpm", 0)`,
+              `    run_step(arm, "Retract from screw 2", lambda: arm.move_to((${stationXyz[0].toFixed(3)}, ${stationXyz[1].toFixed(3)}, 0.090), speed=linear_speed${autoYaw}))`
+            );
+          } else if (templateId === 'template_coffee') {
+            stepLines.push(
+              `    # Espresso drip tray & brew switch dwell`,
+              `    run_step(arm, "Approach drip tray", lambda: arm.move_to((0.320, 0.088, 0.105), speed=linear_speed${autoYaw}))`,
+              `    run_step(arm, "Lower cup on tray", lambda: arm.move_to(${fmtTuple(stationXyz)}, speed=linear_speed${autoYaw}))`,
+              `    run_step(arm, "Release cup on tray", lambda: arm.gripper_open())`,
+              `    run_step(arm, "Move to brew switch", lambda: arm.move_to((0.250, 0.170, 0.145), speed=linear_speed${autoYaw}))`,
+              `    run_step(arm, "Close jaws for switch", lambda: arm.gripper_close())`,
+              `    run_step(arm, "Depress brew button", lambda: arm.move_to((0.250, 0.170, 0.093), speed=linear_speed${autoYaw}))`,
+              `    time.sleep(${blockDwell.toFixed(2)})`,
+              `    arm.feed()`,
+              `    run_step(arm, "Regrasp cup on tray", lambda: arm.move_to(${fmtTuple(stationXyz)}, speed=linear_speed${autoYaw}))`,
+              `    run_step(arm, "Close gripper on cup", lambda: arm.gripper_close())`
+            );
+          } else if (templateId === 'template_pcb') {
+            stepLines.push(
+              `    # ICT continuity fixture dwell (${blockDwell.toFixed(2)}s)`,
+              `    run_step(arm, "Approach ICT fixture", lambda: arm.move_to((${stationXyz[0].toFixed(3)}, ${stationXyz[1].toFixed(3)}, 0.090), speed=linear_speed${autoYaw}))`,
+              `    run_step(arm, "Lower PCB onto fixture", lambda: arm.move_to(${fmtTuple(stationXyz)}, speed=linear_speed${autoYaw}))`,
+              `    run_step(arm, "Release suction on fixture", lambda: set_tool_io("vacuum", False))`,
+              `    time.sleep(${blockDwell.toFixed(2)})`,
+              `    arm.feed()`,
+              `    run_step(arm, "Re-engage suction on tested PCB", lambda: set_tool_io("vacuum", True))`,
+              `    run_step(arm, "Lift tested PCB", lambda: arm.move_to((${stationXyz[0].toFixed(3)}, ${stationXyz[1].toFixed(3)}, 0.090), speed=linear_speed${autoYaw}))`,
+              `    if os.environ.get("REBOT_SIM_IO_URL"):`,
+              `        sim_io = get_sim_io()`,
+              `        is_ng = is_ng or (sim_io.get("board_ng") is True or sim_io.get("fixture_test_pass") is False)`
+            );
+          } else {
+            stepLines.push(
+              `    # Process station dwell (${blockDwell.toFixed(2)}s)`,
+              `    run_step(arm, "Move to process station", lambda: arm.move_to(${fmtTuple(stationXyz)}, speed=linear_speed${autoYaw}))`,
+              `    time.sleep(${blockDwell.toFixed(2)})`,
+              `    arm.feed()`
+            );
+          }
+        }
+        break;
+      }
+
+      case 'place': {
+        const target = block.target ?? 'primary';
+        if (target === 'ng_bin') {
+          if (hasPrimaryPlace) {
+            stepLines.push(
+              `    if is_ng and not placed:`,
+              `        run_step(arm, "Place NG workpiece in bin_ng", lambda: arm.place(pose="bin_ng", speed_scale=speed_scale, tag=${pyStr(`${tagPrefix} (bin_ng)`)}))`,
+              `        placed = True`
+            );
+          } else {
+            stepLines.push(
+              `    if not placed:`,
+              `        run_step(arm, "Quarantine workpiece in bin_ng", lambda: arm.place(pose="bin_ng", speed_scale=speed_scale, tag=${pyStr(`${tagPrefix} (bin_ng)`)}))`,
+              `        placed = True`
+            );
+          }
+        } else {
+          const poseName = target === 'tray' ? 'tray' : 'primary';
+          if (hasNgPlace) {
+            stepLines.push(
+              `    if not is_ng and not placed:`,
+              `        run_step(arm, ${pyStr(`Place good workpiece at ${poseName}`)}, lambda: arm.place(pose=${pyStr(poseName)}, speed_scale=speed_scale, tag=${pyStr(`${tagPrefix} (${poseName})`)}))`,
+              `        placed = True`
+            );
+          } else {
+            stepLines.push(
+              `    if is_ng:`,
+              `        raise ActionFailed("INVALID_COMMAND", "NG workpiece detected without a bin_ng route")`,
+              `    if not placed:`,
+              `        run_step(arm, ${pyStr(`Place workpiece at ${poseName}`)}, lambda: arm.place(pose=${pyStr(poseName)}, speed_scale=speed_scale, tag=${pyStr(`${tagPrefix} (${poseName})`)}))`,
+              `        placed = True`
+            );
+          }
+        }
+        break;
+      }
+    }
+  });
+
+  stepLines.push('');
+  stepLines.push(`    run_step(arm, "Return to home pose", lambda: arm.move_to_pose("home", speed_scale=speed_scale, tag="return home"))`);
+
+  const blocksConfigLiteral = blocks
+    .map((b) => {
+      const parts = [`"id": ${pyStr(b.id)}`, `"kind": ${pyStr(b.kind)}`];
+      if (b.vision) parts.push(`"vision": ${pyStr(b.vision)}`);
+      if (b.targetLabel) parts.push(`"target_label": ${pyStr(b.targetLabel)}`);
+      if (b.station) parts.push(`"station": ${pyStr(b.station)}`);
+      if (b.dwellS !== undefined) parts.push(`"dwell_s": ${finiteOr(b.dwellS, dwellS).toFixed(2)}`);
+      if (b.clearance) parts.push(`"clearance": ${pyStr(b.clearance)}`);
+      if (b.viaZ !== undefined) parts.push(`"via_z": ${finiteOr(b.viaZ, viaPointZ).toFixed(3)}`);
+      if (b.target) parts.push(`"target": ${pyStr(b.target)}`);
+      return `        {${parts.join(', ')}},`;
+    })
+    .join('\n');
+
+  const safeTemplateComment = commentSafe(templateId).replace(/"""/g, '\\"\\"\\"');
+
+  return `#!/usr/bin/env python3
+"""Auto-generated sandbox deployment script for reBot companion arm.
+Generated by reBot Cyclops Sandbox (${safeTemplateComment}). Compatible with Python 3.8+ stdlib and rebot SDK only.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from rebot import ActionFailed, Arm, ArmFaultError, RebotError
+
+SCENE_ID = ${pyStr(templateId)}
+TOOL_ID = ${pyStr(toolId)}
+
+# Beginner-friendly configuration: edit values here before running on the real arm.
+CONFIG = {
+    "speed_scale": ${speedScale.toFixed(2)},          # Joint speed scale (keep <= 0.5 for first real runs)
+    "linear_speed_mps": ${linearSpeedMps.toFixed(3)},   # Cartesian speed in metres/second
+    "via_point_z": ${viaPointZ.toFixed(3)},        # Default transit clearance Z (m)
+    "dwell_s": ${dwellS.toFixed(2)},             # Station dwell duration (s)
+    "ng_sorting": ${ngSorting ? 'True' : 'False'},         # Route defective parts to bin_ng
+    "max_cycles": ${cycles},               # Bounded loop cycle limit
+    "guard_timeout_s": ${guardTimeoutS.toFixed(1)},         # Watchdog timeout; arm.feed() refreshes each cycle
+    "scene": {
+        "divider_height_mm": ${scene.dividerHeightMm},
+        "aoi_column_enabled": ${scene.aoiColumnEnabled ? 'True' : 'False'},
+        "shuttle_mode": ${pyStr(scene.shuttleMode)},
+        "jitter_mm": ${scene.jitterMm},
+        "ng_rate_pct": ${scene.ngRatePct},
+    },
+    "poses": {
+        "pick_xyz": ${fmtTuple(pickXyz)},
+        "station_xyz": ${fmtTuple(stationXyz)},
+        "primary_xyz": ${fmtTuple(primaryXyz)},
+        "bin_ng_xyz": ${fmtTuple(ngBinXyz)},
+    },
+    "blocks": [
+${blocksConfigLiteral}
+    ],
+}
+
+
+${SANDBOX_RUNTIME_HELPERS_PY}
 
 
 def run_single_cycle(arm: Arm) -> bool:
-    """Execute one complete cycle for scene ${sceneId}."""
+    """Execute one complete sandbox block cycle for ${safeTemplateComment}."""
+    speed_scale = CONFIG["speed_scale"]
+    linear_speed = CONFIG["linear_speed_mps"]
+
+${stepLines.join('\n')}
+    print("Sandbox cycle completed successfully.")
+    return True
+
+
+def main() -> int:
+    print(f"=== Starting reBot Sandbox Runner [{SCENE_ID}, speed_scale={CONFIG['speed_scale']}] ===")
+    print("Connecting to arm (REBOT_HOST or 127.0.0.1)...")
+
+    with Arm(force=False) as arm:
+        safety = arm.safety()
+        hardware = safety.get("hardware", {})
+        if not hardware.get("physical_estop", True):
+            print("WARNING: Arm has no physical E-stop. Software stops only; operator must be ready to cut power.")
+
+        arm.home()
+        arm.guard(CONFIG["guard_timeout_s"])
+
+        for cycle in range(1, CONFIG["max_cycles"] + 1):
+            print(f"\\n--- Cycle {cycle}/{CONFIG['max_cycles']} ---")
+            arm.feed()
+            try:
+                run_single_cycle(arm)
+            except ActionFailed as exc:
+                print(f"Action failed with code {exc.code}: {exc.message}")
+                return 1
+            except ArmFaultError as exc:
+                print(f"Fatal arm fault {exc.code}: {exc.message}. Please check arm cockpit.")
+                return 2
+
+            time.sleep(0.5)
+
+    print("\\n=== All planned sandbox cycles completed safely. Arm parked. ===")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+`;
+}
+
+export function generateSandboxPythonScript(templateId: string, config: JobRunConfig): string {
+  const tid = isSandboxTemplateId(templateId) ? templateId : 'template_pcb';
+  const scene = normalizeSandboxSceneForTemplate(
+    tid,
+    config.sandboxScene ?? defaultSandboxSceneForTemplate(tid)
+  );
+  const blocks =
+    config.sandboxBlocks && config.sandboxBlocks.length > 0
+      ? config.sandboxBlocks.map((b) => ({ ...b }))
+      : defaultBlocksForTemplate(tid);
+  const robot: RobotId = config.robot ?? (tid === 'template_so101_pick' ? 'so-arm101' : 'b601dm');
+  const safeSpeedScale = Math.min(0.3, Math.max(0.1, finiteOr(config.speedScale, 0.3)));
+  const safeLinearMps = Math.min(0.04, Math.max(0.005, finiteOr(config.linearSpeedMps, 0.04)));
+
+  return renderSandboxPython38Script({
+    templateId: tid,
+    robot,
+    toolId: config.toolId || 'default',
+    speedScale: safeSpeedScale,
+    linearSpeedMps: safeLinearMps,
+    viaPointZ: finiteOr(config.viaPointZ, 0.11),
+    dwellS: finiteOr(config.dwellS, 1.5),
+    ngSorting: config.ngSorting ?? false,
+    cycles: 10,
+    scene,
+    blocks,
+  });
+}
+
+export function buildPython38MainPy(profile: DeployProfileV1): string {
+  const sceneId = profile.scene_id || '';
+  if (
+    isSandboxTemplateId(sceneId) &&
+    profile.program.sandbox_blocks &&
+    profile.program.sandbox_blocks.length > 0
+  ) {
+    return renderSandboxPython38Script({
+      templateId: sceneId,
+      robot: profile.robot,
+      toolId: profile.tool_id || 'default',
+      speedScale: finiteOr(profile.motion.speed_scale, 0.3),
+      linearSpeedMps: finiteOr(profile.motion.linear_speed_mps, 0.04),
+      viaPointZ: finiteOr(profile.program.via_point_z, 0.11),
+      dwellS: finiteOr(profile.program.dwell_s, 1.5),
+      ngSorting: profile.program.ng_sorting ?? false,
+      cycles: Math.max(1, Math.round(finiteOr(profile.program.cycles, 10))),
+      scene: normalizeSandboxSceneForTemplate(sceneId, profile.program.sandbox_scene),
+      blocks: profile.program.sandbox_blocks.map((b) => ({ ...b })),
+    });
+  }
+
+  const toolId = profile.tool_id || 'default';
+  const isSo101 = profile.robot === 'so-arm101';
+  const autoYaw = isSo101 ? ', auto_yaw=True' : '';
+  const viaPointZ = finiteOr(profile.program.via_point_z, 0.11);
+  const dwellS = finiteOr(profile.program.dwell_s, 1.5);
+  const ngSorting = profile.program.ng_sorting ?? false;
+  const speedScale = finiteOr(profile.motion.speed_scale, 0.3);
+  const linearSpeed = finiteOr(profile.motion.linear_speed_mps, 0.04);
+  const maxCycles = Math.max(1, Math.round(finiteOr(profile.program.cycles, 10)));
+  const ionBudgetMb = finiteOr(profile.vision?.ion_budget_mb, 29.5);
+
+  const isCoffee =
+    sceneId.includes('coffee') ||
+    sceneId.includes('speed') ||
+    sceneId === 'level1_coffee' ||
+    sceneId === 'level2_speed';
+  const isBrew =
+    sceneId === 'level1_coffee' ||
+    sceneId === 'template_coffee' ||
+    (isCoffee && !sceneId.includes('speed'));
+  const isPCB =
+    sceneId.includes('pcb') ||
+    sceneId.includes('inspection') ||
+    sceneId.includes('level3') ||
+    sceneId.includes('level4') ||
+    sceneId.includes('level5');
+  const isInspection =
+    sceneId === 'level4_inspection' || sceneId === 'template_pcb' || sceneId.includes('inspection');
+  const isPolicy = sceneId === 'level5_policy' || Boolean(profile.program.policy_enabled);
+  const isScrewdriver = sceneId.includes('screwdriver') || toolId === 'screwdriver';
+  const isSo101Pick = sceneId.includes('so101') || isSo101;
+  const workflow = profile.program.workflow;
+  const derivedVisionMode =
+    workflow?.pickVision ??
+    (profile.vision?.onnx_servo
+      ? 'closed_loop'
+      : profile.vision?.detector && profile.vision.detector !== 'none'
+        ? profile.vision.detector
+        : profile.vision?.depth
+          ? 'depth_only'
+          : profile.vision?.preset || 'blind');
+  const wfPickVision = derivedVisionMode;
+  const activeVisionPreset =
+    profile.vision?.preset && profile.vision.preset !== 'blind'
+      ? profile.vision.preset
+      : wfPickVision;
+  const wfStationMode = workflow?.stationMode ?? 'default_process';
+  const wfRouteMode = workflow?.routeMode ?? 'standard_place';
+  const skipStation = wfStationMode === 'skip_station';
+  const isolateAll = wfRouteMode === 'isolate_all';
+  const archSafe = wfRouteMode === 'arch_safe';
+  const coffeeHoverZ = archSafe ? Math.max(viaPointZ, 0.165) : 0.13;
+  const brewSettleS =
+    wfStationMode === 'quick_touch' ? Math.max(0.08, dwellS - 0.25) : 0.60;
+  const pcbViaZ = archSafe ? Math.max(viaPointZ, 0.16) : viaPointZ;
+  const screwViaZ = archSafe ? Math.max(viaPointZ, 0.16) : 0.09;
+  const so101ViaZ = archSafe ? Math.max(viaPointZ, 0.16) : 0.09;
+
+  let cycleBody = '';
+
+  if (isCoffee) {
+    const coffeeDropDest = isolateAll ? '(0.16, 0.14, 0.048)' : '(0.25, -0.16, 0.048)';
+    const coffeeApproachDest = isolateAll ? '(0.16, 0.14, 0.115)' : '(0.25, -0.16, 0.115)';
+    cycleBody = `    # Phase 1: vision
+    # Grasp cup from pickup table (pick_vision=${commentSafe(wfPickVision)})
+    run_step(arm, "Move to scan pose", lambda: arm.move_to_pose("scan", speed_scale=speed_scale))
+    run_step(arm, "Open gripper", lambda: arm.gripper_open())
+    run_step(arm, "Approach cup above", lambda: arm.move_to((0.27, -0.10, ${coffeeHoverZ.toFixed(3)}), speed=linear_speed${autoYaw}))
+    run_step(arm, "Descend to cup", lambda: arm.move_to((0.27, -0.10, 0.042), speed=linear_speed${autoYaw}))
+    def _grasp_cup():
+        res = arm.gripper_close()
+        if not res.holding:
+            raise ActionFailed("NOT_HOLDING", "Gripper closed but cup workpiece not holding")
+    run_step(arm, "Close gripper on cup", _grasp_cup)
+    run_step(arm, "Lift cup", lambda: arm.move_to((0.27, -0.10, ${coffeeHoverZ.toFixed(3)}), speed=linear_speed${autoYaw}))
+
+    # Phase 2: station
+${
+  skipStation
+    ? `    # Middle espresso station skipped (stationMode='skip_station')`
+    : `    # Transit to drip tray [0.315, 0.085]
+    run_step(arm, "Transit intermediate", lambda: arm.move_to((0.25, 0.0, ${coffeeHoverZ.toFixed(3)}), speed=linear_speed${autoYaw}))
+    run_step(arm, "Approach drip tray", lambda: arm.move_to((0.315, 0.085, 0.115), speed=linear_speed${autoYaw}))
+    run_step(arm, "Lower cup onto drip tray", lambda: arm.move_to((0.315, 0.085, 0.050), speed=linear_speed${autoYaw}))
+    run_step(arm, "Release cup on tray", lambda: arm.gripper_open())
+    run_step(arm, "Retract above tray", lambda: arm.move_to((0.315, 0.085, 0.115), speed=linear_speed${autoYaw}))
+${
+  isBrew
+    ? `
+    # Brew button press
+    run_step(arm, "Move above brew button", lambda: arm.move_to((0.25, 0.17, 0.145), speed=linear_speed${autoYaw}))
+    run_step(arm, "Close gripper for plunger", lambda: arm.gripper_close())
+    run_step(arm, "Depress brew button", lambda: arm.move_to((0.25, 0.17, 0.093), speed=linear_speed${autoYaw}))
+    time.sleep(0.25)
+    if os.environ.get("REBOT_SIM_IO_URL") or os.environ.get("REBOT_ALLOW_DRY_IO") == "1":
+        set_tool_io("brew_button_pressed", True)
+        set_tool_io("brew_led", True)
+    run_step(arm, "Retract above brew button", lambda: arm.move_to((0.25, 0.17, 0.145), speed=linear_speed${autoYaw}))
+    time.sleep(${brewSettleS.toFixed(2)})
+    run_step(arm, "Open gripper", lambda: arm.gripper_open())
+`
+    : ''
+}
+    # Regrasp cup from drip tray
+    run_step(arm, "Approach drip tray for regrasp", lambda: arm.move_to((0.315, 0.085, 0.115), speed=linear_speed${autoYaw}))
+    run_step(arm, "Descend onto cup at tray", lambda: arm.move_to((0.315, 0.085, 0.050), speed=linear_speed${autoYaw}))
+    def _regrasp_cup():
+        res = arm.gripper_close()
+        if not res.holding:
+            raise ActionFailed("NOT_HOLDING", "Failed to regrasp cup from drip tray")
+    run_step(arm, "Regrasp cup", _regrasp_cup)
+    run_step(arm, "Lift cup from tray", lambda: arm.move_to((0.315, 0.085, 0.115), speed=linear_speed${autoYaw}))`
+}
+
+    # Phase 3: route
+    run_step(arm, "Transit to target zone", lambda: arm.move_to((0.25, 0.0, ${coffeeHoverZ.toFixed(3)}), speed=linear_speed${autoYaw}))
+    run_step(arm, "Approach ${isolateAll ? 'quarantine zone' : 'pickup counter'}", lambda: arm.move_to(${coffeeApproachDest}, speed=linear_speed${autoYaw}))
+    run_step(arm, "Lower cup to ${isolateAll ? 'quarantine' : 'counter'}", lambda: arm.move_to(${coffeeDropDest}, speed=linear_speed${autoYaw}))
+    run_step(arm, "Release cup", lambda: arm.gripper_open())
+    run_step(arm, "Retract to home", lambda: arm.move_to_pose("home", speed_scale=speed_scale))`;
+  } else if (isPCB) {
+    const pcbDropDest = isolateAll ? '(0.16, 0.14, 0.030)' : '(0.27, 0.01, 0.030)';
+    cycleBody = `    # Phase 1: vision
+    # Approach infeed with divider clearance via_z=${pcbViaZ.toFixed(3)} (pick_vision=${commentSafe(wfPickVision)})
+    run_step(arm, "Move to scan pose", lambda: arm.move_to_pose("scan", speed_scale=speed_scale))
+    run_step(arm, "Approach infeed above divider", lambda: arm.move_to((0.23, -0.14, ${pcbViaZ.toFixed(3)}), speed=linear_speed${autoYaw}))
+    run_step(arm, "Descend to PCB", lambda: arm.move_to((0.23, -0.14, 0.018), speed=linear_speed${autoYaw}))
+    run_step(arm, "Engage suction", lambda: set_tool_io("vacuum", True))
+    run_step(arm, "Lift over divider", lambda: arm.move_to((0.23, -0.14, ${pcbViaZ.toFixed(3)}), speed=linear_speed${autoYaw}))
+${
+  isPolicy
+    ? `
+    # Policy servoing: check detections or run onnx policy
+    print("[POLICY] Closed-loop ONNX vision guidance: run via 'rebot-policy --policy onnx:...'")
+    try:
+        detections = arm.detect(min_score=0.4)
+        if detections:
+            print(f"Detected {len(detections)} workpiece(s): best={detections[0].label} ({detections[0].score:.2f})")
+    except Exception as det_err:
+        print(f"[POLICY] Vision detection check: {det_err}")
+`
+    : ''
+}${
+  isInspection
+    ? `
+    # Phase 2: station
+${
+  skipStation
+    ? `    # ICT test fixture skipped (stationMode='skip_station')`
+    : `    # Place on test fixture and dwell
+    run_step(arm, "Approach test fixture", lambda: arm.move_to((0.27, 0.01, ${pcbViaZ.toFixed(3)}), speed=linear_speed${autoYaw}))
+    run_step(arm, "Place on fixture", lambda: arm.move_to((0.27, 0.01, 0.030), speed=linear_speed${autoYaw}))
+    run_step(arm, "Release suction on fixture", lambda: set_tool_io("vacuum", False))
+    run_step(arm, f"Fixture test dwell ({dwell_s}s)", lambda: time.sleep(dwell_s))
+    run_step(arm, "Regrasp tested PCB", lambda: set_tool_io("vacuum", True))
+    run_step(arm, "Lift tested PCB", lambda: arm.move_to((0.27, 0.01, ${pcbViaZ.toFixed(3)}), speed=linear_speed${autoYaw}))`
+}
+
+    # Phase 3: route
+${
+  isolateAll
+    ? `    # Quarantine routing (routeMode='isolate_all')
+    dest = (0.16, 0.14, 0.030)
+    print("-> Quarantine routing all boards to NG/quarantine bin (0.16, 0.14)...")`
+    : skipStation
+      ? `    dest = (0.26, 0.14, 0.030)
+    print("-> Routing board directly to PASS bin (0.26, 0.14)...")`
+      : `    # NG / PASS sorting
+    if os.environ.get("REBOT_SIM_IO_URL"):
+        sim_io = get_sim_io()
+        is_ng = sim_io.get("board_ng") is True or sim_io.get("fixture_test_pass") is False
+    else:
+        fixture_env = os.environ.get("REBOT_FIXTURE_RESULT", "").strip().upper()
+        if fixture_env not in ("PASS", "NG"):
+            raise RuntimeError(
+                "Missing or invalid REBOT_FIXTURE_RESULT environment variable ('PASS' or 'NG' required when REBOT_SIM_IO_URL is unset)"
+            )
+        is_ng = (fixture_env == "NG")
+
+    if is_ng and not ng_sorting:
+        raise ActionFailed("INVALID_COMMAND", "Defective NG board detected with NG sorting disabled")
+
+    if is_ng:
+        dest = (0.16, 0.14, 0.030)
+        print("-> Routing NG board to NG bin (0.16, 0.14)...")
+    else:
+        dest = (0.26, 0.14, 0.030)
+        print("-> Routing PASS board to PASS bin (0.26, 0.14)...")`
+}
+
+    run_step(arm, "Transit to destination bin", lambda: arm.move_to((dest[0], dest[1], ${pcbViaZ.toFixed(3)}), speed=linear_speed${autoYaw}))
+    run_step(arm, "Lower into bin", lambda: arm.move_to(dest, speed=linear_speed${autoYaw}))
+    run_step(arm, "Release into bin", lambda: set_tool_io("vacuum", False))
+    run_step(arm, "Retract above bin", lambda: arm.move_to((dest[0], dest[1], ${pcbViaZ.toFixed(3)}), speed=linear_speed${autoYaw}))`
+    : `
+    # Phase 2: station
+    # Standard transfer across divider wall
+    # Phase 3: route
+${
+  sceneId === 'level3_pcb' && profile.keepout_boxes.length > 0
+    ? `    run_step(arm, "Bypass AOI pillar (inboard entry)", lambda: arm.move_to((0.192, -0.10, ${pcbViaZ.toFixed(3)}), speed=linear_speed${autoYaw}))
+    run_step(arm, "Bypass AOI pillar (shuttle corridor)", lambda: arm.move_to((0.192, -0.01, ${pcbViaZ.toFixed(3)}), speed=linear_speed${autoYaw}))
+`
+    : ''
+}    run_step(arm, "Transit across divider", lambda: arm.move_to((${isolateAll ? '0.16, 0.14' : '0.27, 0.01'}, ${pcbViaZ.toFixed(3)}), speed=linear_speed${autoYaw}))
+    run_step(arm, "Lower to target", lambda: arm.move_to(${pcbDropDest}, speed=linear_speed${autoYaw}))
+    run_step(arm, "Release vacuum", lambda: set_tool_io("vacuum", False))
+    run_step(arm, "Retract above target", lambda: arm.move_to((${isolateAll ? '0.16, 0.14' : '0.27, 0.01'}, ${pcbViaZ.toFixed(3)}), speed=linear_speed${autoYaw}))`
+}
+    run_step(arm, "Retract to home", lambda: arm.move_to_pose("home", speed_scale=speed_scale))`;
+  } else if (isScrewdriver) {
+    const screwDwell = wfStationMode === 'quick_touch' ? Math.min(0.5, dwellS) : 0.5;
+    cycleBody = `    # Phase 1: vision
+    run_step(arm, "Move to scan pose", lambda: arm.move_to_pose("scan", speed_scale=speed_scale))
+
+    # Fasten screw 1 at (0.23, -0.025)
+    run_step(arm, "Approach screw 1", lambda: arm.move_to((0.23, -0.025, ${screwViaZ.toFixed(3)}), speed=linear_speed${autoYaw}))
+    run_step(arm, "Descend to screw 1", lambda: arm.move_to((0.23, -0.025, 0.022), speed=linear_speed${autoYaw}))
+    set_tool_io("spindle_rpm", 300)
+    time.sleep(${screwDwell.toFixed(2)})
+    set_tool_io("spindle_rpm", 0)
+    run_step(arm, "Retract from screw 1", lambda: arm.move_to((0.23, -0.025, ${screwViaZ.toFixed(3)}), speed=linear_speed${autoYaw}))
+
+    # Phase 2: station
+${
+  skipStation
+    ? `    # Screw 2 torque station dwell skipped (stationMode='skip_station')`
+    : `    # Fasten screw 2 at (0.27, 0.025)
+    run_step(arm, "Approach screw 2", lambda: arm.move_to((0.27, 0.025, ${screwViaZ.toFixed(3)}), speed=linear_speed${autoYaw}))
+    run_step(arm, "Descend to screw 2", lambda: arm.move_to((0.27, 0.025, 0.022), speed=linear_speed${autoYaw}))
+    set_tool_io("spindle_rpm", 300)
+    time.sleep(${screwDwell.toFixed(2)})
+    set_tool_io("spindle_rpm", 0)
+    run_step(arm, "Retract from screw 2", lambda: arm.move_to((0.27, 0.025, ${screwViaZ.toFixed(3)}), speed=linear_speed${autoYaw}))`
+}
+
+    # Phase 3: route
+${
+  isolateAll
+    ? `    run_step(arm, "Move to quarantine bin", lambda: arm.move_to((0.16, 0.14, ${screwViaZ.toFixed(3)}), speed=linear_speed${autoYaw}))
+    run_step(arm, "Pause at quarantine zone", lambda: arm.move_to((0.16, 0.14, 0.030), speed=linear_speed${autoYaw}))`
+    : `    # Direct retract to home`
+}
+    run_step(arm, "Retract to home", lambda: arm.move_to_pose("home", speed_scale=speed_scale))`;
+  } else if (isSo101Pick) {
+    const soDropHover = isolateAll ? `(0.16, 0.14, ${so101ViaZ.toFixed(3)})` : `(0.22, 0.08, ${so101ViaZ.toFixed(3)})`;
+    const soDropPose = isolateAll ? '(0.16, 0.14, 0.035)' : '(0.22, 0.08, 0.035)';
+    cycleBody = `    # Phase 1: vision
+    run_step(arm, "Move to scan pose", lambda: arm.move_to_pose("scan", speed_scale=speed_scale))
+    run_step(arm, "Open gripper", lambda: arm.gripper_open())
+    run_step(arm, "Approach cube above", lambda: arm.move_to((0.22, -0.05, ${so101ViaZ.toFixed(3)}), speed=linear_speed, auto_yaw=True))
+    run_step(arm, "Descend to cube", lambda: arm.move_to((0.22, -0.05, 0.026), speed=linear_speed, auto_yaw=True))
+    def _grasp_cube():
+        res = arm.gripper_close()
+        if not res.holding:
+            raise ActionFailed("NOT_HOLDING", "SO-ARM101 parallel jaws missed cube")
+    run_step(arm, "Close gripper on cube", _grasp_cube)
+    run_step(arm, "Lift cube", lambda: arm.move_to((0.22, -0.05, ${so101ViaZ.toFixed(3)}), speed=linear_speed, auto_yaw=True))
+
+    # Phase 2: station
+${
+  skipStation
+    ? `    # Staging dwell skipped (stationMode='skip_station')`
+    : wfStationMode === 'quick_touch'
+      ? `    time.sleep(${Math.min(0.4, dwellS).toFixed(2)})`
+      : `    # Direct staging transit`
+}
+
+    # Phase 3: route
+    run_step(arm, "Transit to ${isolateAll ? 'quarantine zone' : 'place pose'}", lambda: arm.move_to(${soDropHover}, speed=linear_speed, auto_yaw=True))
+    run_step(arm, "Lower cube into ${isolateAll ? 'quarantine' : 'place'}", lambda: arm.move_to(${soDropPose}, speed=linear_speed, auto_yaw=True))
+    run_step(arm, "Open gripper to release cube", lambda: arm.gripper_open())
+    run_step(arm, "Retract to home", lambda: arm.move_to_pose("home", speed_scale=speed_scale))`;
+  } else {
+    cycleBody = `    # Phase 1: vision
+    run_step(arm, "Move to scan pose", lambda: arm.move_to_pose("scan", speed_scale=speed_scale))
+    # Phase 2: station
+${skipStation ? `    # Station bypassed (stationMode='skip_station')` : `    run_step(arm, "Nominal motion", lambda: arm.move_to((0.25, 0.0, 0.12), speed=linear_speed${autoYaw}))`}
+    # Phase 3: route
+    run_step(arm, "Retract to home", lambda: arm.move_to_pose("home", speed_scale=speed_scale))`;
+  }
+
+  return `#!/usr/bin/env python3
+"""Auto-generated deployment script for reBot companion arm.
+Generated by reBot Cyclops. Compatible with Python 3.8+ stdlib and rebot SDK only.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.request
+from rebot import ActionFailed, Arm, ArmFaultError, RebotError
+
+SCENE_ID = ${pyStr(sceneId)}
+TOOL_ID = ${pyStr(toolId)}
+
+CONFIG = {
+    "speed_scale": ${speedScale.toFixed(2)},
+    "linear_speed_mps": ${linearSpeed.toFixed(3)},
+    "via_point_z": ${viaPointZ.toFixed(3)},
+    "dwell_s": ${dwellS.toFixed(2)},
+    "ng_sorting": ${ngSorting ? 'True' : 'False'},
+    "max_cycles": ${maxCycles},
+    "guard_timeout_s": 15.0,
+    "vision_preset": ${pyStr(activeVisionPreset)},
+    "vision_mode": ${pyStr(wfPickVision)},
+    "ion_budget_mb": ${ionBudgetMb},
+    "workflow": {
+        "pick_vision": ${pyStr(wfPickVision)},
+        "station_mode": ${pyStr(wfStationMode)},
+        "route_mode": ${pyStr(wfRouteMode)},
+    },
+}
+
+WORKFLOW = CONFIG["workflow"]
+
+
+${SANDBOX_RUNTIME_HELPERS_PY}
+
+
+def run_single_cycle(arm: Arm) -> bool:
+    """Execute one complete cycle for scene ${commentSafe(sceneId).replace(/"""/g, '\\"\\"\\"')}."""
     speed_scale = CONFIG["speed_scale"]
     linear_speed = CONFIG["linear_speed_mps"]
     via_z = CONFIG["via_point_z"]
@@ -531,6 +1216,8 @@ export function buildFeasibilityReportMd(
 - **Calculated Throughput:** **${summary.uph} UPH** (Units Per Hour)
 - **Safe Speed Scale:** \`${profile.motion.speed_scale.toFixed(2)}\` (clamped for commissioning safety)
 - **Collision Guard:** \`${profile.safety.collision_guard_enabled ? 'Active in simulation (medium sensitivity; enable in Cockpit for physical arm)' : 'Disabled'}\`
+- **Onboard Edge Compute:** \`Seeed reCamera 2002w (SG2002 RISC-V + 1 TOPS INT8 NPU — runs armd 50Hz & rebot-vision onboard)\`
+- **reCamera Vision & ION Budget:** \`${profile.vision?.detector ?? 'none'}\` (${profile.vision?.ion_budget_mb ?? 29.5} MB / ${profile.vision?.ion_limit_mb ?? 62.9} MB) [Preset: \`${profile.vision?.preset ?? 'blind'}\`]
 
 ---
 
@@ -553,6 +1240,27 @@ ${bomRows}
 }
 
 export function buildReadmeDeployMd(profile: DeployProfileV1): string {
+  const blocks = profile.program?.sandbox_blocks ?? [];
+  const req =
+    blocks.length > 0
+      ? deriveRealArmRequirements({
+          templateId: profile.scene_id,
+          config: {
+            programId: profile.scene_id,
+            toolId: profile.tool_id,
+            speedScale: profile.motion.speed_scale,
+            linearSpeedMps: profile.motion.linear_speed_mps,
+            keepoutActive: profile.keepout_boxes.length > 0,
+            policyEnabled: profile.program.policy_enabled,
+            robot: profile.robot,
+          },
+          blocks,
+        })
+      : null;
+  const poseSection = req
+    ? `\n### Required Named Poses\nVerify or teach these poses in the armd cockpit before running:\n${req.requiredPoses.map((p) => `- \`${p.name}\`: ${p.labelEn} / ${p.labelZh}`).join('\n')}\n`
+    : '';
+
   return `# Deployment Guide: \`${profile.profile_id}\`
 
 This archive contains the production deployment profile and execution script generated from the **reBot Cyclops** simulator.
@@ -562,11 +1270,11 @@ This archive contains the production deployment profile and execution script gen
 2. \`main.py\`: Python 3.8+ stdlib and \`rebot\` SDK compatible execution runner.
 3. \`feasibility_report.md\`: Verified cycle time, UPH throughput, and hardware BOM list.
 4. \`README_DEPLOY.md\`: This guide.
-
+${poseSection}
 ## Quick Start on Real Arm
 
 ### Step 1: Apply Profile on Device
-Transfer \`deploy_profile.json\` to your arm host (reCamera / Edge Host) and apply parameters:
+Transfer \`deploy_profile.json\` to Seeed reCamera (onboard SG2002 controller running \`armd\` at \`192.168.42.1\`) and apply parameters:
 \`\`\`bash
 # Apply poses and keepout boundaries directly into armd
 rebot-scene apply-profile deploy_profile.json --yes

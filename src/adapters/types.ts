@@ -22,7 +22,276 @@ export type FailureCode =
   | 'LEASE_BUSY'
   | 'IO_READONLY'
   | 'CONNECTION'
-  | 'TIMEOUT';
+  | 'TIMEOUT'
+  | 'TASK_UNSUPPORTED'
+  | 'ION_BUDGET_EXCEEDED';
+
+export type FailureArchetype =
+  | 'crush_spill'
+  | 'vacuum_leak'
+  | 'tool_mismatch'
+  | 'pose_offset_miss'
+  | 'perception_reject'
+  | 'resource_overflow'
+  | 'collision_impact'
+  | 'keepout_violation'
+  | 'process_unmet'
+  | 'bin_contamination'
+  | 'servo_overload';
+
+export type FailureVisualKind =
+  | 'cup_crushed_spill'
+  | 'suction_open_rim_leak'
+  | 'screwdriver_puncture_spill'
+  | 'vision_blind_miss'
+  | 'aruco_no_tag'
+  | 'divider_collision'
+  | 'keepout_intercepted'
+  | 'pcb_wrong_tool'
+  | 'ict_dwell_short'
+  | 'ng_mixed_pass_bin'
+  | 'policy_drift_miss'
+  | 'ion_oom'
+  | 'mask_unsupported'
+  | 'depth_no_semantics'
+  | 'servo_overload'
+  | 'screw_wrong_tool'
+  | 'keepout_unarmed'
+  | 'grasp_slip'
+  | 'kinematic_limit'
+  | 'cycle_timeout';
+
+export interface FailureVisualParams {
+  targetGeom?: string;
+  obstacleGeom?: string;
+  binGeom?: string;
+  nominalMj?: [number, number, number];
+  actualMj?: [number, number, number];
+  fluidHex?: number;
+  foamHex?: number;
+  crushFactor?: number;
+  tipOver?: boolean;
+  withVacuumLeak?: boolean;
+}
+
+export interface FailureVisualSpec {
+  archetype: FailureArchetype;
+  kind: FailureVisualKind;
+  focusMj: [number, number, number];
+  secondaryMj?: [number, number, number];
+  params?: FailureVisualParams;
+  badgeZh: string;
+  badgeEn: string;
+  detailZh: string;
+  detailEn: string;
+  fixZh?: string;
+  fixEn?: string;
+}
+
+export type LoadoutSlotId = 'tool' | 'vision' | 'motion' | 'safety';
+export type VisionPresetId = 'blind' | 'aruco' | 'yolo_detect' | 'closed_loop';
+export type VisionDetectorKind = 'none' | 'aruco' | 'yolo_detect' | 'yolo_obb' | 'yolo_segment';
+
+export interface VisionPipelineSpec {
+  detector: VisionDetectorKind;
+  depth: boolean;
+  maskFocus: boolean;
+  onnxServo: boolean;
+}
+
+export type WorkflowPickVision =
+  | 'blind'
+  | 'aruco'
+  | 'depth_only'
+  | 'yolo_detect'
+  | 'yolo_obb'
+  | 'yolo_segment'
+  | 'closed_loop';
+
+export type WorkflowStationMode =
+  | 'default_process'
+  | 'quick_touch'
+  | 'skip_station';
+
+export type WorkflowRouteMode =
+  | 'standard_place'
+  | 'arch_safe'
+  | 'isolate_all';
+
+export interface SandboxWorkflowSpec {
+  pickVision: WorkflowPickVision;
+  stationMode: WorkflowStationMode;
+  routeMode: WorkflowRouteMode;
+}
+
+export type SandboxTemplateId =
+  | 'template_coffee'
+  | 'template_pcb'
+  | 'template_so101_pick'
+  | 'template_screwdriver';
+
+export type DividerHeightMm = 0 | 50 | 80 | 110;
+export type ShuttleMode = 'off' | 'normal' | 'fast';
+export type JitterLevelMm = 0 | 15 | 28;
+export type NgRatePct = 0 | 30 | 100;
+
+export interface SandboxSceneSpec {
+  dividerHeightMm: DividerHeightMm;
+  aoiColumnEnabled: boolean;
+  shuttleMode: ShuttleMode;
+  jitterMm: JitterLevelMm;
+  ngRatePct: NgRatePct;
+}
+
+export type SandboxBlockKind = 'detect' | 'pick' | 'via' | 'station' | 'place';
+export type SandboxVisionMode = 'fixed' | 'rgb' | 'yolo';
+export type SandboxViaClearance = 'low' | 'high' | 'bypass';
+export type SandboxBlockTarget = 'primary' | 'ng_bin' | 'tray';
+
+export interface SandboxBlock {
+  id: string;
+  kind: SandboxBlockKind;
+  vision?: SandboxVisionMode;
+  targetLabel?: string;
+  station?: 'aoi' | 'dwell';
+  dwellS?: number;
+  viaZ?: number;
+  clearance?: SandboxViaClearance;
+  target?: SandboxBlockTarget;
+}
+
+export interface CustomSandboxAssetV1 {
+  format: 'rebot-sandbox-asset/v1';
+  id: string;
+  name: string;
+  baseTemplateId: SandboxTemplateId;
+  robot: RobotId;
+  toolId: ToolId;
+  targetLabel?: string;
+  tableZ?: number;
+  objectSizeMm?: [number, number, number];
+  scene?: Partial<SandboxSceneSpec>;
+  blocks?: SandboxBlock[];
+  keepoutBoxes?: KeepoutBoxSpec[];
+}
+
+export interface RequiredPoseSpec {
+  name: string;
+  role: 'scan' | 'pick' | 'station' | 'place' | 'ng_bin' | 'tray';
+  labelZh: string;
+  labelEn: string;
+}
+
+export interface RealArmRequirements {
+  templateId: string;
+  customAssetId?: string;
+  customAssetName?: string;
+  robot: RobotId;
+  toolId: ToolId;
+  usesVision: boolean;
+  visionMode: SandboxVisionMode;
+  targetLabel: string | null;
+  requiredCapabilities: string[];
+  requiredPoses: RequiredPoseSpec[];
+  requiredHardwareIo: string[];
+  usesPolicy: boolean;
+  hardwareReady: boolean;
+  keepoutBoxes: Array<{
+    name: string;
+    min_m: [number, number, number];
+    max_m: [number, number, number];
+  }>;
+  firstRunSpeedScale: number;
+  firstRunLinearMps: number;
+}
+
+export interface ArmdProbeResult {
+  reachable: boolean;
+  apiBaseUrl: string;
+  mixedContentBlocked?: boolean;
+  error?: string;
+  robot?: RobotId | null;
+  dof?: number;
+  armDof?: number;
+  capabilities: Record<string, any>;
+  safety?: {
+    physical_estop: boolean;
+    limits?: any;
+    raw?: any;
+  };
+  poses: Array<{ name: string; positions?: number[] }>;
+  keepoutCount: number;
+  observation?: {
+    safety_state?: string;
+    is_torqued?: boolean;
+    fault?: any;
+    lease_owner?: string | null;
+    lease_busy?: boolean;
+    positions?: number[];
+  };
+}
+
+export interface ArmdDetectionHit {
+  label: string;
+  score: number;
+  box_norm: [number, number, number, number];
+  frame_id?: number;
+  ts_ms?: number;
+}
+
+export interface ArmdDetectionResult {
+  ok: boolean;
+  detections: ArmdDetectionHit[];
+  allLabels: string[];
+  frameId?: number;
+  tsMs?: number;
+  error?: string;
+}
+
+export type PreflightCheckStatus = 'pass' | 'warn' | 'block';
+
+export interface PreflightCheckItem {
+  id: string;
+  status: PreflightCheckStatus;
+  titleZh: string;
+  titleEn: string;
+  detailZh: string;
+  detailEn: string;
+  fixZh?: string;
+  fixEn?: string;
+}
+
+export interface PreflightEvaluation {
+  items: PreflightCheckItem[];
+  blockers: PreflightCheckItem[];
+  canSyncProfile: boolean;
+  canTeachPoses: boolean;
+  canRunFirstCycle: boolean;
+}
+
+export interface SandboxPatch {
+  templateId?: SandboxTemplateId;
+  scene?: Partial<SandboxSceneSpec>;
+  blocks?: SandboxBlock[];
+  toolId?: ToolId;
+  speedScale?: number;
+  linearSpeedMps?: number;
+  viaPointZ?: number;
+  dwellS?: number;
+  ngSorting?: boolean;
+  keepoutActive?: boolean;
+  collisionGuard?: boolean;
+}
+
+export interface VisionIonBudget {
+  totalMb: number;
+  usedMb: number;
+  baseMb: number;
+  reserveMb: number;
+  remainingMb: number;
+  exceeded: boolean;
+  items: Array<{ label: string; mb: number }>;
+}
 
 export interface KeepoutBoxSpec {
   name: string;
@@ -112,6 +381,14 @@ export interface JobRunConfig {
   collisionGuard?: boolean;
   policyEnabled?: boolean;
   taughtPoses?: Record<string, number[]>;
+  visionPreset?: VisionPresetId;
+  visionPipeline?: VisionPipelineSpec;
+  robot?: RobotId;
+  sandboxWorkflow?: SandboxWorkflowSpec;
+  sandboxScene?: SandboxSceneSpec;
+  sandboxBlocks?: SandboxBlock[];
+  pathMode?: 'bypass' | 'direct_high';
+  onNg?: 'sort_ng' | 'drop_stop' | 'hold_only';
 }
 
 export interface LevelControls {
@@ -123,6 +400,8 @@ export interface LevelControls {
   ngSorting?: boolean;
   collisionGuard?: boolean;
   policyToggle?: boolean;
+  visionSelector?: boolean;
+  visionComposer?: boolean;
 }
 
 export interface LevelPassCriteria {
@@ -150,10 +429,12 @@ export interface LevelSpec {
   recommendedConfig: Partial<JobRunConfig>;
   controls: LevelControls;
   passCriteria: LevelPassCriteria;
+  unlockedSlots?: LoadoutSlotId[];
+  autoOpenSlot?: LoadoutSlotId;
 }
 
 export interface SandboxTemplateSpec {
-  id: string;
+  id: SandboxTemplateId;
   nameZh: string;
   nameEn: string;
   descriptionZh: string;
@@ -166,7 +447,7 @@ export interface SandboxTemplateSpec {
 }
 
 export interface BomLineItem {
-  category: 'Robot' | 'End-Effector' | 'Vision' | 'Compute' | 'Safety' | 'Accessories';
+  category: 'Robot' | 'End-Effector' | 'Vision' | 'Compute' | 'Vision & Compute' | 'Safety' | 'Accessories';
   sku: string;
   nameZh: string;
   nameEn: string;
@@ -203,6 +484,9 @@ export interface EpisodeRunResult {
   finalIo: Record<string, boolean | number>;
   trajectorySamples?: number;
   telemetry?: any;
+  failureVisual?: FailureVisualSpec | null;
+  failedBlockId?: string;
+  failedBlockIndex?: number;
 }
 
 export interface SimSnapshot {
