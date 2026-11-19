@@ -7,7 +7,12 @@ import type {
   ArmdDetectionHit,
   ArmdDetectionResult,
   ArmdProbeResult,
+  ArmdSandboxBundleResult,
+  ArmdSandboxCatalogResult,
+  ArmdSandboxPackSummary,
+  ArmdSandboxSceneResult,
   BundleFile,
+  CustomSandboxAssetV1,
   EpisodeRunResult,
   GeomMeta,
   JobRunConfig,
@@ -17,8 +22,13 @@ import type {
   SimMode,
   SimSnapshot,
 } from './types.ts';
+import {
+  computeEffectiveKeepoutBoxes,
+  inferRequiredHardwareIo,
+} from '../engine/realArmDeploy.ts';
 
 const POSE_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const SANDBOX_PACK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
 export class ArmdLiveAdapter implements SimAdapter {
   public readonly mode: SimMode = 'armd';
@@ -40,6 +50,8 @@ export class ArmdLiveAdapter implements SimAdapter {
   private leaseBusy = false;
   private currentConfig: JobRunConfig | null = null;
   private currentBundle: BundleFile | null = null;
+  private confirmedBundle: BundleFile | null = null;
+  private remoteBundleNeedsSync = false;
   private latestSnapshot: SimSnapshot | null = null;
 
   private pendingLease = new Map<number, { resolve: (val: any) => void; reject: (err: any) => void }>();
@@ -66,6 +78,10 @@ export class ArmdLiveAdapter implements SimAdapter {
     return this.apiBaseUrl;
   }
 
+  public getConfirmedBundle(): BundleFile | null {
+    return this.confirmedBundle;
+  }
+
   public configureEndpoint(apiBaseUrl: string): void {
     const trimmed = apiBaseUrl.trim();
     if (!trimmed) return;
@@ -84,6 +100,8 @@ export class ArmdLiveAdapter implements SimAdapter {
     this.leaseHolder = null;
     this.leaseBusy = false;
     this.connected = false;
+    this.confirmedBundle = null;
+    this.remoteBundleNeedsSync = false;
     this.apiBaseUrl = normalized;
     try {
       const u = new URL(this.apiBaseUrl);
@@ -576,8 +594,16 @@ export class ArmdLiveAdapter implements SimAdapter {
     return ack;
   }
 
-  public async loadBundle(bundle: BundleFile, _seed?: number): Promise<void> {
+  public async loadBundle(
+    bundle: BundleFile,
+    _seed?: number,
+    opts?: { skipRemoteActivate?: boolean }
+  ): Promise<void> {
     this.currentBundle = bundle;
+    if (opts?.skipRemoteActivate) {
+      this.remoteBundleNeedsSync = true;
+      return;
+    }
     const url = this.resolveApiUrl('api/v1/sandbox/activate');
     const body = {
       mode: 'armd',
@@ -585,12 +611,20 @@ export class ArmdLiveAdapter implements SimAdapter {
       tool: bundle.tool_id,
     };
     try {
-      await fetch(this.toFetchUrl(url), {
+      const res = await fetch(this.toFetchUrl(url), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       });
-    } catch (_) {}
+      if (res.ok) {
+        this.confirmedBundle = bundle;
+        this.remoteBundleNeedsSync = false;
+      } else {
+        this.remoteBundleNeedsSync = true;
+      }
+    } catch (_) {
+      this.remoteBundleNeedsSync = true;
+    }
   }
 
   public async reset(_seed?: number): Promise<void> {
@@ -625,6 +659,65 @@ export class ArmdLiveAdapter implements SimAdapter {
     const startTime = Date.now();
     const stagesCompleted: Record<string, boolean> = {};
     let finalIo: Record<string, any> = {};
+
+    const requiredIo = inferRequiredHardwareIo({
+      toolId: this.currentConfig?.toolId,
+      configRequiredIo: this.currentConfig?.requiredHardwareIo,
+    });
+    let cachedStateRes: { ok: boolean; status: number; data: any } | null = null;
+    if ((this.remoteBundleNeedsSync && this.currentBundle) || requiredIo.length > 0) {
+      cachedStateRes = await this.fetchJsonSafe('api/v1/sandbox/state');
+    }
+
+    if (this.remoteBundleNeedsSync && this.currentBundle) {
+      const st =
+        cachedStateRes?.ok &&
+        cachedStateRes.data &&
+        typeof cachedStateRes.data === 'object' &&
+        !Array.isArray(cachedStateRes.data)
+          ? cachedStateRes.data
+          : null;
+      const expectedTool = this.currentConfig?.toolId;
+      const toolMatches =
+        !st?.mode || st.mode === 'none' || !expectedTool || st.active_tool === expectedTool;
+      if (!st || st.active_scene !== this.currentBundle.scene_id || !toolMatches) {
+        return {
+          success: false,
+          code: 'PLAN_STALE',
+          message: st
+            ? `Active armd scene '${String(st.active_scene ?? 'none')}' does not match loaded bundle '${this.currentBundle.scene_id}'.`
+            : 'Unable to confirm active armd sandbox scene after skipped remote activate.',
+          cycleTimeS: 0,
+          simTimeS: 0,
+          stagesCompleted: {},
+          collisionOccurred: false,
+          torqueHoldOccurred: false,
+          finalIo: {},
+        };
+      }
+      this.remoteBundleNeedsSync = false;
+      this.confirmedBundle = this.currentBundle;
+    }
+
+    if (requiredIo.length > 0) {
+      const modeNow =
+        cachedStateRes?.ok && cachedStateRes.data && typeof cachedStateRes.data === 'object'
+          ? cachedStateRes.data.mode
+          : undefined;
+      if (modeNow !== 'sim') {
+        return {
+          success: false,
+          code: 'INVALID_COMMAND',
+          message: `External hardware I/O (${requiredIo.join(', ')}) requires sim mode; refused on live/non-sim armd.`,
+          cycleTimeS: 0,
+          simTimeS: 0,
+          stagesCompleted: {},
+          collisionOccurred: false,
+          torqueHoldOccurred: false,
+          finalIo: {},
+        };
+      }
+    }
 
     // 1. Acquire control lease (force: false unless already held via preemptLease)
     const alreadyHeld = this.generation > 0 && !this.leaseBusy;
@@ -677,7 +770,40 @@ export class ArmdLiveAdapter implements SimAdapter {
         return res;
       };
 
-      // 2. Enable torque
+      // 2. Sync keepouts to device BEFORE enabling torque or issuing any motion
+      if (this.currentConfig?.keepoutActive) {
+        try {
+          const effectiveBoxes = computeEffectiveKeepoutBoxes({
+            templateId: this.currentConfig?.programId ?? this.currentBundle?.scene_id,
+            baseKeepouts: this.currentBundle?.scene_manifest?.keepout_boxes ?? [],
+            sandboxScene: this.currentConfig?.sandboxScene,
+            customKeepouts: this.currentConfig?.customKeepoutBoxes ?? [],
+            keepoutActive: true,
+          });
+          if (effectiveBoxes.length > 0) {
+            await this.setKeepout(
+              effectiveBoxes.map((b) => ({
+                name: b.name,
+                min_m: (b.min_m ?? b.min) as [number, number, number],
+                max_m: (b.max_m ?? b.max) as [number, number, number],
+              }))
+            );
+          }
+        } catch (syncErr: any) {
+          const err: any = new Error(
+            `Failed to install keepout boxes before motion: ${syncErr?.message || String(syncErr)}`
+          );
+          err.code =
+            syncErr?.code === 'LEASE_BUSY' ||
+            syncErr?.code === 'CONNECTION' ||
+            syncErr?.code === 'TIMEOUT'
+              ? syncErr.code
+              : 'KEEPOUT_SYNC_FAILED';
+          throw err;
+        }
+      }
+
+      // 3. Enable torque
       await this.sendCommand('/api/v1/torque', { enable: true });
       stagesCompleted.torque_enabled = true;
 
@@ -1037,26 +1163,31 @@ export class ArmdLiveAdapter implements SimAdapter {
     return null;
   }
 
+  private isMixedContentBlocked(): boolean {
+    if (typeof window === 'undefined' || typeof location === 'undefined') return false;
+    try {
+      const target = new URL(this.apiBaseUrl);
+      const isLoopback =
+        target.hostname === '127.0.0.1' ||
+        target.hostname === 'localhost' ||
+        target.hostname === '[::1]';
+      return location.protocol === 'https:' && target.protocol === 'http:' && !isLoopback;
+    } catch (_) {
+      return false;
+    }
+  }
+
   public async probeDevice(): Promise<ArmdProbeResult> {
-    if (typeof window !== 'undefined' && typeof location !== 'undefined') {
-      try {
-        const target = new URL(this.apiBaseUrl);
-        const isLoopback =
-          target.hostname === '127.0.0.1' ||
-          target.hostname === 'localhost' ||
-          target.hostname === '[::1]';
-        if (location.protocol === 'https:' && target.protocol === 'http:' && !isLoopback) {
-          return {
-            reachable: false,
-            apiBaseUrl: this.apiBaseUrl,
-            mixedContentBlocked: true,
-            error: 'MIXED_CONTENT',
-            capabilities: {},
-            poses: [],
-            keepoutCount: 0,
-          };
-        }
-      } catch (_) {}
+    if (this.isMixedContentBlocked()) {
+      return {
+        reachable: false,
+        apiBaseUrl: this.apiBaseUrl,
+        mixedContentBlocked: true,
+        error: 'MIXED_CONTENT',
+        capabilities: {},
+        poses: [],
+        keepoutCount: 0,
+      };
     }
 
     const [schemaRes, safetyRes, posesRes, keepoutRes, obsRes] = await Promise.all([
@@ -1150,6 +1281,204 @@ export class ArmdLiveAdapter implements SimAdapter {
       }));
   }
 
+  private normalizePackSummaries(rawList: unknown): ArmdSandboxPackSummary[] {
+    if (!Array.isArray(rawList)) return [];
+    return rawList
+      .filter((item: any) => item && typeof item.id === 'string')
+      .map((item: any) => ({
+        id: String(item.id),
+        name: String(item.name || item.id),
+        ...(typeof item.version === 'string' ? { version: item.version } : {}),
+        ...(typeof item.kind === 'string' ? { kind: item.kind } : {}),
+        ...(typeof item.builtin === 'boolean' ? { builtin: item.builtin } : {}),
+        ...(typeof item.format === 'string' ? { format: item.format } : {}),
+        ...(typeof item.action_dim === 'number' ? { action_dim: item.action_dim } : {}),
+      }));
+  }
+
+  public async fetchSandboxCatalog(): Promise<ArmdSandboxCatalogResult> {
+    if (this.isMixedContentBlocked()) {
+      return {
+        reachable: false,
+        apiBaseUrl: this.apiBaseUrl,
+        mixedContentBlocked: true,
+        error: 'MIXED_CONTENT',
+        mode: 'none',
+        activeScene: 'default',
+        activeTool: 'default',
+        activePolicy: null,
+        wasmRuntimeReady: false,
+        scenes: [],
+        tools: [],
+        policies: [],
+      };
+    }
+
+    const [catRes, stateRes] = await Promise.all([
+      this.fetchJsonSafe('api/v1/sandbox/catalog'),
+      this.fetchJsonSafe('api/v1/sandbox/state'),
+    ]);
+
+    if (!catRes.ok) {
+      const unsupported = catRes.status === 404 || catRes.status === 405 || catRes.status === 501;
+      const errMsg = catRes.data?.error || (unsupported ? 'UNSUPPORTED' : catRes.status ? `HTTP ${catRes.status}` : 'CONNECTION');
+      return {
+        reachable: false,
+        apiBaseUrl: this.apiBaseUrl,
+        unsupported,
+        status: catRes.status,
+        error: String(errMsg),
+        mode: 'none',
+        activeScene: 'default',
+        activeTool: 'default',
+        activePolicy: null,
+        wasmRuntimeReady: false,
+        scenes: [],
+        tools: [],
+        policies: [],
+      };
+    }
+
+    const cat = catRes.data;
+    if (
+      !cat ||
+      typeof cat !== 'object' ||
+      Array.isArray(cat) ||
+      (!Array.isArray(cat.scenes) && typeof cat.mode !== 'string')
+    ) {
+      return {
+        reachable: false,
+        apiBaseUrl: this.apiBaseUrl,
+        status: catRes.status,
+        error: 'INVALID_RESPONSE',
+        mode: 'none',
+        activeScene: 'default',
+        activeTool: 'default',
+        activePolicy: null,
+        wasmRuntimeReady: false,
+        scenes: [],
+        tools: [],
+        policies: [],
+      };
+    }
+    const st = stateRes.ok && stateRes.data && typeof stateRes.data === 'object' && !Array.isArray(stateRes.data)
+      ? stateRes.data
+      : {};
+    const rawMode = st.mode ?? cat.mode ?? 'none';
+    const mode: 'none' | 'wasm' | 'sim' = rawMode === 'wasm' || rawMode === 'sim' ? rawMode : 'none';
+    const hasStatePolicy = Object.prototype.hasOwnProperty.call(st, 'active_policy');
+    const activePolicyRaw = hasStatePolicy ? st.active_policy : (cat.active_policy ?? null);
+
+    return {
+      reachable: true,
+      apiBaseUrl: this.apiBaseUrl,
+      mode,
+      activeScene: String(st.active_scene ?? cat.active_scene ?? 'default'),
+      activeTool: String(st.active_tool ?? cat.active_tool ?? 'default'),
+      activePolicy: activePolicyRaw ? String(activePolicyRaw) : null,
+      wasmRuntimeReady: Boolean(cat.wasm_runtime_ready),
+      scenes: this.normalizePackSummaries(cat.scenes),
+      tools: this.normalizePackSummaries(cat.tools),
+      policies: this.normalizePackSummaries(cat.policies),
+    };
+  }
+
+  public async fetchSandboxScene(sceneId: string): Promise<ArmdSandboxSceneResult> {
+    const cleanId = String(sceneId ?? '').trim();
+    if (!SANDBOX_PACK_ID_RE.test(cleanId)) {
+      return {
+        ok: false,
+        apiBaseUrl: this.apiBaseUrl,
+        error: `Invalid scene id '${cleanId}'`,
+      };
+    }
+    if (this.isMixedContentBlocked()) {
+      return {
+        ok: false,
+        apiBaseUrl: this.apiBaseUrl,
+        mixedContentBlocked: true,
+        error: 'MIXED_CONTENT',
+      };
+    }
+    const res = await this.fetchJsonSafe(`api/v1/sandbox/scenes/${encodeURIComponent(cleanId)}`);
+    if (!res.ok) {
+      const hasApiError = typeof res.data?.error === 'string' && res.data.error.trim().length > 0;
+      const notFound = res.status === 404 && hasApiError;
+      const unsupported = res.status === 405 || res.status === 501 || (res.status === 404 && !hasApiError);
+      return {
+        ok: false,
+        apiBaseUrl: this.apiBaseUrl,
+        unsupported,
+        notFound,
+        status: res.status,
+        error: String(res.data?.error || (res.status ? `HTTP ${res.status}` : 'CONNECTION')),
+      };
+    }
+    const data = res.data;
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return {
+        ok: false,
+        apiBaseUrl: this.apiBaseUrl,
+        status: res.status,
+        error: 'INVALID_RESPONSE',
+      };
+    }
+    return {
+      ok: true,
+      apiBaseUrl: this.apiBaseUrl,
+      id: String(data.id ?? cleanId),
+      manifest: data.manifest && typeof data.manifest === 'object' ? data.manifest : undefined,
+      files: Array.isArray(data.files) ? data.files.map(String) : undefined,
+    };
+  }
+
+  public async fetchSandboxBundle(): Promise<ArmdSandboxBundleResult> {
+    if (this.isMixedContentBlocked()) {
+      return {
+        ok: false,
+        apiBaseUrl: this.apiBaseUrl,
+        mixedContentBlocked: true,
+        error: 'MIXED_CONTENT',
+      };
+    }
+    const res = await this.fetchJsonSafe('api/v1/sandbox/bundle');
+    if (!res.ok) {
+      const hasApiError = typeof res.data?.error === 'string' && res.data.error.trim().length > 0;
+      const notFound = res.status === 404 && hasApiError;
+      const unsupported = res.status === 405 || res.status === 501 || (res.status === 404 && !hasApiError);
+      return {
+        ok: false,
+        apiBaseUrl: this.apiBaseUrl,
+        unsupported,
+        notFound,
+        status: res.status,
+        error: String(res.data?.error || (res.status ? `HTTP ${res.status}` : 'CONNECTION')),
+      };
+    }
+    const d = res.data;
+    if (!d || typeof d !== 'object' || Array.isArray(d)) {
+      return {
+        ok: false,
+        apiBaseUrl: this.apiBaseUrl,
+        status: res.status,
+        error: 'INVALID_RESPONSE',
+      };
+    }
+    const mode: 'none' | 'wasm' | 'sim' = d.mode === 'wasm' || d.mode === 'sim' ? d.mode : 'none';
+    return {
+      ok: true,
+      apiBaseUrl: this.apiBaseUrl,
+      mode,
+      activeScene: typeof d.active_scene === 'string' ? d.active_scene : undefined,
+      activeTool: typeof d.active_tool === 'string' ? d.active_tool : undefined,
+      activePolicy: d.active_policy ? String(d.active_policy) : null,
+      composedXml: typeof d.composed_xml === 'string' ? d.composed_xml : undefined,
+      sceneManifest: d.scene_manifest && typeof d.scene_manifest === 'object' ? d.scene_manifest : null,
+      toolManifest: d.tool_manifest && typeof d.tool_manifest === 'object' ? d.tool_manifest : null,
+      policyManifest: d.policy_manifest && typeof d.policy_manifest === 'object' ? d.policy_manifest : null,
+    };
+  }
+
   public async ensureLease(force = false): Promise<{ ok: boolean; holder?: string; generation?: number }> {
     if (!force && this.generation > 0 && !this.leaseBusy) {
       return { ok: true, holder: this.leaseHolder ?? this.clientId, generation: this.generation };
@@ -1233,7 +1562,11 @@ export class ArmdLiveAdapter implements SimAdapter {
     label?: string | null;
     minScore?: number;
     waitMs?: number;
+    signal?: AbortSignal;
   }): Promise<ArmdDetectionResult> {
+    if (opts?.signal?.aborted) {
+      return { ok: false, detections: [], allLabels: [], error: 'CANCELLED' };
+    }
     const waitMs = Math.max(0, Math.min(5000, Math.round(opts?.waitMs ?? 2500)));
     const minScore = typeof opts?.minScore === 'number' ? opts.minScore : 0.3;
     const wantLabel = opts?.label ? opts.label.trim().toLowerCase() : null;
@@ -1245,10 +1578,14 @@ export class ArmdLiveAdapter implements SimAdapter {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ pipelines: ['yolo'] }),
+        ...(opts?.signal ? { signal: opts.signal } : {}),
       });
       if (res.status === 404) {
+        if (opts?.signal?.aborted) {
+          return { ok: false, detections: [], allLabels: [], error: 'CANCELLED' };
+        }
         const latestUrl = this.toFetchUrl(this.resolveApiUrl(`api/v1/detection/latest?wait_ms=${waitMs}`));
-        res = await fetch(latestUrl);
+        res = await fetch(latestUrl, opts?.signal ? { signal: opts.signal } : undefined);
       }
       if (!res.ok) {
         return {
@@ -1320,6 +1657,8 @@ export class ArmdLiveAdapter implements SimAdapter {
     opts?: {
       speedScaleCap?: number;
       targetLabel?: string | null;
+      customAsset?: CustomSandboxAssetV1 | null;
+      keepoutBoxes?: Array<{ name: string; min_m: [number, number, number]; max_m: [number, number, number] }>;
       onBlockStart?: (index: number, block: SandboxBlock) => void;
       onProgress?: (snapshot: SimSnapshot) => void;
       signal?: AbortSignal;
@@ -1344,11 +1683,16 @@ export class ArmdLiveAdapter implements SimAdapter {
       };
     }
 
-    if (config.toolId === 'suction' || config.toolId === 'screwdriver') {
+    const requiredIo = inferRequiredHardwareIo({
+      toolId: config.toolId,
+      customAsset: opts?.customAsset,
+      configRequiredIo: config.requiredHardwareIo,
+    });
+    if (requiredIo.length > 0) {
       return {
         success: false,
         code: 'INVALID_COMMAND',
-        message: `Tool '${config.toolId}' requires external hardware IO not driven by armd in live mode.`,
+        message: `Tool '${config.toolId}' requires external hardware IO (${requiredIo.join(', ')}) not driven by armd in live mode.`,
         cycleTimeS: 0,
         simTimeS: 0,
         stagesCompleted,
@@ -1378,6 +1722,15 @@ export class ArmdLiveAdapter implements SimAdapter {
     let failedBlockIndex: number | undefined;
     let detectedHit: ArmdDetectionHit | null = null;
     let approachHeightM = 0.08;
+    const approachSpeedMps = Math.min(
+      0.04,
+      Math.max(0.005, Number.isFinite(config.linearSpeedMps) ? config.linearSpeedMps : 0.04)
+    );
+    const descendSpeedMps = Math.min(0.03, approachSpeedMps);
+    const graspOverrides = {
+      approach_speed_mps: approachSpeedMps,
+      descend_speed_mps: descendSpeedMps,
+    };
 
     const checkAbort = () => {
       if (opts?.signal?.aborted) {
@@ -1389,9 +1742,45 @@ export class ArmdLiveAdapter implements SimAdapter {
 
     try {
       checkAbort();
+      if (config.keepoutActive) {
+        try {
+          const boxesToSync =
+            opts?.keepoutBoxes !== undefined
+              ? opts.keepoutBoxes
+              : computeEffectiveKeepoutBoxes({
+                  templateId: config.programId ?? this.currentBundle?.scene_id,
+                  baseKeepouts: this.currentBundle?.scene_manifest?.keepout_boxes ?? [],
+                  sandboxScene: config.sandboxScene,
+                  customKeepouts: opts?.customAsset?.keepoutBoxes ?? config.customKeepoutBoxes ?? [],
+                  keepoutActive: true,
+                }).map((b) => ({
+                  name: b.name,
+                  min_m: (b.min_m ?? b.min) as [number, number, number],
+                  max_m: (b.max_m ?? b.max) as [number, number, number],
+                }));
+          if (boxesToSync.length > 0) {
+            checkAbort();
+            await this.setKeepout(boxesToSync);
+          }
+        } catch (syncErr: any) {
+          if (syncErr?.code === 'CANCELLED') throw syncErr;
+          const err: any = new Error(
+            `Failed to install keepout boxes before motion: ${syncErr?.message || String(syncErr)}`
+          );
+          err.code =
+            syncErr?.code === 'LEASE_BUSY' ||
+            syncErr?.code === 'CONNECTION' ||
+            syncErr?.code === 'TIMEOUT'
+              ? syncErr.code
+              : 'KEEPOUT_SYNC_FAILED';
+          throw err;
+        }
+      }
+      checkAbort();
       await this.sendCommand('/api/v1/torque', { enable: true });
       stagesCompleted.torque_enabled = true;
 
+      checkAbort();
       await this.sendCommand('/api/v1/motion/home', {});
       stagesCompleted.home = true;
 
@@ -1413,17 +1802,21 @@ export class ArmdLiveAdapter implements SimAdapter {
               detectedHit = null;
               stagesCompleted.detect_fixed = true;
             } else {
+              checkAbort();
               await this.sendCommand('/api/v1/action/move_to_pose', {
                 name: 'scan',
                 speed_scale: speedScale,
                 tag: `${stepTag} (scan)`,
               });
               stagesCompleted.scan = true;
+              checkAbort();
               const detRes = await this.triggerDetection({
                 label: blk.targetLabel?.trim() || opts?.targetLabel || null,
                 minScore: 0.35,
                 waitMs: 2500,
+                signal: opts?.signal,
               });
+              checkAbort();
               if (!detRes.ok || detRes.detections.length === 0) {
                 const err: any = new Error(
                   detRes.error
@@ -1441,31 +1834,44 @@ export class ArmdLiveAdapter implements SimAdapter {
 
           case 'pick': {
             if (detectedHit) {
+              checkAbort();
               const dryUrl = this.toFetchUrl(this.resolveApiUrl('api/v1/action/grasp'));
               const dryBody: Record<string, any> = {
                 label: detectedHit.label,
                 box_norm: detectedHit.box_norm,
                 dry_run: true,
+                overrides: graspOverrides,
               };
               if (detectedHit.frame_id !== undefined) dryBody.frame_id = detectedHit.frame_id;
               if (detectedHit.ts_ms !== undefined) dryBody.ts_ms = detectedHit.ts_ms;
-              const dryRes = await fetch(dryUrl, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(dryBody),
-              });
+              let dryRes: Response;
+              try {
+                dryRes = await fetch(dryUrl, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify(dryBody),
+                  ...(opts?.signal ? { signal: opts.signal } : {}),
+                });
+              } catch (fetchErr) {
+                checkAbort();
+                throw fetchErr;
+              }
+              checkAbort();
               if (dryRes.ok) {
                 const dryJson = await dryRes.json().catch(() => null);
+                checkAbort();
                 if (dryJson && dryJson.reachable === false) {
                   const err: any = new Error(dryJson.message || 'Detected target is out of reach.');
                   err.code = dryJson.code || 'IK_UNREACHABLE';
                   throw err;
                 }
               }
+              checkAbort();
               const graspBody: Record<string, any> = {
                 label: detectedHit.label,
                 box_norm: detectedHit.box_norm,
                 tag: `${stepTag} (${detectedHit.label})`,
+                overrides: graspOverrides,
               };
               if (detectedHit.frame_id !== undefined) graspBody.frame_id = detectedHit.frame_id;
               if (detectedHit.ts_ms !== undefined) graspBody.ts_ms = detectedHit.ts_ms;
@@ -1477,12 +1883,15 @@ export class ArmdLiveAdapter implements SimAdapter {
               }
               stagesCompleted.picked = true;
             } else {
+              checkAbort();
               await this.sendCommand('/api/v1/action/gripper', { command: 'open', tag: `${stepTag} (open)` });
+              checkAbort();
               await this.sendCommand('/api/v1/action/move_to_pose', {
                 name: 'pick_target',
                 speed_scale: speedScale,
                 tag: `${stepTag} (pick_target)`,
               });
+              checkAbort();
               const closeRes = await this.sendCommand('/api/v1/action/gripper', {
                 command: 'close',
                 grasp: true,
@@ -1520,6 +1929,7 @@ export class ArmdLiveAdapter implements SimAdapter {
           }
 
           case 'place': {
+            checkAbort();
             const tgt = blk.target ?? 'primary';
             const poseName = tgt === 'ng_bin' ? 'bin_ng' : tgt === 'tray' ? 'tray' : 'primary';
             await this.sendCommand('/api/v1/action/place', {

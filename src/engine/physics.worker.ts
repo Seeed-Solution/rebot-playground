@@ -20,6 +20,7 @@ import type {
   VisionPipelineSpec,
 } from '../adapters/types.ts';
 import { ArmdCoreWasm } from './armdCore.ts';
+import { MAX_KEEPOUT_BOXES, mergeEffectiveKeepoutBoxes } from './realArmDeploy.ts';
 import {
   DIVIDER_WALL_TOP_M,
   LEVELS,
@@ -45,6 +46,7 @@ import {
 } from './failureCatalog.ts';
 import { computePreviewGhostTrajectory } from './scenePreviews.ts';
 import {
+  CUSTOM_KEEPOUT_GEOM_PREFIX,
   computeSandboxDynamicTrajectory,
   computeSandboxGhostTrajectory,
   defaultBlocksForTemplate,
@@ -106,6 +108,7 @@ export class PhysicsEngineWorker {
   private lastResetSeed = 42;
   private rawSceneWorldXml: string | null = null;
   private baseKeepouts: KeepoutBoxSpec[] = [];
+  private templatePatchedKeepouts: KeepoutBoxSpec[] = [];
   private baseBodyPositions: Map<number, [number, number, number]> = new Map();
   private lastAppliedSceneKey: string | null = null;
   private lastAppliedChaosKey: string | null = null;
@@ -536,8 +539,12 @@ export class PhysicsEngineWorker {
     return null;
   }
 
-  private makeSandboxSceneKey(templateId: SandboxTemplateId, norm: SandboxSceneSpec): string {
-    return `${templateId}|${norm.dividerHeightMm}|${norm.aoiColumnEnabled}|${norm.shuttleMode}`;
+  private makeSandboxSceneKey(
+    templateId: SandboxTemplateId,
+    norm: SandboxSceneSpec,
+    customKeepouts: KeepoutBoxSpec[] = []
+  ): string {
+    return `${templateId}|${norm.dividerHeightMm}|${norm.aoiColumnEnabled}|${norm.shuttleMode}|${JSON.stringify(customKeepouts)}`;
   }
 
   private recordBaseBodyPositions(): void {
@@ -599,8 +606,6 @@ export class PhysicsEngineWorker {
     }
     xml = this.ensureObjectCollisions(xml);
 
-    this.disposeSceneHandles();
-
     const mj = this.mujoco;
     await this.ensureMeshesLoaded(xml);
     mj.FS.writeFile('/working/scene.xml', xml);
@@ -610,9 +615,7 @@ export class PhysicsEngineWorker {
     try {
       newModel = mj.MjModel.loadFromXML('/working/scene.xml');
       newData = new mj.MjData(newModel);
-      this.model = newModel;
-      this.data = newData;
-      mj.mj_forward(this.model, this.data);
+      mj.mj_forward(newModel, newData);
     } catch (err) {
       if (newData) {
         try {
@@ -626,6 +629,10 @@ export class PhysicsEngineWorker {
       }
       throw err;
     }
+
+    this.disposeSceneHandles();
+    this.model = newModel;
+    this.data = newData;
 
     this.activeToolId = toolId;
     if (toolPack) {
@@ -650,36 +657,195 @@ export class PhysicsEngineWorker {
     return true;
   }
 
+  private installKeepoutsOrThrow(boxes: KeepoutBoxSpec[]): void {
+    if (!this.armdCore) return;
+    if (boxes.length > MAX_KEEPOUT_BOXES) {
+      throw new Error(`Keep-out box count (${boxes.length}) exceeds max limit of ${MAX_KEEPOUT_BOXES}.`);
+    }
+    const res = this.armdCore.setKeepoutSync(boxes);
+    if (!res?.ok) {
+      throw new Error(res?.message || res?.code || 'KEEPOUT_REJECTED');
+    }
+  }
+
+  private getEffectiveKeepouts(config?: JobRunConfig | null): KeepoutBoxSpec[] {
+    const base =
+      this.templatePatchedKeepouts.length > 0
+        ? this.templatePatchedKeepouts
+        : this.currentBundle?.scene_manifest?.keepout_boxes ?? this.baseKeepouts;
+    return mergeEffectiveKeepoutBoxes(base, config?.customKeepoutBoxes ?? []);
+  }
+
   public async ensureSandboxSceneComposed(
     templateId: SandboxTemplateId,
-    scene?: Partial<SandboxSceneSpec>
+    scene?: Partial<SandboxSceneSpec>,
+    customKeepouts: KeepoutBoxSpec[] = []
   ): Promise<void> {
     if (!this.rawSceneWorldXml || !this.currentBundle || !this.currentBundle.base_xml || !this.armdCore) {
       return;
     }
     const norm = normalizeSandboxSceneForTemplate(templateId, scene);
-    const sceneKey = this.makeSandboxSceneKey(templateId, norm);
+    const sceneKey = this.makeSandboxSceneKey(templateId, norm, customKeepouts);
     if (sceneKey === this.lastAppliedSceneKey) {
       return;
     }
 
-    const patched = patchSceneWorldXmlAndKeepouts(this.rawSceneWorldXml, this.baseKeepouts, templateId, norm);
+    const prevPatchedKeepouts = this.templatePatchedKeepouts.map((b) => ({
+      ...b,
+      min: [...b.min] as [number, number, number],
+      max: [...b.max] as [number, number, number],
+    }));
+    const prevWorldXml = this.currentBundle.scene_world_xml ?? this.rawSceneWorldXml;
+
+    const patched = patchSceneWorldXmlAndKeepouts(
+      this.rawSceneWorldXml,
+      this.baseKeepouts,
+      templateId,
+      norm,
+      customKeepouts
+    );
+
+    const ok = await this.recompileBundleScene(this.activeToolId, patched.xml, this.lastResetSeed);
+    if (!ok) {
+      throw new Error('Failed to recompile sandbox scene MJCF.');
+    }
+    try {
+      this.installKeepoutsOrThrow(
+        this.currentConfig?.keepoutActive === false ? [] : patched.keepouts
+      );
+    } catch (keepoutErr) {
+      try {
+        await this.recompileBundleScene(this.activeToolId, prevWorldXml, this.lastResetSeed);
+        if (this.currentConfig?.keepoutActive === false) {
+          this.armdCore.setKeepoutSync([]);
+        } else {
+          this.armdCore.setKeepoutSync(prevPatchedKeepouts);
+        }
+      } catch (_) {}
+      this.lastAppliedSceneKey = null;
+      throw keepoutErr;
+    }
+
+    this.templatePatchedKeepouts = patched.keepouts;
     this.currentBundle.scene_world_xml = patched.xml;
     if (!this.currentBundle.scene_manifest) {
       this.currentBundle.scene_manifest = {};
     }
     this.currentBundle.scene_manifest.keepout_boxes = patched.keepouts;
-
-    const ok = await this.recompileBundleScene(this.activeToolId, patched.xml, this.lastResetSeed);
-    if (ok) {
-      this.lastAppliedSceneKey = sceneKey;
-    }
-    if (this.armdCore) {
-      this.armdCore.setKeepoutSync(this.currentConfig?.keepoutActive === false ? [] : patched.keepouts);
-    }
+    this.lastAppliedSceneKey = sceneKey;
   }
 
   public async loadBundle(bundle: BundleFile, seed = 42): Promise<void> {
+    const sm = bundle.scene_manifest || {};
+    const tm = bundle.tool_manifest || {};
+    const rawKeepoutBoxes = Array.isArray(sm.keepout_boxes) ? sm.keepout_boxes : [];
+    if (rawKeepoutBoxes.length > MAX_KEEPOUT_BOXES) {
+      throw new Error(
+        `Keep-out box count (${rawKeepoutBoxes.length}) exceeds max limit of ${MAX_KEEPOUT_BOXES}.`
+      );
+    }
+    const candidateBaseKeepouts = this.cloneKeepoutBoxes(rawKeepoutBoxes);
+    const candidateTemplatePatchedKeepouts = this.cloneKeepoutBoxes(rawKeepoutBoxes);
+    const candidateTemplateId = this.resolveActiveTemplateId(bundle, null);
+    const newPolicyKey = `${bundle.bundle_id}:${bundle.model_onnx_rel ?? ''}:${bundle.mjcf_xml?.length ?? 0}:${JSON.stringify(bundle.policy_manifest ?? null)}`;
+
+    const candidateInputChannels = new Set<string>();
+    for (const ioItem of [...(sm.io || []), ...(tm.io || [])]) {
+      if (ioItem.direction === 'input') {
+        candidateInputChannels.add(String(ioItem.name));
+      }
+    }
+    const candidateIo: Record<string, boolean | number> = {};
+    for (const ioItem of [...(sm.io || []), ...(tm.io || [])]) {
+      candidateIo[String(ioItem.name)] = 'default' in ioItem ? ioItem.default : false;
+    }
+
+    const cfgTplId = this.currentConfig?.programId;
+    const isMatchingCfg = Boolean(
+      candidateTemplateId &&
+      cfgTplId &&
+      isSandboxTemplateId(cfgTplId) &&
+      cfgTplId === candidateTemplateId
+    );
+    const matchingCfgScene = isMatchingCfg ? this.currentConfig?.sandboxScene : undefined;
+    const matchingCustomKeepouts = isMatchingCfg ? (this.currentConfig?.customKeepoutBoxes ?? []) : [];
+    if (
+      this.armdCore &&
+      bundle.scene_world_xml &&
+      bundle.base_xml &&
+      candidateTemplateId &&
+      (matchingCfgScene || matchingCustomKeepouts.length > 0)
+    ) {
+      const normCfgScene = normalizeSandboxSceneForTemplate(candidateTemplateId, matchingCfgScene);
+      patchSceneWorldXmlAndKeepouts(
+        bundle.scene_world_xml,
+        candidateBaseKeepouts,
+        candidateTemplateId,
+        normCfgScene,
+        matchingCustomKeepouts
+      );
+    }
+
+    // Ensure STL meshes and compiled MJCF succeed BEFORE touching live handles or releasing policySession
+    const xmlToLoad = this.ensureObjectCollisions(bundle.mjcf_xml);
+    await this.ensureMeshesLoaded(xmlToLoad);
+
+    const mj = this.mujoco;
+    mj.FS.writeFile('/working/scene.xml', xmlToLoad);
+
+    let newModel: any = null;
+    let newData: any = null;
+    try {
+      newModel = mj.MjModel.loadFromXML('/working/scene.xml');
+      newData = new mj.MjData(newModel);
+      mj.mj_forward(newModel, newData);
+    } catch (err) {
+      if (newData) {
+        try {
+          newData.delete();
+        } catch (_) {}
+      }
+      if (newModel) {
+        try {
+          newModel.delete();
+        } catch (_) {}
+      }
+      throw err;
+    }
+
+    // Validate candidate keepouts on armdCore BEFORE disposing old handles or releasing policySession
+    if (this.armdCore && rawKeepoutBoxes.length > 0) {
+      const prevKeepouts =
+        this.currentConfig?.keepoutActive === false ? [] : this.getEffectiveKeepouts(this.currentConfig);
+      try {
+        this.installKeepoutsOrThrow(rawKeepoutBoxes);
+      } catch (keepoutErr) {
+        try {
+          newData.delete();
+        } catch (_) {}
+        try {
+          newModel.delete();
+        } catch (_) {}
+        try {
+          this.armdCore.setKeepoutSync(prevKeepouts);
+        } catch (_) {}
+        throw keepoutErr;
+      }
+    }
+
+    // Release previous policy session ONLY after candidate scene & keepouts succeed
+    if (this.policySession && (this.policyModelKey !== newPolicyKey || !bundle.model_onnx_rel)) {
+      try {
+        await this.policySession.release?.();
+      } catch (_) {}
+      this.policySession = null;
+    }
+
+    // Dispose old MuJoCo model/data handles ONLY after all candidate checks succeed
+    this.disposeSceneHandles();
+    this.model = newModel;
+    this.data = newData;
+
     this.lastSeed = seed;
     this.lastResetSeed = seed;
     this.simGeneration++;
@@ -695,68 +861,13 @@ export class PhysicsEngineWorker {
     this.isNgSampled = false;
     this.activeJitterOffset = [0, 0];
     this.baseBodyPositions.clear();
-
-    // Track policy session release: whenever policySession exists and policyModelKey changed (or model_onnx_rel is null)
-    const newPolicyKey = `${bundle.bundle_id}:${bundle.model_onnx_rel ?? ''}:${bundle.mjcf_xml?.length ?? 0}:${JSON.stringify(bundle.policy_manifest ?? null)}`;
-    if (this.policySession && (this.policyModelKey !== newPolicyKey || !bundle.model_onnx_rel)) {
-      try {
-        await this.policySession.release?.();
-      } catch (_) {}
-      this.policySession = null;
-    }
     this.policyModelKey = newPolicyKey;
-
-    // Record read-only input channels from manifests
-    this.inputChannels.clear();
-    const sm = bundle.scene_manifest || {};
-    const tm = bundle.tool_manifest || {};
-    this.baseKeepouts = this.cloneKeepoutBoxes(sm.keepout_boxes);
-    this.activeTemplateId = this.resolveActiveTemplateId(bundle, null);
-    for (const ioItem of [...(sm.io || []), ...(tm.io || [])]) {
-      if (ioItem.direction === 'input') {
-        this.inputChannels.add(String(ioItem.name));
-      }
-    }
-
-    // Default IO map
-    this.io = {};
-    for (const ioItem of [...(sm.io || []), ...(tm.io || [])]) {
-      this.io[String(ioItem.name)] = 'default' in ioItem ? ioItem.default : false;
-    }
+    this.inputChannels = candidateInputChannels;
+    this.baseKeepouts = candidateBaseKeepouts;
+    this.templatePatchedKeepouts = candidateTemplatePatchedKeepouts;
+    this.activeTemplateId = candidateTemplateId;
+    this.io = candidateIo;
     this.clearTransientIo();
-
-    // Ensure STL meshes are loaded
-    const xmlToLoad = this.ensureObjectCollisions(bundle.mjcf_xml);
-    await this.ensureMeshesLoaded(xmlToLoad);
-
-    // Dispose old MuJoCo model/data handles before allocating new ones
-    this.disposeSceneHandles();
-
-    // Compile MJCF in MuJoCo MEMFS
-    const mj = this.mujoco;
-    mj.FS.writeFile('/working/scene.xml', xmlToLoad);
-
-    let newModel: any = null;
-    let newData: any = null;
-    try {
-      newModel = mj.MjModel.loadFromXML('/working/scene.xml');
-      newData = new mj.MjData(newModel);
-      this.model = newModel;
-      this.data = newData;
-      mj.mj_forward(this.model, this.data);
-    } catch (err) {
-      if (newData) {
-        try {
-          newData.delete();
-        } catch (_) {}
-      }
-      if (newModel) {
-        try {
-          newModel.delete();
-        } catch (_) {}
-      }
-      throw err;
-    }
 
     this.buildIndexer();
     this.indexSceneAndWelds();
@@ -766,8 +877,10 @@ export class PhysicsEngineWorker {
     // Sync armdCore profile and tool envelope synchronously
     if (this.armdCore) {
       this.armdCore.initProfileSync(this.idx.robot);
-      if (sm.keepout_boxes && sm.keepout_boxes.length > 0) {
-        this.armdCore.setKeepoutSync(sm.keepout_boxes);
+      if (rawKeepoutBoxes.length > 0) {
+        this.installKeepoutsOrThrow(rawKeepoutBoxes);
+      } else {
+        this.armdCore.setKeepoutSync([]);
       }
       const tcpOffset = tm.tcp_offset || [0, 0, 0];
       this.armdCore.setToolEnvelopeSync(tcpOffset, []);
@@ -776,14 +889,13 @@ export class PhysicsEngineWorker {
 
     if (this.activeTemplateId) {
       const defaultScene = defaultSandboxSceneForTemplate(this.activeTemplateId);
-      this.lastAppliedSceneKey = this.makeSandboxSceneKey(this.activeTemplateId, defaultScene);
-      const matchingCfgScene =
-        this.currentConfig &&
-        this.resolveActiveTemplateId(bundle, this.currentConfig) === this.activeTemplateId
-          ? this.currentConfig.sandboxScene
-          : undefined;
-      if (matchingCfgScene) {
-        await this.ensureSandboxSceneComposed(this.activeTemplateId, matchingCfgScene);
+      this.lastAppliedSceneKey = this.makeSandboxSceneKey(this.activeTemplateId, defaultScene, []);
+      if (matchingCfgScene || matchingCustomKeepouts.length > 0) {
+        await this.ensureSandboxSceneComposed(
+          this.activeTemplateId,
+          matchingCfgScene,
+          matchingCustomKeepouts
+        );
       }
     }
 
@@ -1008,18 +1120,22 @@ export class PhysicsEngineWorker {
         this.activeTemplateId,
         config.sandboxScene ?? defaultSandboxSceneForTemplate(this.activeTemplateId)
       );
-      await this.ensureSandboxSceneComposed(this.activeTemplateId, normScene);
+      await this.ensureSandboxSceneComposed(
+        this.activeTemplateId,
+        normScene,
+        config.customKeepoutBoxes ?? []
+      );
       const expectedChaosKey = `${this.lastResetSeed}|${normScene.jitterMm}|${normScene.ngRatePct}`;
       if (this.lastAppliedChaosKey !== expectedChaosKey) {
         this.resetScene(this.lastResetSeed);
       }
     }
 
-    if (this.armdCore && this.currentBundle?.scene_manifest?.keepout_boxes) {
+    if (this.armdCore && (this.currentBundle?.scene_manifest?.keepout_boxes || config.customKeepoutBoxes?.length)) {
       if (config.keepoutActive) {
-        this.armdCore.setKeepoutSync(this.currentBundle.scene_manifest.keepout_boxes);
+        this.installKeepoutsOrThrow(this.getEffectiveKeepouts(config));
       } else {
-        this.armdCore.setKeepoutSync([]);
+        this.installKeepoutsOrThrow([]);
       }
     }
   }
@@ -1096,11 +1212,11 @@ export class PhysicsEngineWorker {
     try {
       this.currentConfig = config;
       this.armdCore?.resetGuardsSync();
-      const sm = this.currentBundle?.scene_manifest;
-      if (config.keepoutActive && sm?.keepout_boxes && sm.keepout_boxes.length > 0) {
-        this.armdCore?.setKeepoutSync(sm.keepout_boxes);
+      const effectiveKeepouts = this.getEffectiveKeepouts(config);
+      if (config.keepoutActive && effectiveKeepouts.length > 0) {
+        this.installKeepoutsOrThrow(effectiveKeepouts);
       } else {
-        this.armdCore?.setKeepoutSync([]);
+        this.installKeepoutsOrThrow([]);
       }
       const isSo101 = this.idx.robot === 'so-arm101';
       const homePos = isSo101
@@ -2958,8 +3074,17 @@ export class PhysicsEngineWorker {
       result.stagesCompleted.station_skipped = true;
     }
 
-    const wallTopM = scene.dividerHeightMm / 1000;
-    const wallY = layout.wallXY[1];
+    const customDividerBox = (config.customKeepoutBoxes ?? []).find((b) => b.name === 'divider_wall');
+    const dividerKeepout =
+      customDividerBox ?? this.getEffectiveKeepouts(config).find((b) => b.name === 'divider_wall');
+    const dMin = dividerKeepout ? (dividerKeepout.min_m ?? dividerKeepout.min) : null;
+    const dMax = dividerKeepout ? (dividerKeepout.max_m ?? dividerKeepout.max) : null;
+    const wallTopM = customDividerBox && dMax
+      ? dMax[2]
+      : dividerKeepout && dMax && scene.dividerHeightMm <= 0
+        ? dMax[2]
+        : scene.dividerHeightMm / 1000;
+    const wallY = customDividerBox && dMin && dMax ? (dMin[1] + dMax[1]) / 2 : layout.wallXY[1];
     const visionPipe = resolveVisionPipeline(config);
 
     // Template-specific kinematics & targets
@@ -3593,7 +3718,7 @@ export class PhysicsEngineWorker {
                 // Inspect near AOI gantry from clear side (without hitting 155mm gantry)
                 const inspectXY: [number, number] =
                   templateId === 'template_coffee' ? [0.205, 0.085] : [ax - 0.055, ay + 0.04];
-                if (scene.dividerHeightMm > 0 && !didCrossDivider && currentXY[1] < wallY) {
+                if (wallTopM > 0 && !didCrossDivider && currentXY[1] < wallY) {
                   await this.executeDividerCrossingWithLag(
                     currentXY,
                     0.045,
@@ -3641,7 +3766,7 @@ export class PhysicsEngineWorker {
                   result.failedBlockIndex = idx;
                   return this.finalizeResult(result, startSimTime, startTimeMs, programId);
                 }
-                if (scene.dividerHeightMm > 0 && !didCrossDivider && currentXY[1] < wallY) {
+                if (wallTopM > 0 && !didCrossDivider && currentXY[1] < wallY) {
                   await this.executeDividerCrossingWithLag(
                     currentXY,
                     0.045,
@@ -3714,7 +3839,7 @@ export class PhysicsEngineWorker {
                 }
                 const trayRpy: [number, number, number] = [0, 0.16, 0.85];
                 const midRpy: [number, number, number] = [0, 0.16, 0.35];
-                if (scene.dividerHeightMm > 0 && !didCrossDivider && currentXY[1] < wallY) {
+                if (wallTopM > 0 && !didCrossDivider && currentXY[1] < wallY) {
                   await this.executeDividerCrossingWithLag(
                     currentXY,
                     0.045,
@@ -3808,7 +3933,7 @@ export class PhysicsEngineWorker {
                 currentXY = [s2x, s2y];
               } else {
                 // template_so101_pick staging
-                if (scene.dividerHeightMm > 0 && !didCrossDivider && currentXY[1] < wallY) {
+                if (wallTopM > 0 && !didCrossDivider && currentXY[1] < wallY) {
                   await this.executeDividerCrossingWithLag(
                     currentXY,
                     0.045,
@@ -3980,7 +4105,7 @@ export class PhysicsEngineWorker {
                 }
               }
               if (!useNgBin && currentXY[1] < wallY && currentXY[1] > -0.12) {
-                const hoverY = scene.dividerHeightMm > 0 ? Math.min(wallY - 0.02, -0.04) : -0.04;
+                const hoverY = wallTopM > 0 ? Math.min(wallY - 0.02, -0.04) : -0.04;
                 await this.executeCartesianMove([0.25, hoverY, 0.118], config, onProgress, fastForward, midRpy);
               }
               await this.executeCartesianMove([destXY[0], destXY[1], Math.max(placeViaZ, 0.105)], config, onProgress, fastForward, destRpy);
@@ -4547,13 +4672,16 @@ export class PhysicsEngineWorker {
       );
       const { blocks } = this.resolveSandboxExecutionBlocks(tplId, config);
       const basePts = this.getSandboxBaseControlPoints(tplId);
+      const customDivider = (config.customKeepoutBoxes ?? []).find((b) => b.name === 'divider_wall');
+      const dMax = customDivider ? (customDivider.max_m ?? customDivider.max) : null;
+      const effWallTopM = customDivider && dMax ? dMax[2] : scene.dividerHeightMm / 1000;
       const dyn = computeDynamicClearance(
         blocks.find((b) => b.kind === 'via')?.viaZ ?? config.viaPointZ ?? 0.11,
         config.speedScale ?? 0.3,
         config.linearSpeedMps ?? 0.05,
-        scene.dividerHeightMm / 1000
+        effWallTopM
       );
-      if (scene.dividerHeightMm > 0 && dyn.cornerSagM > 0.001) {
+      if (effWallTopM > 0 && dyn.cornerSagM > 0.001) {
         return computeSandboxDynamicTrajectory(tplId, blocks, scene, config, basePts);
       }
       return computeSandboxGhostTrajectory(tplId, blocks, scene, config, basePts);
@@ -4960,9 +5088,10 @@ export class PhysicsEngineWorker {
         fastForward,
         topRpy
       );
-      const smBoxes = this.currentBundle?.scene_manifest?.keepout_boxes;
+      const smBoxes = this.getEffectiveKeepouts(config);
+      const withoutDivider = smBoxes.filter((b) => b.name !== 'divider_wall');
       if (config.keepoutActive && this.armdCore) {
-        this.armdCore.setKeepoutSync([]);
+        this.installKeepoutsOrThrow(withoutDivider);
       }
       try {
         await this.executeCartesianMove(
@@ -4973,8 +5102,8 @@ export class PhysicsEngineWorker {
           topRpy
         );
       } finally {
-        if (config.keepoutActive && this.armdCore && smBoxes && smBoxes.length > 0) {
-          this.armdCore.setKeepoutSync(smBoxes);
+        if (config.keepoutActive && this.armdCore && smBoxes.length > 0) {
+          this.installKeepoutsOrThrow(smBoxes);
         }
       }
     } else if (dyn.cornerSagM > 0.003 && viaZ >= 0.075) {
@@ -5856,11 +5985,18 @@ export class PhysicsEngineWorker {
       const gname = this.mjName(m.name_geomadr, g);
       const bid = m.geom_bodyid[g];
       const bname = this.mjName(m.name_bodyadr, bid);
-      const isExcluded = obsExclude.some((ex) => gname.includes(ex));
-      if (!isExcluded && obsKeywords.some((k) => gname.includes(k))) {
+      if (gname.startsWith(CUSTOM_KEEPOUT_GEOM_PREFIX)) {
         this.obstacleGeoms.add(g);
         if (m.geom_contype) m.geom_contype[g] = 1;
         if (m.geom_conaffinity) m.geom_conaffinity[g] = 1;
+        continue;
+      } else {
+        const isExcluded = obsExclude.some((ex) => gname.includes(ex));
+        if (!isExcluded && obsKeywords.some((k) => gname.includes(k))) {
+          this.obstacleGeoms.add(g);
+          if (m.geom_contype) m.geom_contype[g] = 1;
+          if (m.geom_conaffinity) m.geom_conaffinity[g] = 1;
+        }
       }
       const isObjectBody = this.objects.some((o) => o.bid === bid);
       if (
@@ -6054,11 +6190,18 @@ export class PhysicsEngineWorker {
 const engine = new PhysicsEngineWorker();
 
 if (typeof self !== 'undefined' && typeof (self as any).postMessage === 'function') {
+  let workerOpChain: Promise<void> = Promise.resolve();
+  const enqueueWorkerMutation = (fn: () => Promise<void>): Promise<void> => {
+    const next = workerOpChain.then(fn, fn);
+    workerOpChain = next.catch(() => {});
+    return next;
+  };
+
   self.onmessage = async (e: MessageEvent) => {
     const { id, type, payload } = e.data || {};
     if (type === 'cameraFrame') return;
 
-    try {
+    const dispatch = async () => {
       switch (type) {
         case 'init': {
           await engine.init(payload.baseUrl);
@@ -6118,6 +6261,21 @@ if (typeof self !== 'undefined' && typeof (self as any).postMessage === 'functio
         }
         default:
           self.postMessage({ id, ok: false, error: `Unknown worker message type: ${type}` });
+      }
+    };
+
+    try {
+      const mutating =
+        type === 'init' ||
+        type === 'loadBundle' ||
+        type === 'reset' ||
+        type === 'setConfig' ||
+        type === 'setIo' ||
+        type === 'runJobProgram';
+      if (mutating) {
+        await enqueueWorkerMutation(dispatch);
+      } else {
+        await dispatch();
       }
     } catch (err: any) {
       self.postMessage({

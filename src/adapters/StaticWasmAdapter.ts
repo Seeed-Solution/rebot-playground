@@ -33,6 +33,7 @@ export class StaticWasmAdapter implements SimAdapter {
   private cameraFrameProvider: PolicyCameraProvider | null = null;
   private geomMetasCallback: ((metas: GeomMeta[]) => void) | null = null;
   private batchAborted = false;
+  private configChain: Promise<void> = Promise.resolve();
 
   public onGeomMetasUpdated(cb: ((metas: GeomMeta[]) => void) | null): void {
     this.geomMetasCallback = cb;
@@ -112,8 +113,18 @@ export class StaticWasmAdapter implements SimAdapter {
   }
 
   public async setConfig(config: JobRunConfig): Promise<void> {
-    this.currentConfig = config;
-    await this.sendRpc('setConfig', { config });
+    const prevChain = this.configChain;
+    let release!: () => void;
+    this.configChain = new Promise<void>((r) => {
+      release = r;
+    });
+    await prevChain;
+    try {
+      await this.sendRpc('setConfig', { config });
+      this.currentConfig = config;
+    } finally {
+      release();
+    }
   }
 
   public async setIo(channel: string, value: boolean | number): Promise<void> {

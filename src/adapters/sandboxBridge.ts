@@ -4,6 +4,7 @@
  */
 
 import type {
+  CustomSandboxAssetV1,
   EpisodeRunResult,
   JobRunConfig,
   SandboxBlock,
@@ -33,7 +34,11 @@ export type SandboxBridgeMethod =
   | 'runTest'
   | 'runBatch'
   | 'reset'
-  | 'exportArtifact';
+  | 'exportArtifact'
+  | 'importCustomAsset'
+  | 'clearCustomAsset'
+  | 'listArmdSandboxPacks'
+  | 'loadArmdSandboxScene';
 
 export type SandboxBridgeEventName =
   | 'ready'
@@ -78,6 +83,7 @@ export interface SandboxStateSnapshot {
   config: JobRunConfig;
   lastResult: EpisodeRunResult | null;
   capabilities: TemplateSandboxCapabilities;
+  customAsset?: CustomSandboxAssetV1 | null;
 }
 
 export interface SandboxArtifactExport {
@@ -87,6 +93,7 @@ export interface SandboxArtifactExport {
   pythonScript: string;
   scene: SandboxSceneSpec;
   blocks: SandboxBlock[];
+  customAsset?: CustomSandboxAssetV1 | null;
 }
 
 export interface SandboxBridgeController {
@@ -94,6 +101,10 @@ export interface SandboxBridgeController {
   applyPatch: (
     patch: unknown
   ) => Promise<{ ok: boolean; state?: SandboxStateSnapshot; error?: { code: string; message: string } }>;
+  importCustomAsset?: (params: unknown) => Promise<unknown>;
+  clearCustomAsset?: () => Promise<unknown>;
+  listArmdSandboxPacks?: (params?: unknown) => Promise<unknown>;
+  loadArmdSandboxScene?: (params?: unknown) => Promise<unknown>;
   runTest: (seed?: number) => Promise<EpisodeRunResult>;
   runBatch: (count?: number) => Promise<unknown>;
   reset: (seed?: number) => Promise<SandboxStateSnapshot>;
@@ -108,6 +119,10 @@ export interface SandboxBridgeApi {
   applyPatch: (
     patch: unknown
   ) => Promise<{ ok: boolean; state?: SandboxStateSnapshot; error?: { code: string; message: string } }>;
+  importCustomAsset?: (params: unknown) => Promise<unknown>;
+  clearCustomAsset?: () => Promise<unknown>;
+  listArmdSandboxPacks?: (params?: unknown) => Promise<unknown>;
+  loadArmdSandboxScene?: (params?: unknown) => Promise<unknown>;
   runTest: (seed?: number) => Promise<EpisodeRunResult>;
   runBatch: (count?: number) => Promise<unknown>;
   reset: (seed?: number) => Promise<SandboxStateSnapshot>;
@@ -124,6 +139,10 @@ declare global {
 const ALLOWED_METHODS = new Set<string>([
   'getState',
   'applyPatch',
+  'importCustomAsset',
+  'clearCustomAsset',
+  'listArmdSandboxPacks',
+  'loadArmdSandboxScene',
   'runTest',
   'runBatch',
   'reset',
@@ -236,6 +255,60 @@ export const SANDBOX_BRIDGE_METHODS: MethodDescriptor[] = [
     examples: [{}],
     timeoutMs: 10000,
   },
+  {
+    name: 'importCustomAsset',
+    kind: 'write',
+    summary: 'Validate and import a custom sandbox asset (rebot-sandbox-asset/v1 or armd scene.json) into the active workbench.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        asset: { type: 'object', description: 'Optional wrapper containing the asset JSON object.' },
+      },
+    },
+    examples: [{ asset: { id: 'cup_sorter', name: 'Cup Sorter', baseTemplateId: 'template_coffee', robot: 'b601dm', toolId: 'default' } }],
+    timeoutMs: 15000,
+  },
+  {
+    name: 'clearCustomAsset',
+    kind: 'write',
+    summary: 'Clear any active custom sandbox asset and restore default template keep-outs.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {},
+    },
+    examples: [{}],
+    timeoutMs: 10000,
+  },
+  {
+    name: 'listArmdSandboxPacks',
+    kind: 'read',
+    summary: 'Fetch GET /api/v1/sandbox/catalog and /state from an armd endpoint to discover Agent-uploaded scenes, tools, and policies.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        armdUrl: { type: 'string', description: 'Optional armd HTTP base URL (e.g. http://192.168.42.1:8080).' },
+      },
+    },
+    examples: [{ armdUrl: 'http://127.0.0.1:8080' }],
+    timeoutMs: 10000,
+  },
+  {
+    name: 'loadArmdSandboxScene',
+    kind: 'write',
+    summary: 'Fetch a scene manifest from armd (/api/v1/sandbox/scenes/{id} or active /bundle) and load it into the sandbox.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        sceneId: { type: 'string', description: 'Scene ID on armd; omit to load the currently active armd sandbox scene.' },
+        armdUrl: { type: 'string', description: 'Optional armd HTTP base URL.' },
+      },
+    },
+    examples: [{ sceneId: 'pcb_suction', armdUrl: 'http://127.0.0.1:8080' }],
+    timeoutMs: 15000,
+  },
 ];
 
 export const SANDBOX_BRIDGE_EVENTS: PageBridgeEventDescriptor[] = [
@@ -250,6 +323,26 @@ export const SANDBOX_BRIDGE_EVENTS: PageBridgeEventDescriptor[] = [
 export interface InstallSandboxBridgeOptions {
   webSocketFactory?: PageBridgeWebSocketFactory;
   autoConnect?: boolean;
+  allowedOrigins?: string[];
+  eventTargetOrigin?: string;
+}
+
+function resolveSelfOrigin(targetWindow: Window): string | null {
+  try {
+    const loc = targetWindow.location;
+    if (loc?.origin && loc.origin !== 'null') {
+      return loc.origin;
+    }
+    if (loc?.href) {
+      const parsed = new URL(loc.href);
+      if (parsed.origin && parsed.origin !== 'null') {
+        return parsed.origin;
+      }
+    }
+  } catch {
+    // Ignore restricted location access
+  }
+  return null;
 }
 
 export interface InstalledSandboxBridge {
@@ -351,6 +444,26 @@ export function installSandboxBridge(
         return controller.reset(extractSeedParam(params));
       case 'exportArtifact':
         return controller.exportArtifact();
+      case 'importCustomAsset':
+        if (!controller.importCustomAsset) {
+          throw new BridgeRpcError('UNSUPPORTED', 'importCustomAsset is not supported by this bridge instance.');
+        }
+        return controller.importCustomAsset(params);
+      case 'clearCustomAsset':
+        if (!controller.clearCustomAsset) {
+          throw new BridgeRpcError('UNSUPPORTED', 'clearCustomAsset is not supported by this bridge instance.');
+        }
+        return controller.clearCustomAsset();
+      case 'listArmdSandboxPacks':
+        if (!controller.listArmdSandboxPacks) {
+          throw new BridgeRpcError('UNSUPPORTED', 'listArmdSandboxPacks is not supported by this bridge instance.');
+        }
+        return controller.listArmdSandboxPacks(params);
+      case 'loadArmdSandboxScene':
+        if (!controller.loadArmdSandboxScene) {
+          throw new BridgeRpcError('UNSUPPORTED', 'loadArmdSandboxScene is not supported by this bridge instance.');
+        }
+        return controller.loadArmdSandboxScene(params);
     }
   };
 
@@ -358,6 +471,10 @@ export function installSandboxBridge(
     protocol: SANDBOX_BRIDGE_PROTOCOL,
     getState: () => controller.getState(),
     applyPatch: (patch: unknown) => controller.applyPatch(patch),
+    ...(controller.importCustomAsset ? { importCustomAsset: (p: unknown) => controller.importCustomAsset!(p) } : {}),
+    ...(controller.clearCustomAsset ? { clearCustomAsset: () => controller.clearCustomAsset!() } : {}),
+    ...(controller.listArmdSandboxPacks ? { listArmdSandboxPacks: (p?: unknown) => controller.listArmdSandboxPacks!(p) } : {}),
+    ...(controller.loadArmdSandboxScene ? { loadArmdSandboxScene: (p?: unknown) => controller.loadArmdSandboxScene!(p) } : {}),
     runTest: (seed?: number) => controller.runTest(seed),
     runBatch,
     reset: (seed?: number) => controller.reset(seed),
@@ -395,12 +512,35 @@ export function installSandboxBridge(
     }
   }
 
+  const selfOrigin = resolveSelfOrigin(targetWindow);
+  const allowedOriginSet = new Set<string>(
+    (options.allowedOrigins && options.allowedOrigins.length > 0
+      ? options.allowedOrigins
+      : selfOrigin
+        ? [selfOrigin]
+        : []
+    ).filter((o) => Boolean(o) && o !== 'null' && o !== '*')
+  );
+  const isAuthorizedSource = (source: unknown): boolean => {
+    if (!source) return false;
+    if (source === targetWindow || source === targetWindow.parent) return true;
+    try {
+      if (targetWindow.opener && source === targetWindow.opener) return true;
+    } catch {
+      // Cross-origin opener property access can throw in restricted contexts
+    }
+    return false;
+  };
+
   const postResponse = (ev: MessageEvent, response: SandboxBridgeResponse): void => {
     const replyTarget =
       ev.source && typeof (ev.source as { postMessage?: unknown }).postMessage === 'function'
         ? (ev.source as Window)
         : targetWindow;
-    const targetOrigin = ev.origin && ev.origin !== 'null' ? ev.origin : '*';
+    const targetOrigin = typeof ev.origin === 'string' && ev.origin !== 'null' ? ev.origin : '';
+    if (!targetOrigin || targetOrigin === '*' || !allowedOriginSet.has(targetOrigin)) {
+      return;
+    }
     if (typeof replyTarget?.postMessage === 'function') {
       replyTarget.postMessage(response, targetOrigin);
     }
@@ -408,6 +548,12 @@ export function installSandboxBridge(
 
   const handler: EventListener = (rawEv: Event): void => {
     const ev = rawEv as MessageEvent;
+    if (typeof ev.origin !== 'string' || !ev.origin || ev.origin === 'null' || !allowedOriginSet.has(ev.origin)) {
+      return;
+    }
+    if (!isAuthorizedSource(ev.source)) {
+      return;
+    }
     const data = ev.data;
     if (
       !isRecord(data) ||
@@ -476,8 +622,14 @@ export function installSandboxBridge(
       targetWindow.parent && targetWindow.parent !== targetWindow
         ? targetWindow.parent
         : targetWindow;
-    if (typeof postTarget?.postMessage === 'function') {
-      postTarget.postMessage(msg, '*');
+    const evTargetOrigin = options.eventTargetOrigin ?? selfOrigin;
+    if (
+      typeof postTarget?.postMessage === 'function' &&
+      evTargetOrigin &&
+      evTargetOrigin !== 'null' &&
+      evTargetOrigin !== '*'
+    ) {
+      postTarget.postMessage(msg, evTargetOrigin);
     }
     pageBridge.emitEvent(event, payload);
   };
