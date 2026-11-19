@@ -1,0 +1,592 @@
+{
+  "source": "Authentic CAD models from Seeed reCamera, reBot-DevArm, and rebot-arm-workspace",
+  "note": "Visual meshes simplified by meshoptimizer to rbm1 format; layout documented in decodeRbm1Part",
+  "format": "rbm1",
+  "file": "tools.bin",
+  "bytes": 102212,
+  "links": {
+    "recamera_2002w": [
+      {
+        "part": "recamera_front_cover",
+        "rgb": [
+          0.08,
+          0.09,
+          0.11
+        ],
+        "offset": 0,
+        "verts": 692,
+        "faces": 1468,
+        "index_bytes": 2,
+        "bbox": [
+          0.0015881,
+          -0.02,
+          -0.0199364,
+          0.01825,
+          0.0199497,
+          0.02
+        ]
+      },
+      {
+        "part": "recamera_front_glass",
+        "rgb": [
+          0.14,
+          0.11,
+          0.32
+        ],
+        "offset": 12960,
+        "verts": 108,
+        "faces": 232,
+        "index_bytes": 2,
+        "bbox": [
+          0.01725,
+          -0.0187443,
+          -0.0187443,
+          0.01805,
+          0.0187271,
+          0.0186986
+        ]
+      },
+      {
+        "part": "recamera_core_cooler",
+        "rgb": [
+          0.66,
+          0.69,
+          0.73
+        ],
+        "offset": 15000,
+        "verts": 665,
+        "faces": 1346,
+        "index_bytes": 2,
+        "bbox": [
+          -0.00655,
+          -0.0199995,
+          -0.019999,
+          0.01005,
+          0.0199995,
+          0.019999
+        ]
+      },
+      {
+        "part": "recamera_rear_b3_can",
+        "rgb": [
+          0.1,
+          0.11,
+          0.13
+        ],
+        "offset": 27068,
+        "verts": 484,
+        "faces": 1000,
+        "index_bytes": 2,
+        "bbox": [
+          -0.01825,
+          -0.02,
+          -0.0199671,
+          -0.00655,
+          0.02,
+          0.02
+        ]
+      }
+    ],
+    "b601_recamera_mount_v8": [
+      {
+        "part": "b601_recamera_mount_v8_body",
+        "rgb": [
+          0.12,
+          0.14,
+          0.17
+        ],
+        "offset": 35972,
+        "verts": 287,
+        "faces": 606,
+        "index_bytes": 2,
+        "bbox": [
+          -0.1280979,
+          -0.0268454,
+          0.0236066,
+          -0.0582551,
+          0.0277546,
+          0.1066259
+        ]
+      },
+      {
+        "part": "b601_recamera_mount_v8_top_bar",
+        "rgb": [
+          0.57,
+          0.78,
+          0.11
+        ],
+        "offset": 41332,
+        "verts": 31,
+        "faces": 66,
+        "index_bytes": 2,
+        "bbox": [
+          -0.0787434,
+          -0.0268454,
+          0.0801525,
+          -0.0564082,
+          0.0277546,
+          0.0985237
+        ]
+      }
+    ],
+    "so101_recamera_mount": [
+      {
+        "part": "so101_recamera_mount_seat",
+        "rgb": [
+          0.57,
+          0.78,
+          0.11
+        ],
+        "offset": 41916,
+        "verts": 100,
+        "faces": 208,
+        "index_bytes": 2,
+        "bbox": [
+          -0.0027,
+          0.0217,
+          0.0470495,
+          0.0307,
+          0.0592013,
+          0.083531
+        ]
+      }
+    ],
+    "tool_screwdriver_fixed": [
+      {
+        "part": "sd_body",
+        "rgb": [
+          0.15,
+          0.16,
+          0.18
+        ],
+        "offset": 43764,
+        "verts": 770,
+        "faces": 1588,
+        "index_bytes": 2,
+        "bbox": [
+          -0.10621,
+          -0.0295,
+          -0.0298182,
+          -0.01839,
+          0.038,
+          0.0299818
+        ]
+      },
+      {
+        "part": "sd_rail",
+        "rgb": [
+          0.85,
+          0.88,
+          0.92
+        ],
+        "offset": 69872,
+        "verts": 8,
+        "faces": 12,
+        "index_bytes": 2,
+        "bbox": [
+          -0.08139,
+          -0.0243,
+          -0.0035,
+          -0.02639,
+          -0.0195,
+          0.0035
+        ]
+      },
+      {
+        "part": "sd_springs",
+        "rgb": [
+          0.78,
+          0.82,
+          0.86
+        ],
+        "offset": 69992,
+        "verts": 78,
+        "faces": 156,
+        "index_bytes": 2,
+        "bbox": [
+          -0.05148,
+          -0.0272953,
+          -0.0167705,
+          -0.03039,
+          -0.0197189,
+          0.0167705
+        ]
+      },
+      {
+        "part": "sd_switch",
+        "rgb": [
+          0.18,
+          0.18,
+          0.2
+        ],
+        "offset": 71396,
+        "verts": 8,
+        "faces": 12,
+        "index_bytes": 2,
+        "bbox": [
+          -0.06729,
+          -0.0195,
+          0.024,
+          -0.04749,
+          -0.0093,
+          0.0304
+        ]
+      }
+    ],
+    "tool_screwdriver_carriage": [
+      {
+        "part": "sd_carriage_clamp",
+        "rgb": [
+          0.22,
+          0.24,
+          0.28
+        ],
+        "offset": 57912,
+        "verts": 427,
+        "faces": 882,
+        "index_bytes": 2,
+        "bbox": [
+          -0.11339,
+          -0.096,
+          -0.0364,
+          0.00561,
+          -0.0204,
+          0.03675
+        ]
+      },
+      {
+        "part": "sd_guide_holder",
+        "rgb": [
+          0.18,
+          0.2,
+          0.22
+        ],
+        "offset": 65768,
+        "verts": 152,
+        "faces": 312,
+        "index_bytes": 2,
+        "bbox": [
+          -0.04089,
+          -0.0873879,
+          -0.0164491,
+          0.04261,
+          -0.0450054,
+          0.0165713
+        ]
+      },
+      {
+        "part": "sd_guide_sleeve",
+        "rgb": [
+          0.75,
+          0.78,
+          0.82
+        ],
+        "offset": 68552,
+        "verts": 72,
+        "faces": 148,
+        "index_bytes": 2,
+        "bbox": [
+          0.02961,
+          -0.0793947,
+          -0.0033976,
+          0.05221,
+          -0.0646,
+          0.0053843
+        ]
+      },
+      {
+        "part": "sd_driver_housing",
+        "rgb": [
+          0.25,
+          0.27,
+          0.3
+        ],
+        "offset": 71516,
+        "verts": 189,
+        "faces": 370,
+        "index_bytes": 2,
+        "bbox": [
+          -0.22039,
+          -0.0833269,
+          -0.0154567,
+          0.00561,
+          -0.021,
+          0.0154567
+        ]
+      }
+    ],
+    "tool_screwdriver_bit": [
+      {
+        "part": "sd_ph1_bit",
+        "rgb": [
+          0.6,
+          0.64,
+          0.68
+        ],
+        "offset": 74872,
+        "verts": 28,
+        "faces": 52,
+        "index_bytes": 2,
+        "bbox": [
+          -0.045,
+          -0.0019777,
+          -0.0019845,
+          0.0,
+          0.002,
+          0.0019499
+        ]
+      }
+    ],
+    "tool_suction_left": [
+      {
+        "part": "suction_finger_left",
+        "rgb": [
+          0.15,
+          0.45,
+          0.75
+        ],
+        "offset": 75352,
+        "verts": 328,
+        "faces": 648,
+        "index_bytes": 2,
+        "bbox": [
+          -0.086207,
+          0.005,
+          -0.016,
+          -0.04,
+          0.031,
+          0.0186766
+        ]
+      },
+      {
+        "part": "suction_hardware_brass_L",
+        "rgb": [
+          0.83,
+          0.68,
+          0.21
+        ],
+        "offset": 87144,
+        "verts": 78,
+        "faces": 140,
+        "index_bytes": 2,
+        "bbox": [
+          -0.04,
+          0.009513,
+          -0.0098,
+          -0.01,
+          0.026487,
+          0.0098
+        ]
+      },
+      {
+        "part": "suction_bellows_L",
+        "rgb": [
+          0.11,
+          0.31,
+          0.85
+        ],
+        "offset": 88452,
+        "verts": 105,
+        "faces": 193,
+        "index_bytes": 2,
+        "bbox": [
+          -0.012,
+          0.007,
+          -0.011,
+          0.0,
+          0.029,
+          0.011
+        ]
+      }
+    ],
+    "tool_suction_right": [
+      {
+        "part": "suction_finger_right",
+        "rgb": [
+          0.18,
+          0.65,
+          0.35
+        ],
+        "offset": 81208,
+        "verts": 331,
+        "faces": 658,
+        "index_bytes": 2,
+        "bbox": [
+          -0.086207,
+          -0.031,
+          -0.016,
+          -0.04,
+          -0.005,
+          0.0186766
+        ]
+      },
+      {
+        "part": "suction_hardware_brass_R",
+        "rgb": [
+          0.83,
+          0.68,
+          0.21
+        ],
+        "offset": 90244,
+        "verts": 78,
+        "faces": 140,
+        "index_bytes": 2,
+        "bbox": [
+          -0.04,
+          -0.026487,
+          -0.0098,
+          -0.01,
+          -0.009513,
+          0.0098
+        ]
+      },
+      {
+        "part": "suction_bellows_R",
+        "rgb": [
+          0.11,
+          0.31,
+          0.85
+        ],
+        "offset": 91552,
+        "verts": 104,
+        "faces": 191,
+        "index_bytes": 2,
+        "bbox": [
+          -0.012,
+          -0.029,
+          -0.011,
+          0.0,
+          -0.007,
+          0.011
+        ]
+      }
+    ],
+    "tool_wide_cup_left": [
+      {
+        "part": "cup_ring_jaw_L",
+        "rgb": [
+          0.72,
+          0.76,
+          0.8
+        ],
+        "offset": 93324,
+        "verts": 194,
+        "faces": 384,
+        "index_bytes": 2,
+        "bbox": [
+          -0.0648,
+          -0.0,
+          -0.01675,
+          0.0515,
+          0.03135,
+          0.01675
+        ]
+      },
+      {
+        "part": "cup_ring_liner_L",
+        "rgb": [
+          0.06,
+          0.46,
+          0.43
+        ],
+        "offset": 96792,
+        "verts": 54,
+        "faces": 104,
+        "index_bytes": 2,
+        "bbox": [
+          -0.003,
+          -0.0,
+          -0.0065,
+          0.047,
+          0.0249922,
+          0.0055
+        ]
+      }
+    ],
+    "tool_wide_cup_right": [
+      {
+        "part": "cup_ring_jaw_R",
+        "rgb": [
+          0.72,
+          0.76,
+          0.8
+        ],
+        "offset": 97740,
+        "verts": 197,
+        "faces": 390,
+        "index_bytes": 2,
+        "bbox": [
+          -0.0648,
+          -0.03135,
+          -0.01675,
+          0.0515,
+          0.0,
+          0.01675
+        ]
+      },
+      {
+        "part": "cup_ring_liner_R",
+        "rgb": [
+          0.06,
+          0.46,
+          0.43
+        ],
+        "offset": 101264,
+        "verts": 54,
+        "faces": 104,
+        "index_bytes": 2,
+        "bbox": [
+          -0.003,
+          -0.0249301,
+          -0.0065,
+          0.047,
+          0.0,
+          0.0055
+        ]
+      }
+    ]
+  },
+  "poses": {
+    "b601_cam_in_end_link": {
+      "position": [
+        -0.087498,
+        0.000455,
+        0.077239
+      ],
+      "quaternion": [
+        -0.0,
+        0.325568,
+        0.0,
+        0.945519
+      ]
+    },
+    "so101_cam_in_wrist_geom": {
+      "position": [
+        0.014,
+        0.05412,
+        0.053216
+      ],
+      "quaternion": [
+        0.627056,
+        -0.627056,
+        -0.326804,
+        -0.326804
+      ]
+    },
+    "screwdriver_bit_origin_end_link": [
+      0.05061,
+      -0.068,
+      0.0
+    ],
+    "suction_cup_tips_left": [
+      0.0,
+      0.018,
+      0.0
+    ],
+    "suction_cup_tips_right": [
+      0.0,
+      -0.018,
+      0.0
+    ]
+  }
+}
