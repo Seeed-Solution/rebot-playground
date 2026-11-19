@@ -783,16 +783,27 @@ export class Viewport3D {
     const cfg = this.paramPreview?.config;
     const sceneId = this.paramPreview?.sceneId ?? '';
     const explicitDividerMm = cfg?.sandboxScene?.dividerHeightMm;
+    const customDividerBox = (cfg?.customKeepoutBoxes ?? []).find((b) => b.name === 'divider_wall');
+    const dividerKeepout =
+      customDividerBox ?? this.lastKeepoutBoxes.find((b) => b.name === 'divider_wall');
     const hasExplicitDivider = explicitDividerMm !== undefined;
-    const wallTopM = hasExplicitDivider ? explicitDividerMm / 1000 : undefined;
+    let wallTopM = hasExplicitDivider ? explicitDividerMm / 1000 : undefined;
+    if (customDividerBox) {
+      const cMax = customDividerBox.max_m ?? customDividerBox.max;
+      wallTopM = cMax[2];
+    } else if (dividerKeepout && !hasExplicitDivider) {
+      wallTopM = Math.max(0, dividerKeepout.max[2] - 0.005);
+    }
     const isBypass =
       cfg?.pathMode === 'bypass' ||
       Boolean(cfg?.sandboxBlocks?.some((b) => b.kind === 'via' && b.clearance === 'bypass'));
-    const hasDivider = hasExplicitDivider
-      ? explicitDividerMm > 0
-      : this.sceneVisuals.hasDividerWall() ||
-        Boolean(sceneId && /level3|level4|level5|template_pcb|pcb_/.test(sceneId)) ||
-        this.lastKeepoutBoxes.some((b) => b.name.includes('divider'));
+    const hasDivider = customDividerBox
+      ? true
+      : hasExplicitDivider
+        ? explicitDividerMm > 0
+        : this.sceneVisuals.hasDividerWall() ||
+          Boolean(sceneId && /level3|level4|level5|template_pcb|pcb_/.test(sceneId)) ||
+          this.lastKeepoutBoxes.some((b) => b.name.includes('divider'));
     const dyn = computeDynamicClearance(
       cfg?.viaPointZ ?? 0.11,
       cfg?.speedScale ?? 0.3,

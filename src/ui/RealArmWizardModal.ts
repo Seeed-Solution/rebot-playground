@@ -7,10 +7,12 @@ import { ArmdLiveAdapter } from '../adapters/ArmdLiveAdapter.ts';
 import type {
   ArmdDetectionResult,
   ArmdProbeResult,
+  ArmdSandboxCatalogResult,
   CustomSandboxAssetV1,
   EpisodeRunResult,
   JobRunConfig,
   KeepoutBoxSpec,
+  PreflightCheckItem,
   SandboxBlock,
   SandboxSceneSpec,
 } from '../adapters/types.ts';
@@ -19,6 +21,8 @@ import {
   buildCliDeployCommands,
   deriveRealArmRequirements,
   evaluatePreflightChecks,
+  fetchAndConvertArmdSceneAsset,
+  normalizeArmdHttpUrl,
   validateCustomSandboxAsset,
 } from '../engine/realArmDeploy.ts';
 import { pick, t } from '../i18n/index.ts';
@@ -26,7 +30,11 @@ import { trapFocus } from './BomModal.ts';
 import { el } from './dom.ts';
 
 export interface CustomAssetImportOptions {
-  onApply: (asset: CustomSandboxAssetV1) => void;
+  defaultArmdUrl?: string;
+  getCurrentWorkspaceRevision?: () => number;
+  onArmdUrlChange?: (url: string) => void;
+  createAdapter?: () => ArmdLiveAdapter;
+  onApply: (asset: CustomSandboxAssetV1, expectedRevision?: number) => void | Promise<void>;
 }
 
 export interface RealArmWizardOptions {
@@ -38,10 +46,14 @@ export interface RealArmWizardOptions {
   baseKeepoutBoxes?: KeepoutBoxSpec[];
   sandboxPassed: boolean;
   defaultArmdUrl?: string;
+  onArmdUrlChange?: (url: string) => void;
   createAdapter?: () => ArmdLiveAdapter;
   onTargetLabelChange?: (label: string) => void;
   onExportZip: () => void;
   onFirstRunPassed?: (res: EpisodeRunResult) => void;
+  workspaceRevision?: number;
+  getCurrentWorkspaceRevision?: () => number;
+  registerRevisionInvalidator?: (fn: () => void) => () => void;
 }
 
 let activeImportClose: (() => void) | null = null;
@@ -66,13 +78,19 @@ function readErrorMessage(err: unknown): { code: string; message: string } {
   return { code: 'ERROR', message: String(err) };
 }
 
-/** Open a focus-trapped modal for importing and validating a custom sandbox asset JSON. */
+/** Open a focus-trapped modal for importing local JSON or syncing Agent scenes from armd. */
 export function openCustomAssetImportModal(opts: CustomAssetImportOptions): { close: () => void } {
   activeImportClose?.();
   const existing = document.querySelector<HTMLElement>('[data-testid="import-asset-modal"]');
   existing?.remove();
 
   const lastFocus = document.activeElement as HTMLElement | null;
+  let activeTab: 'local' | 'armd' = 'local';
+  let armdUrl = opts.defaultArmdUrl || defaultEndpointUrl();
+  let catalog: ArmdSandboxCatalogResult | null = null;
+  let busy = false;
+  let closed = false;
+  let requestSeq = 0;
 
   const closeBtn = el('button', {
     type: 'button',
@@ -81,6 +99,22 @@ export function openCustomAssetImportModal(opts: CustomAssetImportOptions): { cl
     'aria-label': t('close'),
     title: t('close'),
   }, ['✕']);
+
+  const tabLocalBtn = el('button', {
+    type: 'button',
+    role: 'tab',
+    class: 'import-asset-tab is-active',
+    'data-testid': 'import-asset-tab-local',
+    'aria-selected': 'true',
+  }, [t('importAsset.tabLocal')]);
+
+  const tabArmdBtn = el('button', {
+    type: 'button',
+    role: 'tab',
+    class: 'import-asset-tab',
+    'data-testid': 'import-asset-tab-armd',
+    'aria-selected': 'false',
+  }, [t('importAsset.tabArmd')]);
 
   const fileInput = el('input', {
     type: 'file',
@@ -110,6 +144,49 @@ export function openCustomAssetImportModal(opts: CustomAssetImportOptions): { cl
     placeholder: SAMPLE_WORKSHOP_ASSET_JSON,
   }) as HTMLTextAreaElement;
 
+  const armdUrlInput = el('input', {
+    type: 'text',
+    class: 'wizard-url-input mono',
+    'data-testid': 'import-armd-url-input',
+    placeholder: 'http://192.168.42.1:8080',
+    'aria-label': t('realArm.urlLabel'),
+  }) as HTMLInputElement;
+  armdUrlInput.value = armdUrl;
+
+  const fetchCatBtn = el('button', {
+    type: 'button',
+    class: 'btn btn-primary btn-sm',
+    'data-testid': 'import-armd-fetch-btn',
+  }, [t('importAsset.armdFetch')]);
+
+  const loadActiveBtn = el('button', {
+    type: 'button',
+    class: 'btn btn-sm',
+    'data-testid': 'import-armd-active-btn',
+  }, [t('importAsset.armdLoadActive')]);
+
+  const armdStatusEl = el('div', {
+    class: 'import-armd-status',
+    'data-testid': 'import-armd-status',
+  }, [t('importAsset.armdEmpty')]);
+
+  const armdListEl = el('div', {
+    class: 'import-armd-list',
+    'data-testid': 'import-armd-scene-list',
+  });
+
+  const localPane = el('div', { class: 'import-local-pane', 'data-testid': 'import-local-pane' }, [
+    el('div', { class: 'import-asset-toolbar' }, [uploadBtn, sampleBtn, fileInput]),
+    textarea,
+  ]);
+
+  const armdPane = el('div', { class: 'import-armd-pane', 'data-testid': 'import-armd-pane' }, [
+    el('div', { class: 'import-armd-row' }, [armdUrlInput, fetchCatBtn, loadActiveBtn]),
+    armdStatusEl,
+    armdListEl,
+  ]);
+  armdPane.hidden = true;
+
   const errBox = el('div', {
     class: 'wizard-alert wizard-alert-block',
     role: 'alert',
@@ -133,6 +210,192 @@ export function openCustomAssetImportModal(opts: CustomAssetImportOptions): { cl
     errBox.hidden = !msg;
     errBox.textContent = msg ?? '';
   };
+
+  const makeAdapter = () => {
+    const norm = normalizeArmdHttpUrl(armdUrl);
+    if (!norm.ok) {
+      throw new Error(norm.error);
+    }
+    const adapter = opts.createAdapter ? opts.createAdapter() : new ArmdLiveAdapter();
+    adapter.configureEndpoint(norm.url);
+    return adapter;
+  };
+
+  const syncTabs = () => {
+    const isLocal = activeTab === 'local';
+    tabLocalBtn.classList.toggle('is-active', isLocal);
+    tabLocalBtn.setAttribute('aria-selected', String(isLocal));
+    tabArmdBtn.classList.toggle('is-active', !isLocal);
+    tabArmdBtn.setAttribute('aria-selected', String(!isLocal));
+    localPane.hidden = !isLocal;
+    armdPane.hidden = isLocal;
+    applyBtn.hidden = !isLocal;
+  };
+
+  const renderCatalog = () => {
+    if (closed) return;
+    armdUrlInput.disabled = busy;
+    fetchCatBtn.disabled = busy;
+    loadActiveBtn.disabled = busy;
+    fetchCatBtn.textContent = busy ? t('importAsset.armdFetching') : t('importAsset.armdFetch');
+
+    if (!catalog) {
+      armdStatusEl.textContent = t('importAsset.armdEmpty');
+      armdListEl.replaceChildren();
+      return;
+    }
+    if (!catalog.reachable || catalog.unsupported || catalog.error) {
+      armdStatusEl.textContent = catalog.mixedContentBlocked
+        ? t('importAsset.armdMixedContent')
+        : catalog.unsupported
+          ? t('importAsset.armdUnsupported')
+          : catalog.error || 'CONNECTION';
+      armdListEl.replaceChildren();
+      return;
+    }
+
+    armdStatusEl.textContent = t('importAsset.armdActiveLine', {
+      mode: catalog.mode,
+      scene: catalog.activeScene,
+      tool: catalog.activeTool,
+      policy: catalog.activePolicy || 'none',
+    });
+
+    const items = catalog.scenes.map((sc) => {
+      const loadBtn = el('button', {
+        type: 'button',
+        class: 'btn btn-sm btn-primary',
+        'data-testid': `import-armd-load-${sc.id}`,
+      }, [t('importAsset.armdLoadBtn')]);
+      loadBtn.disabled = busy;
+      loadBtn.addEventListener('click', () => {
+        void loadSceneFromArmd(sc.id);
+      });
+
+      const badge = el('span', { class: 'wizard-pill' }, [
+        sc.builtin ? t('importAsset.armdBadgeBuiltin') : t('importAsset.armdBadgeAgent'),
+      ]);
+
+      return el('div', { class: 'import-armd-item', 'data-testid': `import-armd-item-${sc.id}` }, [
+        el('div', { class: 'import-armd-item-meta' }, [
+          el('div', { class: 'import-armd-item-head' }, [
+            el('span', { class: 'mono' }, [sc.id]),
+            badge,
+          ]),
+          el('span', { class: 'wizard-hint' }, [sc.name]),
+        ]),
+        loadBtn,
+      ]);
+    });
+    armdListEl.replaceChildren(...items);
+  };
+
+  const fetchCatalog = async () => {
+    if (busy || closed) return;
+    const reqId = ++requestSeq;
+    busy = true;
+    showError(null);
+    renderCatalog();
+    try {
+      const adapter = makeAdapter();
+      const nextCatalog = await adapter.fetchSandboxCatalog();
+      if (closed || reqId !== requestSeq || activeTab !== 'armd') return;
+      catalog = nextCatalog;
+      if (!catalog.reachable || catalog.unsupported || catalog.error) {
+        showError(
+          catalog.mixedContentBlocked
+            ? t('importAsset.armdMixedContent')
+            : catalog.unsupported
+              ? t('importAsset.armdUnsupported')
+              : catalog.error || 'ARMD_UNREACHABLE'
+        );
+      }
+    } catch (err) {
+      if (closed || reqId !== requestSeq) return;
+      showError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (!closed && reqId === requestSeq) {
+        busy = false;
+        renderCatalog();
+      }
+    }
+  };
+
+  const loadSceneFromArmd = async (sceneId?: string) => {
+    if (busy || closed) return;
+    const reqId = ++requestSeq;
+    const startRev = opts.getCurrentWorkspaceRevision?.();
+    busy = true;
+    showError(null);
+    renderCatalog();
+    try {
+      const adapter = makeAdapter();
+      const res = await fetchAndConvertArmdSceneAsset(adapter, sceneId);
+      if (closed || reqId !== requestSeq || activeTab !== 'armd') return;
+      if (res.ok) catalog = res.catalog;
+      else if (res.catalog) catalog = res.catalog;
+      if (!res.ok) {
+        showError(
+          res.code === 'MIXED_CONTENT'
+            ? t('importAsset.armdMixedContent')
+            : res.code === 'UNSUPPORTED'
+              ? t('importAsset.armdUnsupported')
+              : res.error
+        );
+        return;
+      }
+      if (startRev !== undefined && opts.getCurrentWorkspaceRevision?.() !== startRev) {
+        showError('Workspace state changed while loading remote scene.');
+        return;
+      }
+      await opts.onApply(res.asset, startRev);
+      if (closed || reqId !== requestSeq) return;
+      opts.onArmdUrlChange?.(adapter.getApiBaseUrl());
+      close();
+    } catch (err) {
+      if (closed || reqId !== requestSeq) return;
+      showError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (!closed && reqId === requestSeq) {
+        busy = false;
+        renderCatalog();
+      }
+    }
+  };
+
+  tabLocalBtn.addEventListener('click', () => {
+    activeTab = 'local';
+    requestSeq++;
+    busy = false;
+    showError(null);
+    syncTabs();
+  });
+
+  tabArmdBtn.addEventListener('click', () => {
+    activeTab = 'armd';
+    requestSeq++;
+    busy = false;
+    showError(null);
+    syncTabs();
+    renderCatalog();
+  });
+
+  armdUrlInput.addEventListener('input', () => {
+    armdUrl = armdUrlInput.value;
+    requestSeq++;
+    busy = false;
+    catalog = null;
+    showError(null);
+    renderCatalog();
+  });
+
+  fetchCatBtn.addEventListener('click', () => {
+    void fetchCatalog();
+  });
+
+  loadActiveBtn.addEventListener('click', () => {
+    void loadSceneFromArmd();
+  });
 
   uploadBtn.addEventListener('click', () => {
     fileInput.click();
@@ -167,8 +430,9 @@ export function openCustomAssetImportModal(opts: CustomAssetImportOptions): { cl
       ]),
       closeBtn,
     ]),
-    el('div', { class: 'import-asset-toolbar' }, [uploadBtn, sampleBtn, fileInput]),
-    textarea,
+    el('div', { class: 'import-asset-tabs', role: 'tablist' }, [tabLocalBtn, tabArmdBtn]),
+    localPane,
+    armdPane,
     errBox,
     el('footer', { class: 'modal-foot' }, [cancelBtn, applyBtn]),
   ]);
@@ -179,6 +443,8 @@ export function openCustomAssetImportModal(opts: CustomAssetImportOptions): { cl
   }, [dialog]);
 
   const close = () => {
+    closed = true;
+    requestSeq++;
     if (activeImportClose === close) activeImportClose = null;
     document.removeEventListener('keydown', onKeyDown);
     backdrop.remove();
@@ -199,6 +465,7 @@ export function openCustomAssetImportModal(opts: CustomAssetImportOptions): { cl
   };
 
   applyBtn.addEventListener('click', () => {
+    if (busy || closed) return;
     let parsed: unknown;
     try {
       parsed = JSON.parse(textarea.value);
@@ -211,9 +478,24 @@ export function openCustomAssetImportModal(opts: CustomAssetImportOptions): { cl
       showError(res.error);
       return;
     }
+    const reqId = ++requestSeq;
+    const startRev = opts.getCurrentWorkspaceRevision?.();
     showError(null);
-    opts.onApply(res.asset);
-    close();
+    busy = true;
+    applyBtn.disabled = true;
+    void (async () => {
+      try {
+        await opts.onApply(res.asset, startRev);
+        if (!closed && reqId === requestSeq) close();
+      } catch (err) {
+        if (!closed && reqId === requestSeq) showError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (!closed && reqId === requestSeq) {
+          busy = false;
+          applyBtn.disabled = false;
+        }
+      }
+    })();
   });
 
   closeBtn.addEventListener('click', close);
@@ -222,6 +504,7 @@ export function openCustomAssetImportModal(opts: CustomAssetImportOptions): { cl
     if (e.target === backdrop) close();
   });
 
+  syncTabs();
   document.addEventListener('keydown', onKeyDown);
   document.body.append(backdrop);
   closeBtn.focus({ preventScroll: true });
@@ -240,9 +523,15 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
   let currentStep: 1 | 2 | 3 | 4 = 1;
   let armdUrl = opts.defaultArmdUrl || defaultEndpointUrl();
   let probe: ArmdProbeResult | null = null;
+  let probedUrl: string | null = null;
   let probing = false;
   let syncing = false;
   let syncDone = false;
+  let syncedUrl: string | null = null;
+  let syncedRevision: number | null = null;
+  let probeSeq = 0;
+  let syncSeq = 0;
+  let visionSeq = 0;
   let busyPoseName: string | null = null;
   let testingVision = false;
   let visionTestResult: ArmdDetectionResult | null = null;
@@ -255,6 +544,30 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
   let preemptConfirmOpen = false;
   let runAbortCtl: AbortController | null = null;
   let closed = false;
+
+  const getEndpointUrl = (): string => {
+    if (typeof adapter.getApiBaseUrl === 'function') {
+      const apiUrl = adapter.getApiBaseUrl();
+      if (apiUrl) return apiUrl;
+    }
+    if (probe?.apiBaseUrl) return probe.apiBaseUrl;
+    const norm = normalizeArmdHttpUrl(armdUrl);
+    return norm.ok ? norm.url : armdUrl;
+  };
+
+  const resetEndpointState = () => {
+    visionSeq++;
+    testingVision = false;
+    probe = null;
+    probedUrl = null;
+    visionTestResult = null;
+    safetyAck = false;
+    syncDone = false;
+    syncedUrl = null;
+    syncedRevision = null;
+    actionError = null;
+    leasePreemptHolder = null;
+  };
 
   const closeBtn = el('button', {
     type: 'button',
@@ -307,14 +620,48 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
       baseKeepoutBoxes: opts.baseKeepoutBoxes,
     });
 
-  const currentEvaluation = () =>
-    evaluatePreflightChecks({
+  const isStaleWorkspace = () =>
+    opts.workspaceRevision !== undefined &&
+    opts.getCurrentWorkspaceRevision !== undefined &&
+    opts.getCurrentWorkspaceRevision() !== opts.workspaceRevision;
+
+  const isProfileSynced = () =>
+    Boolean(
+      syncDone &&
+        probedUrl &&
+        syncedUrl === probedUrl &&
+        syncedRevision === (opts.workspaceRevision ?? null) &&
+        !isStaleWorkspace()
+    );
+
+  const currentEvaluation = () => {
+    const baseEval = evaluatePreflightChecks({
       requirements: currentRequirements(),
       probe,
       sandboxPassed: opts.sandboxPassed,
       safetyAck,
+      profileSynced: isProfileSynced(),
       visionTestResult,
     });
+    if (!isStaleWorkspace()) {
+      return baseEval;
+    }
+    const staleItem: PreflightCheckItem = {
+      id: 'workspace_stale',
+      status: 'block',
+      titleZh: '工作台状态已变更，请重新打开部署向导',
+      titleEn: 'Workspace changed while wizard was open',
+      detailZh: '当前场景、工作流或自定义资产已被修改或导入，请关闭并重新通过仿真验证后再部署。',
+      detailEn: 'The sandbox scene, blocks, or custom asset changed after this wizard opened. Reopen after passing simulation.',
+    };
+    return {
+      items: [staleItem, ...baseEval.items],
+      blockers: [staleItem, ...baseEval.blockers],
+      canSyncProfile: false,
+      canTeachPoses: false,
+      canRunFirstCycle: false,
+    };
+  };
 
   const handleLeaseOrActionError = (err: unknown) => {
     const { code, message } = readErrorMessage(err);
@@ -339,14 +686,20 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
         render();
         return;
       }
+      const myProbeSeq = ++probeSeq;
       void (async () => {
         try {
           await adapter.preemptLease();
+          if (closed || myProbeSeq !== probeSeq) return;
           leasePreemptHolder = null;
           preemptConfirmOpen = false;
           actionError = null;
-          probe = await adapter.probeDevice();
+          const nextProbe = await adapter.probeDevice();
+          if (closed || myProbeSeq !== probeSeq) return;
+          probe = nextProbe;
+          probedUrl = nextProbe.reachable ? getEndpointUrl() : null;
         } catch (err) {
+          if (closed || myProbeSeq !== probeSeq) return;
           handleLeaseOrActionError(err);
         }
         if (!closed) render();
@@ -394,6 +747,10 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
     urlInput.disabled = probing || runningFirstCycle;
     urlInput.addEventListener('input', () => {
       armdUrl = urlInput.value;
+      probeSeq++;
+      syncSeq++;
+      resetEndpointState();
+      render();
     });
 
     const probeBtn = el('button', {
@@ -403,19 +760,35 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
     }, [probing ? t('realArm.probing') : t('realArm.probeBtn')]);
     probeBtn.disabled = probing || runningFirstCycle;
     probeBtn.addEventListener('click', () => {
+      const myProbeSeq = ++probeSeq;
+      syncSeq++;
+      resetEndpointState();
+      probing = true;
+      render();
       void (async () => {
-        probing = true;
-        actionError = null;
-        leasePreemptHolder = null;
-        render();
         try {
-          adapter.configureEndpoint(armdUrl);
-          probe = await adapter.probeDevice();
+          const norm = normalizeArmdHttpUrl(armdUrl);
+          if (!norm.ok) {
+            throw new Error(norm.error);
+          }
+          adapter.configureEndpoint(norm.url);
+          const nextProbe = await adapter.probeDevice();
+          if (closed || myProbeSeq !== probeSeq) return;
+          probe = nextProbe;
+          if (nextProbe.reachable) {
+            probedUrl = getEndpointUrl();
+            opts.onArmdUrlChange?.(probedUrl);
+          } else {
+            probedUrl = null;
+          }
         } catch (err) {
+          if (closed || myProbeSeq !== probeSeq) return;
           handleLeaseOrActionError(err);
         } finally {
-          probing = false;
-          if (!closed) render();
+          if (myProbeSeq === probeSeq) {
+            probing = false;
+            if (!closed) render();
+          }
         }
       })();
     });
@@ -452,11 +825,8 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
     const cliCmds = buildCliDeployCommands(
       req.templateId,
       (() => {
-        try {
-          return new URL(armdUrl).hostname;
-        } catch {
-          return '192.168.42.1';
-        }
+        const norm = normalizeArmdHttpUrl(armdUrl);
+        return norm.ok ? norm.hostname : '192.168.42.1';
       })()
     );
     const cliExportBtn = el('button', {
@@ -464,6 +834,7 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
       class: 'btn btn-sm',
       'data-testid': 'wizard-cli-export-btn',
     }, [t('realArm.exportZipBtn')]);
+    cliExportBtn.disabled = isStaleWorkspace() || runningFirstCycle;
     cliExportBtn.addEventListener('click', () => opts.onExportZip());
 
     const cliDetails = el('details', { class: 'wizard-cli-details' }, [
@@ -494,23 +865,55 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
     }, [t('realArm.syncBtn')]);
     syncBtn.disabled = !evalRes.canSyncProfile || syncing || runningFirstCycle;
     syncBtn.addEventListener('click', () => {
+      const mySyncSeq = ++syncSeq;
+      const myEndpoint = getEndpointUrl();
+      const myRevision = opts.workspaceRevision ?? null;
+      syncing = true;
+      syncDone = false;
+      syncedUrl = null;
+      syncedRevision = null;
+      actionError = null;
+      leasePreemptHolder = null;
+      render();
       void (async () => {
-        syncing = true;
-        actionError = null;
-        leasePreemptHolder = null;
-        render();
         try {
+          const aborted = () =>
+            closed ||
+            isStaleWorkspace() ||
+            mySyncSeq !== syncSeq ||
+            !probedUrl ||
+            myEndpoint !== probedUrl;
+          if (aborted()) return;
           if (opts.config.keepoutActive) {
             await adapter.setKeepout(req.keepoutBoxes);
+          } else if (probe?.capabilities?.keepout) {
+            await adapter.setKeepout([]);
           }
+          if (aborted()) return;
           await adapter.setCollisionGuard(Boolean(opts.config.collisionGuard), 'medium');
+          if (aborted()) return;
           syncDone = true;
-          probe = await adapter.probeDevice();
+          syncedUrl = myEndpoint;
+          syncedRevision = myRevision;
+          const nextProbe = await adapter.probeDevice();
+          if (!aborted()) {
+            probe = nextProbe;
+            probedUrl = nextProbe.reachable ? getEndpointUrl() : null;
+            if (!nextProbe.reachable) {
+              syncDone = false;
+              syncedUrl = null;
+              syncedRevision = null;
+            }
+          }
         } catch (err) {
-          handleLeaseOrActionError(err);
+          if (!closed && mySyncSeq === syncSeq) {
+            handleLeaseOrActionError(err);
+          }
         } finally {
-          syncing = false;
-          if (!closed) render();
+          if (mySyncSeq === syncSeq) {
+            syncing = false;
+            if (!closed) render();
+          }
         }
       })();
     });
@@ -537,7 +940,7 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
         ]),
         keepoutList,
         syncBtn,
-        syncDone
+        isProfileSynced()
           ? el('div', { class: 'wizard-alert wizard-alert-pass', 'data-testid': 'wizard-sync-done' }, [
               t('realArm.syncDone', { speed: req.firstRunSpeedScale.toFixed(2) }),
             ])
@@ -557,8 +960,16 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
         class: 'btn btn-sm',
         'data-testid': `wizard-pose-move-${pose.name}`,
       }, [t('realArm.posePreview')]);
-      previewBtn.disabled = !isSaved || !evalRes.canTeachPoses || Boolean(busyPoseName) || runningFirstCycle;
+      previewBtn.disabled =
+        !isProfileSynced() ||
+        !isSaved ||
+        !evalRes.canTeachPoses ||
+        Boolean(busyPoseName) ||
+        runningFirstCycle;
       previewBtn.addEventListener('click', () => {
+        if (!isProfileSynced() || !currentEvaluation().canTeachPoses || isStaleWorkspace()) {
+          return;
+        }
         void (async () => {
           busyPoseName = pose.name;
           actionError = null;
@@ -625,8 +1036,16 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
         placeholder: req.targetLabel || 'cup',
       }) as HTMLInputElement;
       labelInput.value = req.targetLabel || '';
-      labelInput.disabled = testingVision || runningFirstCycle;
+      labelInput.disabled = testingVision || runningFirstCycle || isStaleWorkspace();
+      labelInput.addEventListener('input', () => {
+        visionSeq++;
+        testingVision = false;
+        visionTestResult = null;
+      });
       labelInput.addEventListener('change', () => {
+        if (isStaleWorkspace()) return;
+        visionSeq++;
+        testingVision = false;
         const clean = labelInput.value.trim();
         blocks = blocks.map((b) =>
           b.kind === 'detect' ? { ...b, targetLabel: clean || undefined } : b
@@ -641,24 +1060,53 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
         class: 'btn btn-primary btn-sm',
         'data-testid': 'wizard-test-vision-btn',
       }, [testingVision ? t('realArm.visionTesting') : t('realArm.visionBtn')]);
-      testVisionBtn.disabled = !probe?.reachable || testingVision || runningFirstCycle;
+      testVisionBtn.disabled = !probe?.reachable || testingVision || runningFirstCycle || isStaleWorkspace();
       testVisionBtn.addEventListener('click', () => {
+        const myVisionSeq = ++visionSeq;
+        const myEndpoint = getEndpointUrl();
+        const myRevision = opts.workspaceRevision ?? null;
+        const myReqLabel = (req.targetLabel || '').trim();
+        const labelNow = labelInput.value.trim() || req.targetLabel;
+        testingVision = true;
+        actionError = null;
+        render();
         void (async () => {
-          testingVision = true;
-          actionError = null;
-          render();
           try {
-            const labelNow = labelInput.value.trim() || req.targetLabel;
-            visionTestResult = await adapter.triggerDetection({
+            const detRes = await adapter.triggerDetection({
               label: labelNow,
               minScore: 0.35,
               waitMs: 2500,
             });
+            const reqLabelNow = (currentRequirements().targetLabel || '').trim();
+            if (
+              closed ||
+              myVisionSeq !== visionSeq ||
+              isStaleWorkspace() ||
+              getEndpointUrl() !== myEndpoint ||
+              (opts.workspaceRevision ?? null) !== myRevision ||
+              reqLabelNow !== myReqLabel
+            ) {
+              return;
+            }
+            visionTestResult = detRes;
           } catch (err) {
+            const reqLabelNow = (currentRequirements().targetLabel || '').trim();
+            if (
+              closed ||
+              myVisionSeq !== visionSeq ||
+              isStaleWorkspace() ||
+              getEndpointUrl() !== myEndpoint ||
+              (opts.workspaceRevision ?? null) !== myRevision ||
+              reqLabelNow !== myReqLabel
+            ) {
+              return;
+            }
             handleLeaseOrActionError(err);
           } finally {
-            testingVision = false;
-            if (!closed) render();
+            if (myVisionSeq === visionSeq) {
+              testingVision = false;
+            }
+            if (!closed && myVisionSeq === visionSeq) render();
           }
         })();
       });
@@ -716,6 +1164,7 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
     }, [runningFirstCycle ? t('realArm.runningFirst') : t('realArm.runFirstBtn')]);
     runBtn.disabled = !evalRes.canRunFirstCycle || runningFirstCycle;
     runBtn.addEventListener('click', () => {
+      if (!currentEvaluation().canRunFirstCycle || runningFirstCycle) return;
       void (async () => {
         runningFirstCycle = true;
         activeRunBlockIdx = 0;
@@ -735,6 +1184,8 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
             {
               speedScaleCap: 0.3,
               targetLabel: req.targetLabel,
+              customAsset: opts.customAsset,
+              keepoutBoxes: req.keepoutBoxes,
               signal: runAbortCtl?.signal,
               onBlockStart: (idx) => {
                 activeRunBlockIdx = idx;
@@ -776,6 +1227,7 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
       class: 'btn',
       'data-testid': 'wizard-export-zip-btn',
     }, [t('realArm.exportZipBtn')]);
+    exportBtn.disabled = isStaleWorkspace() || runningFirstCycle;
     exportBtn.addEventListener('click', () => opts.onExportZip());
 
     const blockerHints =
@@ -810,6 +1262,20 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
   };
 
   const render = () => {
+    const activeEl =
+      typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    const activeTestId =
+      activeEl &&
+      typeof dialog.contains === 'function' &&
+      dialog.contains(activeEl) &&
+      typeof activeEl.getAttribute === 'function'
+        ? activeEl.getAttribute('data-testid')
+        : null;
+    const selStart =
+      activeTestId === 'wizard-armd-url' ? (activeEl as HTMLInputElement).selectionStart : null;
+    const selEnd =
+      activeTestId === 'wizard-armd-url' ? (activeEl as HTMLInputElement).selectionEnd : null;
+
     const req = currentRequirements();
     const evalRes = currentEvaluation();
 
@@ -876,6 +1342,20 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
     });
 
     footHost.replaceChildren(prevBtn, nextBtn);
+
+    if (activeTestId === 'wizard-armd-url' && typeof dialog.querySelector === 'function') {
+      const target = dialog.querySelector<HTMLInputElement>('[data-testid="wizard-armd-url"]');
+      if (target && !target.disabled && typeof target.focus === 'function') {
+        target.focus({ preventScroll: true });
+        if (
+          typeof selStart === 'number' &&
+          typeof selEnd === 'number' &&
+          typeof target.setSelectionRange === 'function'
+        ) {
+          target.setSelectionRange(selStart, selEnd);
+        }
+      }
+    }
   };
 
   estopBtn.addEventListener('click', () => {
@@ -889,9 +1369,27 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
     });
   });
 
+  const unsubRevision = opts.registerRevisionInvalidator?.(() => {
+    if (isStaleWorkspace()) {
+      syncSeq++;
+      probeSeq++;
+      visionSeq++;
+      testingVision = false;
+      syncDone = false;
+      syncedUrl = null;
+      syncedRevision = null;
+      runAbortCtl?.abort();
+      if (runningFirstCycle) {
+        void adapter.stop().catch(() => {});
+      }
+    }
+    if (!closed) render();
+  });
+
   const close = () => {
     if (closed) return;
     closed = true;
+    unsubRevision?.();
     if (activeWizardClose === close) activeWizardClose = null;
     runAbortCtl?.abort();
     document.removeEventListener('keydown', onKeyDown);

@@ -11,6 +11,7 @@ import { slotTitle } from './LoadoutDeck.ts';
 export interface DiagContext {
   config?: JobRunConfig;
   faultSlots?: ReadonlySet<LoadoutSlotId>;
+  onOpenSlot?: (slot: LoadoutSlotId) => void;
 }
 
 interface Guidance {
@@ -264,8 +265,10 @@ export class DiagnosticBanner {
   private result: EpisodeRunResult | null = null;
   private sceneId = '';
   private ctx: DiagContext = {};
+  private readonly defaultOnOpenSlot?: (slot: LoadoutSlotId) => void;
 
-  constructor() {
+  constructor(onOpenSlot?: (slot: LoadoutSlotId) => void) {
+    this.defaultOnOpenSlot = onOpenSlot;
     this.root = el('section', { class: 'diag', 'data-testid': 'diagnostic-banner', role: 'alert', hidden: '' });
   }
 
@@ -303,7 +306,17 @@ export class DiagnosticBanner {
       el('p', { class: 'diag-row' }, [el('b', {}, [t('diagFix') + colon]), fix]),
     );
     if (slots.length) {
-      this.root.append(el('p', { class: 'diag-row diag-slots' }, [el('b', {}, [t('diagCheckSlots') + colon]), slots.map(slotTitle).join(lang === 'zh' ? '、' : ', ')]));
+      const openSlot = this.ctx.onOpenSlot ?? this.defaultOnOpenSlot;
+      const slotBtns = slots.map((slot) => {
+        const btn = el('button', {
+          type: 'button',
+          class: 'diag-slot-btn',
+          'data-testid': `diag-open-slot-${slot}`,
+        }, [slotTitle(slot)]);
+        btn.addEventListener('click', () => openSlot?.(slot));
+        return btn;
+      });
+      this.root.append(el('div', { class: 'diag-row diag-slots' }, [el('b', {}, [t('diagCheckSlots') + colon]), ...slotBtns]));
     }
     if (r.message) this.root.append(el('p', { class: 'diag-msg mono' }, [r.message]));
   }

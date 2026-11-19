@@ -54,7 +54,6 @@ import {
   getTemplateSandboxCapabilities,
   isSandboxTemplateId,
   normalizeSandboxSceneForTemplate,
-  patchSceneWorldXmlAndKeepouts,
   syncBlocksFromSlotPatch,
   validateSandboxPatch,
   type SandboxBaseControlPoints,
@@ -65,6 +64,13 @@ import {
   createJobBundleZip,
   generateSandboxPythonScript,
 } from './exporter/zipExporter.ts';
+import {
+  cloneCustomSandboxAsset,
+  computeEffectiveKeepoutBoxes,
+  fetchAndConvertArmdSceneAsset,
+  normalizeArmdHttpUrl,
+  validateCustomSandboxAsset,
+} from './engine/realArmDeploy.ts';
 import { recordFunnelEvent } from './telemetry/funnel.ts';
 import { getLang, onLangChange, pick, t } from './i18n/index.ts';
 import { Viewport3D, type KeepoutBox } from './ui/Viewport3D.ts';
@@ -165,7 +171,9 @@ class App {
   private readonly stage: HTMLElement;
   private readonly hudLayer: HTMLElement;
   private readonly pip = new PolicyPip();
-  private readonly diag = new DiagnosticBanner();
+  private readonly diag = new DiagnosticBanner((slot) => {
+    if (this.unlockedSlots().has(slot)) this.setSlotOpen(slot, false, true);
+  });
   private readonly bom: BomModal;
   private readonly armd: ArmdOverlay | null = null;
   private readonly missionSlot: HTMLElement;
@@ -231,6 +239,31 @@ class App {
   private bridgeInlineError: string | null = null;
   private lastAttemptedBridgeTarget: string | null = null;
   private bridgeStatusUnsub: (() => void) | null = null;
+  private workspaceRevision = 0;
+  private mutationToken = 0;
+  private applyingAsset = false;
+  private wizardRevisionListeners = new Set<() => void>();
+  private lastArmdUrl: string | null = (() => {
+    try {
+      const q = new URLSearchParams(window.location.search).get('armdUrl');
+      if (!q) return null;
+      const norm = normalizeArmdHttpUrl(q);
+      return norm.ok ? norm.url : null;
+    } catch {
+      return null;
+    }
+  })();
+
+  private bumpWorkspaceRevision(): void {
+    this.workspaceRevision++;
+    for (const fn of Array.from(this.wizardRevisionListeners)) {
+      try {
+        fn();
+      } catch {
+        // Ignore stale modal listener errors
+      }
+    }
+  }
 
   constructor(root: HTMLElement) {
     this.adapter = this.isArmd ? new ArmdLiveAdapter() : new StaticWasmAdapter();
@@ -370,6 +403,183 @@ class App {
     await this.loadSpec(initialSpec);
   }
 
+  private cloneJobConfig(cfg: JobRunConfig): JobRunConfig {
+    return {
+      ...cfg,
+      ...(cfg.taughtPoses
+        ? {
+            taughtPoses: Object.fromEntries(
+              Object.entries(cfg.taughtPoses).map(([k, v]) => [k, [...v]])
+            ),
+          }
+        : {}),
+      ...(cfg.visionPipeline ? { visionPipeline: { ...cfg.visionPipeline } } : {}),
+      ...(cfg.sandboxWorkflow ? { sandboxWorkflow: { ...cfg.sandboxWorkflow } } : {}),
+      ...(cfg.sandboxScene ? { sandboxScene: { ...cfg.sandboxScene } } : {}),
+      ...(cfg.sandboxBlocks ? { sandboxBlocks: cfg.sandboxBlocks.map((b) => ({ ...b })) } : {}),
+      ...(cfg.customKeepoutBoxes
+        ? {
+            customKeepoutBoxes: cfg.customKeepoutBoxes.map((b) => ({
+              name: b.name,
+              min: [...(b.min ?? b.min_m)] as [number, number, number],
+              max: [...(b.max ?? b.max_m)] as [number, number, number],
+              ...(b.min_m ? { min_m: [...b.min_m] as [number, number, number] } : {}),
+              ...(b.max_m ? { max_m: [...b.max_m] as [number, number, number] } : {}),
+            })),
+          }
+        : {}),
+      ...(cfg.requiredHardwareIo ? { requiredHardwareIo: [...cfg.requiredHardwareIo] } : {}),
+    };
+  }
+
+  private cloneEpisodeResult(res: EpisodeRunResult | null): EpisodeRunResult | null {
+    if (!res) return null;
+    return {
+      ...res,
+      stagesCompleted: { ...(res.stagesCompleted ?? {}) },
+      finalIo: { ...(res.finalIo ?? {}) },
+      ...(res.failureVisual
+        ? {
+            failureVisual: {
+              ...res.failureVisual,
+              focusMj: [...res.failureVisual.focusMj] as [number, number, number],
+              ...(res.failureVisual.secondaryMj
+                ? { secondaryMj: [...res.failureVisual.secondaryMj] as [number, number, number] }
+                : {}),
+              ...(res.failureVisual.params
+                ? {
+                    params: {
+                      ...res.failureVisual.params,
+                      ...(res.failureVisual.params.nominalMj
+                        ? { nominalMj: [...res.failureVisual.params.nominalMj] as [number, number, number] }
+                        : {}),
+                      ...(res.failureVisual.params.actualMj
+                        ? { actualMj: [...res.failureVisual.params.actualMj] as [number, number, number] }
+                        : {}),
+                    },
+                  }
+                : {}),
+            },
+          }
+        : {}),
+    };
+  }
+
+  private captureWorkspaceSnapshot() {
+    const cloneBoxes = (boxes: KeepoutBox[]) =>
+      boxes.map((b) => ({
+        name: b.name,
+        min: [...b.min] as [number, number, number],
+        max: [...b.max] as [number, number, number],
+      }));
+    return {
+      mode: this.mode,
+      spec: this.spec,
+      bundle: this.bundle,
+      result: this.cloneEpisodeResult(this.result),
+      batch: this.batch,
+      batchProgress: this.batchProgress,
+      batchTotalRuns: this.batchTotalRuns,
+      batchNgSampledCount: this.batchNgSampledCount,
+      config: this.cloneJobConfig(this.config),
+      sandboxScene: { ...this.sandboxScene },
+      sandboxBlocks: this.sandboxBlocks.map((b) => ({ ...b })),
+      sandboxExpandedBlockId: this.sandboxExpandedBlockId,
+      sandboxFailedBlockId: this.sandboxFailedBlockId,
+      sandboxFailedBlockIndex: this.sandboxFailedBlockIndex,
+      customSandboxAsset: cloneCustomSandboxAsset(this.customSandboxAsset),
+      sandboxPassedKey: this.sandboxPassedKey,
+      baseKeepoutBoxes: cloneBoxes(this.baseKeepoutBoxes),
+      keepoutBoxes: cloneBoxes(this.keepoutBoxes),
+      loadError: this.loadError,
+    };
+  }
+
+  private async restoreWorkspaceSnapshot(
+    prev: ReturnType<App['captureWorkspaceSnapshot']>,
+    cause: unknown
+  ): Promise<void> {
+    const hadSpecChange = this.mode !== prev.mode || this.spec.id !== prev.spec.id;
+    let engineRestored = true;
+    this.mode = prev.mode;
+    this.header.setMode(prev.mode);
+    this.spec = prev.spec;
+    if (hadSpecChange) {
+      try {
+        await this.loadSpec(prev.spec, { preserveOpToken: true, skipRemoteActivate: this.isArmd });
+        if (!this.isArmd && this.warmingUp()) {
+          await this.engineReadyPromise;
+        }
+        if (this.loadError) {
+          engineRestored = false;
+        }
+      } catch {
+        engineRestored = false;
+      }
+    }
+    this.mode = prev.mode;
+    this.header.setMode(prev.mode);
+    this.spec = prev.spec;
+    this.bundle = prev.bundle;
+    this.config = prev.config;
+    this.sandboxScene = prev.sandboxScene;
+    this.sandboxBlocks = prev.sandboxBlocks;
+    this.sandboxExpandedBlockId = prev.sandboxExpandedBlockId;
+    this.sandboxFailedBlockId = prev.sandboxFailedBlockId;
+    this.sandboxFailedBlockIndex = prev.sandboxFailedBlockIndex;
+    this.customSandboxAsset = prev.customSandboxAsset;
+    this.baseKeepoutBoxes = prev.baseKeepoutBoxes;
+    this.keepoutBoxes = prev.keepoutBoxes;
+    this.updatePipVisibility();
+    this.hudLeft.classList.toggle('is-sandbox', !isLevel(prev.spec));
+    const restoreKeys = Array.from(
+      new Set<keyof JobRunConfig>([
+        ...(Object.keys(prev.config) as Array<keyof JobRunConfig>),
+        'customKeepoutBoxes',
+        'requiredHardwareIo',
+      ])
+    );
+    if (engineRestored) {
+      try {
+        await this.syncConfig(restoreKeys, prev.config);
+      } catch {
+        engineRestored = false;
+      }
+    }
+    if (engineRestored) {
+      this.loadError = prev.loadError;
+      this.sandboxPassedKey = prev.sandboxPassedKey;
+      this.result = prev.result;
+      this.batch = prev.batch;
+      this.batchProgress = prev.batchProgress;
+      this.batchTotalRuns = prev.batchTotalRuns;
+      this.batchNgSampledCount = prev.batchNgSampledCount;
+    } else {
+      this.sandboxPassedKey = null;
+      this.result = null;
+      this.batch = null;
+      this.batchProgress = 0;
+      this.batchTotalRuns = BATCH_RUNS;
+      this.batchNgSampledCount = 0;
+      this.loadError = this.loadError ?? (cause instanceof Error ? cause.message : String(cause));
+      this.bumpWorkspaceRevision();
+    }
+    this.pushViewportContext();
+    this.pushParamPreview();
+    this.refreshKeepouts();
+    this.updateGhostPreview(SCENE_PREVIEWS[prev.spec.id]?.sceneId ?? prev.spec.id);
+    if (this.result) {
+      this.diag.show(this.result, prev.spec.id, {
+        config: prev.config,
+        faultSlots: this.faultSlots(),
+      });
+    } else {
+      this.diag.show(null, prev.spec.id);
+    }
+    this.renderMission();
+    this.renderDock();
+  }
+
   private getSandboxStateSnapshot(): SandboxStateSnapshot {
     const templateId: SandboxTemplateId = isSandboxTemplateId(this.spec.id)
       ? this.spec.id
@@ -379,18 +589,10 @@ class App {
       templateId,
       scene: { ...this.sandboxScene },
       blocks: this.sandboxBlocks.map((b) => ({ ...b })),
-      config: {
-        ...this.config,
-        ...(this.config.visionPipeline
-          ? { visionPipeline: { ...this.config.visionPipeline } }
-          : {}),
-        ...(this.config.sandboxScene ? { sandboxScene: { ...this.config.sandboxScene } } : {}),
-        ...(this.config.sandboxBlocks
-          ? { sandboxBlocks: this.config.sandboxBlocks.map((b) => ({ ...b })) }
-          : {}),
-      },
-      lastResult: this.result,
-      capabilities: getTemplateSandboxCapabilities(templateId),
+      config: this.cloneJobConfig(this.config),
+      lastResult: this.cloneEpisodeResult(this.result),
+      capabilities: { ...getTemplateSandboxCapabilities(templateId) },
+      customAsset: cloneCustomSandboxAsset(this.customSandboxAsset),
     };
   }
 
@@ -399,6 +601,7 @@ class App {
       ? this.spec.id
       : 'template_pcb';
     const tplSpec = SANDBOX_TEMPLATES.find((tpl) => tpl.id === templateId) ?? this.spec;
+    const clonedAsset = cloneCustomSandboxAsset(this.customSandboxAsset);
     return {
       protocol: SANDBOX_BRIDGE_PROTOCOL,
       templateId,
@@ -406,12 +609,36 @@ class App {
         this.config,
         tplSpec,
         this.result ?? undefined,
-        this.bundle ?? undefined
+        this.bundle ?? undefined,
+        clonedAsset
       ),
       pythonScript: generateSandboxPythonScript(templateId, this.config),
       scene: { ...this.sandboxScene },
       blocks: this.sandboxBlocks.map((b) => ({ ...b })),
+      customAsset: clonedAsset,
     };
+  }
+
+  private resolveBridgeArmdUrl(rawUrl?: unknown): string {
+    if (rawUrl !== undefined) {
+      if (typeof rawUrl !== 'string' || !rawUrl.trim()) {
+        throw new BridgeRpcError('INVALID_PARAMS', 'armdUrl must be a non-empty http(s) URL string.');
+      }
+      const norm = normalizeArmdHttpUrl(rawUrl);
+      if (!norm.ok) {
+        throw new BridgeRpcError('INVALID_PARAMS', norm.error);
+      }
+      return norm.url;
+    }
+    const candidate =
+      this.lastArmdUrl ??
+      (this.adapter instanceof ArmdLiveAdapter ? this.adapter.getApiBaseUrl() : null) ??
+      'http://192.168.42.1:8080/';
+    const norm = normalizeArmdHttpUrl(candidate);
+    if (!norm.ok) {
+      throw new BridgeRpcError('INVALID_PARAMS', norm.error);
+    }
+    return norm.url;
   }
 
   private formatPageBridgeError(code: string | null | undefined, fallback: string): string {
@@ -442,7 +669,7 @@ class App {
     this.bridgeHandle = installSandboxBridge({
       getState: () => this.getSandboxStateSnapshot(),
       applyPatch: async (rawPatch: unknown) => {
-        if (this.running || this.loading) {
+        if (this.running || this.loading || this.applyingAsset) {
           return {
             ok: false,
             error: {
@@ -464,36 +691,11 @@ class App {
         const p = validation.patch;
         const targetTid: SandboxTemplateId = p.templateId ?? currentTid;
 
-        const prev = {
-          mode: this.mode,
-          spec: this.spec,
-          config: {
-            ...this.config,
-            ...(this.config.visionPipeline
-              ? { visionPipeline: { ...this.config.visionPipeline } }
-              : {}),
-            ...(this.config.sandboxScene ? { sandboxScene: { ...this.config.sandboxScene } } : {}),
-            ...(this.config.sandboxBlocks
-              ? { sandboxBlocks: this.config.sandboxBlocks.map((b) => ({ ...b })) }
-              : {}),
-          },
-          sandboxScene: { ...this.sandboxScene },
-          sandboxBlocks: this.sandboxBlocks.map((b) => ({ ...b })),
-          sandboxExpandedBlockId: this.sandboxExpandedBlockId,
-          sandboxFailedBlockId: this.sandboxFailedBlockId,
-          sandboxFailedBlockIndex: this.sandboxFailedBlockIndex,
-          baseKeepoutBoxes: this.baseKeepoutBoxes.map((b) => ({
-            name: b.name,
-            min: [...b.min] as [number, number, number],
-            max: [...b.max] as [number, number, number],
-          })),
-          keepoutBoxes: this.keepoutBoxes.map((b) => ({
-            name: b.name,
-            min: [...b.min] as [number, number, number],
-            max: [...b.max] as [number, number, number],
-          })),
-          loadError: this.loadError,
-        };
+        const prev = this.captureWorkspaceSnapshot();
+        const opToken = ++this.mutationToken;
+        const staleOp = () => opToken !== this.mutationToken;
+        window.clearTimeout(this.commitTimer);
+        this.applyingAsset = true;
 
         try {
           if (this.mode !== 'sandbox' || this.spec.id !== targetTid) {
@@ -501,11 +703,17 @@ class App {
             this.header.setMode('sandbox');
             const targetSpec =
               SANDBOX_TEMPLATES.find((tpl) => tpl.id === targetTid) ?? SANDBOX_TEMPLATES[0];
-            await this.loadSpec(targetSpec);
+            await this.loadSpec(targetSpec, { preserveOpToken: true, skipRemoteActivate: this.isArmd });
+          }
+          if (staleOp()) {
+            throw new BridgeRpcError('CONFLICT', 'Superseded by a newer workspace action.');
           }
 
-          if (this.warmingUp()) {
+          if (!this.isArmd && this.warmingUp()) {
             await this.engineReadyPromise;
+          }
+          if (staleOp()) {
+            throw new BridgeRpcError('CONFLICT', 'Superseded by a newer workspace action.');
           }
           if (this.loadError) {
             throw new Error(this.loadError);
@@ -542,21 +750,12 @@ class App {
             });
           }
 
-          this.sandboxScene = nextScene;
-          this.sandboxBlocks = nextBlocks;
-          if (
-            this.sandboxExpandedBlockId &&
-            !nextBlocks.some((b) => b.id === this.sandboxExpandedBlockId)
-          ) {
-            this.sandboxExpandedBlockId = nextBlocks[0]?.id ?? null;
-          }
-          this.sandboxFailedBlockId = null;
-          this.sandboxFailedBlockIndex = null;
-
           const derived = blocksToJobConfigPatch(targetTid, nextBlocks, nextScene);
           const nextConfig: JobRunConfig = {
             ...this.config,
             ...derived,
+            sandboxScene: nextScene,
+            sandboxBlocks: nextBlocks,
             programId: targetTid,
           };
           if (p.toolId !== undefined) nextConfig.toolId = p.toolId;
@@ -568,6 +767,22 @@ class App {
           if (p.keepoutActive !== undefined) nextConfig.keepoutActive = p.keepoutActive;
           if (p.collisionGuard !== undefined) nextConfig.collisionGuard = p.collisionGuard;
 
+          const patchKeys = Object.keys(nextConfig) as Array<keyof JobRunConfig>;
+          await this.syncConfig(patchKeys, nextConfig);
+          if (staleOp()) {
+            throw new BridgeRpcError('CONFLICT', 'Superseded by a newer workspace action.');
+          }
+
+          this.sandboxScene = nextScene;
+          this.sandboxBlocks = nextBlocks;
+          if (
+            this.sandboxExpandedBlockId &&
+            !nextBlocks.some((b) => b.id === this.sandboxExpandedBlockId)
+          ) {
+            this.sandboxExpandedBlockId = nextBlocks[0]?.id ?? null;
+          }
+          this.sandboxFailedBlockId = null;
+          this.sandboxFailedBlockIndex = null;
           this.config = nextConfig;
           this.updatePipVisibility();
           this.recomputeSandboxKeepouts();
@@ -575,54 +790,36 @@ class App {
           this.pushParamPreview();
           this.refreshKeepouts();
           this.updateGhostPreview(SCENE_PREVIEWS[targetTid]?.sceneId ?? targetTid);
+          await this.refreshGhost();
           this.invalidateResult();
           this.viewport.showFailureFocus(null);
-          this.renderDock();
-
-          await this.syncConfig(Object.keys(nextConfig) as Array<keyof JobRunConfig>);
+          this.bumpWorkspaceRevision();
+          this.applyingAsset = false;
           this.renderDock();
 
           const snapshot = this.getSandboxStateSnapshot();
           this.bridgeHandle?.emitEvent('stateChanged', snapshot);
           return { ok: true, state: snapshot };
         } catch (err) {
-          const specChanged = this.spec.id !== prev.spec.id;
-          this.mode = prev.mode;
-          this.header.setMode(prev.mode);
-          this.spec = prev.spec;
-          this.config = prev.config;
-          this.updatePipVisibility();
-          this.sandboxScene = prev.sandboxScene;
-          this.sandboxBlocks = prev.sandboxBlocks;
-          this.sandboxExpandedBlockId = prev.sandboxExpandedBlockId;
-          this.sandboxFailedBlockId = prev.sandboxFailedBlockId;
-          this.sandboxFailedBlockIndex = prev.sandboxFailedBlockIndex;
-          this.baseKeepoutBoxes = prev.baseKeepoutBoxes;
-          this.keepoutBoxes = prev.keepoutBoxes;
-          this.loadError = prev.loadError;
-          this.hudLeft.classList.toggle('is-sandbox', !isLevel(prev.spec));
-          this.pushViewportContext();
-          this.pushParamPreview();
-          this.refreshKeepouts();
-          this.updateGhostPreview(SCENE_PREVIEWS[prev.spec.id]?.sceneId ?? prev.spec.id);
-          this.renderMission();
-          this.renderDock();
-          if (specChanged) {
-            void this.loadSpec(prev.spec);
+          if (!staleOp()) {
+            await this.restoreWorkspaceSnapshot(prev, err);
           }
           const message = err instanceof Error ? err.message : String(err);
           return { ok: false, error: { code: 'PATCH_FAILED', message } };
+        } finally {
+          this.applyingAsset = false;
+          this.renderDock();
         }
       },
       runTest: async (seed?: number) => {
-        if (this.running || this.loading || !this.lastSnap || this.loadError) {
+        if (this.running || this.loading || this.applyingAsset || !this.lastSnap || this.loadError) {
           throw new BridgeRpcError('BUSY', 'Simulation is busy or not ready.');
         }
         const res = await this.runCycle(seed ?? 42);
         return res ?? this.errorResult(new Error('RUN_ABORTED'));
       },
       runBatch: async (count?: number) => {
-        if (this.running || this.loading || !this.lastSnap || this.loadError) {
+        if (this.running || this.loading || this.applyingAsset || !this.lastSnap || this.loadError) {
           throw new BridgeRpcError('BUSY', 'Simulation is busy or not ready.');
         }
         if (
@@ -638,12 +835,98 @@ class App {
         return this.batch;
       },
       reset: async (seed?: number) => {
+        if (this.running || this.loading || this.applyingAsset) {
+          throw new BridgeRpcError('BUSY', 'Simulation is busy or loading.');
+        }
         await this.reset(seed ?? 42);
         const snap = this.getSandboxStateSnapshot();
         this.bridgeHandle?.emitEvent('reset', snap);
         return snap;
       },
       exportArtifact: () => this.exportSandboxArtifact(),
+      importCustomAsset: async (params: unknown) => {
+        if (this.running || this.loading || this.applyingAsset) {
+          throw new BridgeRpcError('BUSY', 'Simulation is busy or loading.');
+        }
+        const payload =
+          typeof params === 'object' && params !== null && !Array.isArray(params) && 'asset' in params
+            ? (params as { asset?: unknown }).asset
+            : params;
+        const val = validateCustomSandboxAsset(payload);
+        if (!val.ok) {
+          throw new BridgeRpcError('INVALID_ASSET', val.error);
+        }
+        await this.applyCustomSandboxAsset(val.asset);
+        return { ok: true, asset: cloneCustomSandboxAsset(val.asset), state: this.getSandboxStateSnapshot() };
+      },
+      clearCustomAsset: async () => {
+        if (this.running || this.loading || this.applyingAsset) {
+          throw new BridgeRpcError('BUSY', 'Simulation is busy or loading.');
+        }
+        await this.clearCustomSandboxAsset();
+        return { ok: true, state: this.getSandboxStateSnapshot() };
+      },
+      listArmdSandboxPacks: async (params?: unknown) => {
+        if (params !== undefined && (typeof params !== 'object' || params === null || Array.isArray(params))) {
+          throw new BridgeRpcError('INVALID_PARAMS', 'listArmdSandboxPacks params must be a plain object.');
+        }
+        const rawUrl =
+          typeof params === 'object' && params !== null && 'armdUrl' in params
+            ? (params as { armdUrl?: unknown }).armdUrl
+            : undefined;
+        const endpoint = this.resolveBridgeArmdUrl(rawUrl);
+        const client = new ArmdLiveAdapter();
+        client.configureEndpoint(endpoint);
+        const cat = await client.fetchSandboxCatalog();
+        return { ok: cat.reachable && !cat.unsupported && !cat.error, ...cat };
+      },
+      loadArmdSandboxScene: async (params?: unknown) => {
+        if (this.running || this.loading || this.applyingAsset) {
+          throw new BridgeRpcError('BUSY', 'Simulation is busy or loading.');
+        }
+        if (params !== undefined && (typeof params !== 'object' || params === null || Array.isArray(params))) {
+          throw new BridgeRpcError('INVALID_PARAMS', 'loadArmdSandboxScene params must be a plain object.');
+        }
+        const rec = (params ?? {}) as { sceneId?: unknown; armdUrl?: unknown };
+        let sceneId: string | undefined;
+        if ('sceneId' in rec && rec.sceneId !== undefined) {
+          if (typeof rec.sceneId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(rec.sceneId.trim())) {
+            throw new BridgeRpcError(
+              'INVALID_PARAMS',
+              'sceneId must match /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/ when provided.'
+            );
+          }
+          sceneId = rec.sceneId.trim();
+        }
+        const endpoint = this.resolveBridgeArmdUrl(rec.armdUrl);
+        const client = new ArmdLiveAdapter();
+        client.configureEndpoint(endpoint);
+        const startToken = this.mutationToken;
+        const startRev = this.workspaceRevision;
+        const res = await fetchAndConvertArmdSceneAsset(client, sceneId);
+        if (!res.ok) {
+          throw new BridgeRpcError(res.code, res.error);
+        }
+        if (
+          startToken !== this.mutationToken ||
+          startRev !== this.workspaceRevision ||
+          this.running ||
+          this.loading ||
+          this.applyingAsset
+        ) {
+          throw new BridgeRpcError('CONFLICT', 'Workspace state changed while loading remote scene.');
+        }
+        await this.applyCustomSandboxAsset(res.asset, startRev);
+        if (rec.armdUrl !== undefined) {
+          this.lastArmdUrl = client.getApiBaseUrl();
+        }
+        return {
+          ok: true,
+          asset: cloneCustomSandboxAsset(res.asset),
+          armdSceneId: res.asset.armdSceneId ?? res.asset.id,
+          state: this.getSandboxStateSnapshot(),
+        };
+      },
     });
     this.bridgeStatusUnsub?.();
     this.bridgeStatusUnsub = this.bridgeHandle.onPageBridgeStatusChange((status) => {
@@ -729,14 +1012,28 @@ class App {
    * Serializes scene loads: each call waits for the previous load to settle, and only the
    * most recent request runs to completion (older queued requests are skipped).
    */
-  private loadSpec(spec: Spec): Promise<void> {
+  private loadSpec(
+    spec: Spec,
+    opts?: { preserveOpToken?: boolean; skipRemoteActivate?: boolean }
+  ): Promise<void> {
+    window.clearTimeout(this.commitTimer);
     const token = ++this.loadToken;
-    const next = this.loadChain.then(() => (token === this.loadToken ? this.doLoadSpec(spec, token) : undefined));
+    if (!opts?.preserveOpToken) {
+      this.mutationToken++;
+      this.bumpWorkspaceRevision();
+    }
+    const next = this.loadChain.then(() =>
+      token === this.loadToken ? this.doLoadSpec(spec, token, opts) : undefined
+    );
     this.loadChain = next.catch(() => {});
     return next;
   }
 
-  private async doLoadSpec(spec: Spec, token: number): Promise<void> {
+  private async doLoadSpec(
+    spec: Spec,
+    token: number,
+    opts?: { skipRemoteActivate?: boolean }
+  ): Promise<void> {
     if (this.running) await this.stop();
     if (this.runPromise) await this.runPromise.catch(() => {});
     this.spec = spec;
@@ -769,9 +1066,9 @@ class App {
     this.updatePipVisibility();
     this.diag.show(null, spec.id);
     this.viewport?.showFailureFocus(null);
-    // Desktop: open the level's primary slot; phones keep the drawer collapsed over the 3D scene.
+    // Desktop and tablet/split-screen windows: open the level's primary slot; narrow phones stay collapsed over the 3D scene.
     const auto = isLevel(spec) ? spec.autoOpenSlot : undefined;
-    const nextSlot = auto && window.innerWidth >= 768 && this.unlockedSlots().has(auto) ? auto : null;
+    const nextSlot = auto && window.innerWidth >= 520 && this.unlockedSlots().has(auto) ? auto : null;
     if (nextSlot && nextSlot === this.openSlot) {
       this.slotPointerDown = false;
       this.slotKey = '';
@@ -799,7 +1096,9 @@ class App {
 
       await this.recycleStaticAdapter();
       if (token !== this.loadToken) return;
-      await this.adapter.loadBundle(bundle, 42);
+      await this.adapter.loadBundle(bundle, 42, {
+        skipRemoteActivate: opts?.skipRemoteActivate,
+      });
       if (token !== this.loadToken) return;
       this.bundle = bundle;
       this.baseKeepoutBoxes = this.extractKeepouts(bundle);
@@ -936,37 +1235,18 @@ class App {
   }
 
   private recomputeSandboxKeepouts(): void {
-    if (isLevel(this.spec) || !isSandboxTemplateId(this.spec.id)) {
-      this.keepoutBoxes = this.baseKeepoutBoxes.map((b) => ({
-        name: b.name,
-        min: [...b.min] as [number, number, number],
-        max: [...b.max] as [number, number, number],
-      }));
-      return;
-    }
-    const patched = patchSceneWorldXmlAndKeepouts(
-      '<mujoco><worldbody></worldbody></mujoco>',
-      this.baseKeepoutBoxes,
-      this.spec.id,
-      this.sandboxScene
-    );
-    this.keepoutBoxes = patched.keepouts.map((b) => ({
+    const effective = computeEffectiveKeepoutBoxes({
+      templateId: !isLevel(this.spec) && isSandboxTemplateId(this.spec.id) ? this.spec.id : null,
+      baseKeepouts: this.baseKeepoutBoxes,
+      sandboxScene: !isLevel(this.spec) && isSandboxTemplateId(this.spec.id) ? this.sandboxScene : null,
+      customKeepouts: this.customSandboxAsset?.keepoutBoxes ?? this.config.customKeepoutBoxes ?? [],
+      keepoutActive: true,
+    });
+    this.keepoutBoxes = effective.map((b) => ({
       name: b.name,
       min: [...(b.min_m ?? b.min)] as [number, number, number],
       max: [...(b.max_m ?? b.max)] as [number, number, number],
     }));
-    if (this.customSandboxAsset?.keepoutBoxes?.length) {
-      const seen = new Set(this.keepoutBoxes.map((b) => b.name));
-      for (const box of this.customSandboxAsset.keepoutBoxes) {
-        if (seen.has(box.name)) continue;
-        seen.add(box.name);
-        this.keepoutBoxes.push({
-          name: box.name,
-          min: [...(box.min_m ?? box.min)] as [number, number, number],
-          max: [...(box.max_m ?? box.max)] as [number, number, number],
-        });
-      }
-    }
   }
 
   private extractKeepouts(bundle: BundleFile): KeepoutBox[] {
@@ -1032,6 +1312,8 @@ class App {
     commit: boolean,
     replaceConfig = false
   ): void {
+    if (this.running || this.loading || this.applyingAsset) return;
+    const opToken = this.mutationToken;
     const prevConfig = this.config;
     let nextConfig: JobRunConfig = replaceConfig
       ? ({ ...patch, programId: this.spec.id } as JobRunConfig)
@@ -1105,7 +1387,17 @@ class App {
         this.updateGhostPreview(sceneId);
       }
       window.clearTimeout(this.commitTimer);
-      this.commitTimer = window.setTimeout(() => void this.syncConfig(keys), 120);
+      this.commitTimer = window.setTimeout(() => {
+        if (
+          this.running ||
+          this.loading ||
+          this.applyingAsset ||
+          opToken !== this.mutationToken
+        ) {
+          return;
+        }
+        void this.syncConfig(keys);
+      }, 120);
       return;
     }
     window.clearTimeout(this.commitTimer);
@@ -1118,6 +1410,8 @@ class App {
     this.invalidateResult();
     this.viewport.showFailureFocus(null);
     void this.syncConfig(keys).then(() => {
+      if (opToken !== this.mutationToken || this.applyingAsset) return;
+      this.bumpWorkspaceRevision();
       this.renderDock();
       if (!isLevel(this.spec)) {
         this.bridgeHandle?.emitEvent('stateChanged', this.getSandboxStateSnapshot());
@@ -1130,7 +1424,15 @@ class App {
     nextBlocks: SandboxBlock[],
     nextScene: SandboxSceneSpec
   ): Promise<void> {
-    if (this.running || isLevel(this.spec) || !isSandboxTemplateId(this.spec.id)) return;
+    if (
+      this.running ||
+      this.loading ||
+      this.applyingAsset ||
+      isLevel(this.spec) ||
+      !isSandboxTemplateId(this.spec.id)
+    ) {
+      return;
+    }
     const tplId = this.spec.id;
     const normalizedScene = normalizeSandboxSceneForTemplate(tplId, nextScene);
     const clonedBlocks = nextBlocks.map((b) => ({ ...b }));
@@ -1173,6 +1475,7 @@ class App {
       'keepoutActive',
     ];
     await this.syncConfig(keys);
+    this.bumpWorkspaceRevision();
     this.renderDock();
     this.bridgeHandle?.emitEvent('stateChanged', this.getSandboxStateSnapshot());
   }
@@ -1182,16 +1485,26 @@ class App {
     return !this.isArmd && !this.engineReady;
   }
 
-  private async syncConfig(keys: Array<keyof JobRunConfig>): Promise<void> {
+  private async syncConfig(
+    keys: Array<keyof JobRunConfig>,
+    configOverride?: JobRunConfig
+  ): Promise<void> {
+    const cfg = configOverride ?? this.config;
     if (this.warmingUp()) {
       // hydrateEngine() applies this.config right after loadBundle
-      this.refreshKeepouts();
-      await this.refreshGhost();
+      if (!configOverride || configOverride === this.config) {
+        this.refreshKeepouts();
+        await this.refreshGhost();
+      }
       return;
     }
-    await this.adapter.setConfig(this.config);
-    if (keys.includes('keepoutActive')) this.refreshKeepouts();
-    if (keys.some((k) => GHOST_KEYS.includes(k))) await this.refreshGhost();
+    await this.adapter.setConfig(cfg);
+    if (!configOverride || configOverride === this.config) {
+      if (keys.includes('keepoutActive') || keys.includes('customKeepoutBoxes')) {
+        this.refreshKeepouts();
+      }
+      if (keys.some((k) => GHOST_KEYS.includes(k))) await this.refreshGhost();
+    }
   }
 
   private updateGhostPreview(sceneId: string, idealOverride?: Array<[number, number, number]>): void {
@@ -1237,6 +1550,7 @@ class App {
   }
 
   private applyRecommended(): void {
+    if (this.running || this.loading || this.applyingAsset) return;
     const s = this.spec;
     if (isLevel(s)) {
       this.onConfigChange({ ...s.recommendedConfig }, true);
@@ -1251,15 +1565,24 @@ class App {
       null;
     const patch = blocksToJobConfigPatch(tplId, this.sandboxBlocks, this.sandboxScene);
     this.recomputeSandboxKeepouts();
-    this.onConfigChange(
-      {
-        ...s.initialConfig,
-        ...patch,
-        toolId: s.defaultTool,
-      },
-      true,
-      true
-    );
+    const customKeepouts = this.customSandboxAsset?.keepoutBoxes?.map((b) => ({
+      name: b.name,
+      min: [...(b.min_m ?? b.min)] as [number, number, number],
+      max: [...(b.max_m ?? b.max)] as [number, number, number],
+    }));
+    const recommendedCfg: JobRunConfig = {
+      ...s.initialConfig,
+      ...patch,
+      robot: this.customSandboxAsset?.robot ?? s.robot,
+      toolId: s.defaultTool,
+      ...(customKeepouts?.length
+        ? { customKeepoutBoxes: customKeepouts, keepoutActive: true }
+        : {}),
+      ...(this.customSandboxAsset?.requiredHardwareIo
+        ? { requiredHardwareIo: [...this.customSandboxAsset.requiredHardwareIo] }
+        : {}),
+    };
+    this.onConfigChange(recommendedCfg, true, true);
   }
 
   private invalidateResult(): void {
@@ -1307,7 +1630,7 @@ class App {
   }
 
   private async runCycle(seed = 42): Promise<EpisodeRunResult | null> {
-    if (this.running || this.loading) return null;
+    if (this.running || this.loading || this.applyingAsset) return null;
     this.running = true;
     this.sandboxActiveBlockIndex = null;
     this.sandboxFailedBlockId = null;
@@ -1361,7 +1684,7 @@ class App {
   }
 
   private async runBatch(count = BATCH_RUNS): Promise<void> {
-    if (this.running || this.loading || !this.adapter.runBatch) return;
+    if (this.running || this.loading || this.applyingAsset || !this.adapter.runBatch) return;
     const safeCount = typeof count === 'number' && Number.isFinite(count) ? count : BATCH_RUNS;
     const totalRuns = Math.min(50, Math.max(1, Math.round(safeCount)));
     this.running = true;
@@ -1480,8 +1803,16 @@ class App {
         metadata: this.batch ? { runs: this.batch.runs, passed: this.batch.passed } : { runs: 1 },
       });
     }
-    this.diag.show(resolved, s.id, { config: this.config, faultSlots: this.faultSlots() });
+    const faults = this.faultSlots();
+    this.diag.show(resolved, s.id, { config: this.config, faultSlots: faults });
     this.viewport.showFailureFocus(!resolved.success && !this.batch ? (resolved.failureVisual ?? null) : null);
+    if (!resolved.success && !this.batch && isLevel(s) && window.innerWidth >= 520) {
+      const unlocked = this.unlockedSlots();
+      const targetSlot =
+        SLOT_IDS.find((id) => unlocked.has(id) && faults.has(id)) ??
+        (s.autoOpenSlot && unlocked.has(s.autoOpenSlot) ? s.autoOpenSlot : null);
+      if (targetSlot) this.setSlotOpen(targetSlot, false);
+    }
     this.renderDock();
     this.pushParamPreview();
     this.refreshKeepouts();
@@ -1551,7 +1882,7 @@ class App {
       this.config.policyEnabled,
       this.sandboxScene,
       this.sandboxBlocks,
-      this.customSandboxAsset?.id ?? null,
+      this.customSandboxAsset ?? null,
     ]);
   }
 
@@ -1563,93 +1894,310 @@ class App {
     );
   }
 
-  private async applyCustomSandboxAsset(asset: CustomSandboxAssetV1): Promise<void> {
-    if (this.running) return;
+  private async applyCustomSandboxAsset(
+    rawAsset: CustomSandboxAssetV1,
+    expectedRevision?: number
+  ): Promise<void> {
+    if (this.running || this.loading || this.applyingAsset) {
+      throw new BridgeRpcError('BUSY', 'Cannot apply custom asset while simulation is running or loading.');
+    }
+    if (expectedRevision !== undefined && expectedRevision !== this.workspaceRevision) {
+      throw new BridgeRpcError('CONFLICT', 'Workspace changed before custom asset could be applied.');
+    }
+    const asset = cloneCustomSandboxAsset(rawAsset);
+    if (!asset) {
+      throw new Error('Invalid custom asset.');
+    }
     const targetTpl = getTemplate(asset.baseTemplateId) ?? SANDBOX_TEMPLATES[0];
-    if (this.mode !== 'sandbox' || this.spec.id !== targetTpl.id) {
-      this.mode = 'sandbox';
-      this.header.setMode('sandbox');
-      await this.loadSpec(targetTpl);
-    }
-    this.customSandboxAsset = asset;
-    this.sandboxPassedKey = null;
+    const prev = this.captureWorkspaceSnapshot();
 
-    const nextScene = normalizeSandboxSceneForTemplate(
-      targetTpl.id,
-      asset.scene ? { ...this.sandboxScene, ...asset.scene } : this.sandboxScene
-    );
-    let nextBlocks = asset.blocks
-      ? asset.blocks.map((b) => ({ ...b }))
-      : defaultBlocksForTemplate(targetTpl.id);
-    if (asset.targetLabel) {
-      nextBlocks = nextBlocks.map((b) =>
-        b.kind === 'detect' && !b.targetLabel ? { ...b, targetLabel: asset.targetLabel } : b
+    const opToken = ++this.mutationToken;
+    const staleOp = () => opToken !== this.mutationToken;
+    window.clearTimeout(this.commitTimer);
+    this.applyingAsset = true;
+    const specChanged = this.mode !== 'sandbox' || this.spec.id !== targetTpl.id;
+
+    try {
+      if (specChanged) {
+        this.mode = 'sandbox';
+        this.header.setMode('sandbox');
+        await this.loadSpec(targetTpl, {
+          preserveOpToken: true,
+          skipRemoteActivate: this.isArmd,
+        });
+      }
+      if (staleOp()) {
+        throw new BridgeRpcError('CONFLICT', 'Superseded by a newer workspace action.');
+      }
+      if (!this.isArmd && this.warmingUp()) {
+        await this.engineReadyPromise;
+      }
+      if (staleOp()) {
+        throw new BridgeRpcError('CONFLICT', 'Superseded by a newer workspace action.');
+      }
+      if (this.loadError) {
+        throw new Error(this.loadError);
+      }
+
+      const nextScene = normalizeSandboxSceneForTemplate(
+        targetTpl.id,
+        asset.scene ? { ...this.sandboxScene, ...asset.scene } : this.sandboxScene
       );
+      let nextBlocks = asset.blocks
+        ? asset.blocks.map((b) => ({ ...b }))
+        : defaultBlocksForTemplate(targetTpl.id);
+      if (asset.targetLabel) {
+        nextBlocks = nextBlocks.map((b) =>
+          b.kind === 'detect' && !b.targetLabel ? { ...b, targetLabel: asset.targetLabel } : b
+        );
+      }
+
+      const patch = blocksToJobConfigPatch(targetTpl.id, nextBlocks, nextScene);
+      const nextCustomKeepouts = asset.keepoutBoxes?.length
+        ? asset.keepoutBoxes.map((b) => ({
+            name: b.name,
+            min: [...(b.min_m ?? b.min)] as [number, number, number],
+            max: [...(b.max_m ?? b.max)] as [number, number, number],
+          }))
+        : undefined;
+      const nextCfg: JobRunConfig = {
+        ...this.config,
+        ...patch,
+        programId: targetTpl.id,
+        robot: asset.robot,
+        toolId: asset.toolId || this.config.toolId,
+        sandboxScene: nextScene,
+        sandboxBlocks: nextBlocks,
+        keepoutActive: nextCustomKeepouts
+          ? true
+          : Boolean(patch.keepoutActive ?? this.config.keepoutActive),
+      };
+      if (nextCustomKeepouts) {
+        nextCfg.customKeepoutBoxes = nextCustomKeepouts;
+      } else {
+        delete nextCfg.customKeepoutBoxes;
+      }
+      if (asset.requiredHardwareIo !== undefined) {
+        nextCfg.requiredHardwareIo = [...asset.requiredHardwareIo];
+      } else {
+        delete nextCfg.requiredHardwareIo;
+      }
+
+      // Validate merged keepout budget BEFORE mutating app state or calling setConfig
+      computeEffectiveKeepoutBoxes({
+        templateId: targetTpl.id,
+        baseKeepouts: this.baseKeepoutBoxes,
+        sandboxScene: nextScene,
+        customKeepouts: nextCustomKeepouts ?? [],
+        keepoutActive: true,
+      });
+
+      await this.syncConfig(
+        [
+          'robot',
+          'toolId',
+          'requiredHardwareIo',
+          'keepoutActive',
+          'customKeepoutBoxes',
+          'sandboxBlocks',
+          'sandboxScene',
+          'sandboxWorkflow',
+          'visionPreset',
+          'visionPipeline',
+          'policyEnabled',
+          'viaPointZ',
+          'pathMode',
+          'dwellS',
+          'ngSorting',
+        ],
+        nextCfg
+      );
+      if (staleOp()) {
+        throw new BridgeRpcError('CONFLICT', 'Superseded by a newer workspace action.');
+      }
+
+      this.customSandboxAsset = asset;
+      this.sandboxPassedKey = null;
+      this.sandboxScene = nextScene;
+      this.sandboxBlocks = nextBlocks;
+      this.sandboxExpandedBlockId =
+        nextBlocks.find((b) => b.kind === 'detect' || b.kind === 'via')?.id ?? nextBlocks[0]?.id ?? null;
+      this.config = nextCfg;
+
+      this.updatePipVisibility();
+      this.recomputeSandboxKeepouts();
+      this.pushViewportContext();
+      this.pushParamPreview();
+      this.refreshKeepouts();
+      const sceneId = SCENE_PREVIEWS[this.spec.id]?.sceneId ?? this.spec.id;
+      this.updateGhostPreview(sceneId);
+      await this.refreshGhost();
+      this.invalidateResult();
+      this.viewport.showFailureFocus(null);
+      this.applyingAsset = false;
+      this.renderDock();
+      this.bumpWorkspaceRevision();
+      this.bridgeHandle?.emitEvent('stateChanged', this.getSandboxStateSnapshot());
+    } catch (err) {
+      if (!staleOp()) {
+        await this.restoreWorkspaceSnapshot(prev, err);
+      }
+      throw err;
+    } finally {
+      this.applyingAsset = false;
+      this.renderDock();
     }
-
-    this.sandboxScene = nextScene;
-    this.sandboxBlocks = nextBlocks;
-    this.sandboxExpandedBlockId = nextBlocks.find((b) => b.kind === 'detect' || b.kind === 'via')?.id ?? nextBlocks[0]?.id ?? null;
-
-    const patch = blocksToJobConfigPatch(targetTpl.id, nextBlocks, nextScene);
-    this.config = {
-      ...this.config,
-      ...patch,
-      programId: targetTpl.id,
-      robot: asset.robot,
-      toolId: asset.toolId || this.config.toolId,
-      keepoutActive: asset.keepoutBoxes?.length ? true : Boolean(patch.keepoutActive ?? this.config.keepoutActive),
-    };
-    this.updatePipVisibility();
-    this.recomputeSandboxKeepouts();
-    this.pushViewportContext();
-    this.pushParamPreview();
-    this.refreshKeepouts();
-    const sceneId = SCENE_PREVIEWS[this.spec.id]?.sceneId ?? this.spec.id;
-    this.updateGhostPreview(sceneId);
-    this.invalidateResult();
-    this.renderDock();
-    await this.syncConfig([
-      'toolId',
-      'keepoutActive',
-      'sandboxBlocks',
-      'sandboxScene',
-      'sandboxWorkflow',
-      'visionPreset',
-      'visionPipeline',
-      'policyEnabled',
-      'viaPointZ',
-      'pathMode',
-      'dwellS',
-      'ngSorting',
-    ]);
   }
 
-  private clearCustomSandboxAsset(): void {
-    this.customSandboxAsset = null;
-    this.sandboxPassedKey = null;
-    this.recomputeSandboxKeepouts();
-    this.refreshKeepouts();
-    this.renderDock();
+  private async clearCustomSandboxAsset(): Promise<void> {
+    if (this.running || this.loading || this.applyingAsset) {
+      throw new BridgeRpcError('BUSY', 'Cannot clear custom asset while simulation is running or loading.');
+    }
+    if (
+      !this.customSandboxAsset &&
+      !(this.config.customKeepoutBoxes && this.config.customKeepoutBoxes.length > 0) &&
+      !(this.config.requiredHardwareIo && this.config.requiredHardwareIo.length > 0)
+    ) {
+      return;
+    }
+
+    const opToken = ++this.mutationToken;
+    const staleOp = () => opToken !== this.mutationToken;
+    window.clearTimeout(this.commitTimer);
+    this.applyingAsset = true;
+    try {
+      if (!this.isArmd && this.warmingUp()) {
+        await this.engineReadyPromise;
+      }
+      if (staleOp()) {
+        throw new BridgeRpcError('CONFLICT', 'Superseded by a newer workspace action.');
+      }
+
+      if (!isLevel(this.spec) && isSandboxTemplateId(this.spec.id)) {
+        const tplId = this.spec.id;
+        const nextScene = defaultSandboxSceneForTemplate(tplId);
+        const nextBlocks = defaultBlocksForTemplate(tplId);
+        const patch = blocksToJobConfigPatch(tplId, nextBlocks, nextScene);
+        const nextCfg: JobRunConfig = {
+          ...this.config,
+          ...patch,
+          programId: tplId,
+          robot: this.spec.robot,
+          toolId: this.spec.defaultTool,
+          sandboxScene: nextScene,
+          sandboxBlocks: nextBlocks,
+        };
+        delete nextCfg.customKeepoutBoxes;
+        delete nextCfg.requiredHardwareIo;
+
+        await this.syncConfig(
+          [
+            'robot',
+            'toolId',
+            'requiredHardwareIo',
+            'keepoutActive',
+            'customKeepoutBoxes',
+            'sandboxBlocks',
+            'sandboxScene',
+            'sandboxWorkflow',
+            'visionPreset',
+            'visionPipeline',
+            'policyEnabled',
+            'viaPointZ',
+            'pathMode',
+            'dwellS',
+            'ngSorting',
+          ],
+          nextCfg
+        );
+        if (staleOp()) {
+          throw new BridgeRpcError('CONFLICT', 'Superseded by a newer workspace action.');
+        }
+
+        this.customSandboxAsset = null;
+        this.sandboxPassedKey = null;
+        this.sandboxScene = nextScene;
+        this.sandboxBlocks = nextBlocks;
+        this.sandboxExpandedBlockId =
+          nextBlocks.find((b) => b.kind === 'via' || b.kind === 'detect')?.id ??
+          nextBlocks[0]?.id ??
+          null;
+        this.config = nextCfg;
+        this.updatePipVisibility();
+        this.recomputeSandboxKeepouts();
+        this.pushViewportContext();
+        this.pushParamPreview();
+        this.refreshKeepouts();
+        const sceneId = SCENE_PREVIEWS[this.spec.id]?.sceneId ?? this.spec.id;
+        this.updateGhostPreview(sceneId);
+        await this.refreshGhost();
+        this.sandboxFailedBlockId = null;
+        this.sandboxFailedBlockIndex = null;
+        this.invalidateResult();
+        this.viewport.showFailureFocus(null);
+        this.applyingAsset = false;
+        this.renderDock();
+      } else {
+        const nextCfg: JobRunConfig = { ...this.config };
+        delete nextCfg.customKeepoutBoxes;
+        delete nextCfg.requiredHardwareIo;
+        await this.syncConfig(['customKeepoutBoxes', 'requiredHardwareIo'], nextCfg);
+        if (staleOp()) {
+          throw new BridgeRpcError('CONFLICT', 'Superseded by a newer workspace action.');
+        }
+        this.customSandboxAsset = null;
+        this.sandboxPassedKey = null;
+        this.config = nextCfg;
+        this.recomputeSandboxKeepouts();
+        this.refreshKeepouts();
+        this.invalidateResult();
+        this.applyingAsset = false;
+        this.renderDock();
+      }
+      this.bumpWorkspaceRevision();
+      this.bridgeHandle?.emitEvent('stateChanged', this.getSandboxStateSnapshot());
+    } finally {
+      this.applyingAsset = false;
+      this.renderDock();
+    }
   }
 
   private openRealArmWizard(): void {
     if (isLevel(this.spec)) return;
+    const openRev = this.workspaceRevision;
     openRealArmWizardModal({
       templateId: this.spec.id,
       config: this.config,
       scene: this.sandboxScene,
       blocks: this.sandboxBlocks,
-      customAsset: this.customSandboxAsset,
+      customAsset: cloneCustomSandboxAsset(this.customSandboxAsset),
       baseKeepoutBoxes: this.keepoutBoxes,
       sandboxPassed: this.isSandboxPassed(),
+      defaultArmdUrl: this.lastArmdUrl ?? undefined,
+      workspaceRevision: openRev,
+      getCurrentWorkspaceRevision: () => this.workspaceRevision,
+      registerRevisionInvalidator: (fn) => {
+        this.wizardRevisionListeners.add(fn);
+        return () => {
+          this.wizardRevisionListeners.delete(fn);
+        };
+      },
+      onArmdUrlChange: (url) => {
+        this.lastArmdUrl = url;
+      },
       onTargetLabelChange: (label) => {
+        if (this.workspaceRevision !== openRev || this.running || this.loading || this.applyingAsset) {
+          return;
+        }
         const nextBlocks = this.sandboxBlocks.map((b) =>
           b.kind === 'detect' ? { ...b, targetLabel: label || undefined } : { ...b }
         );
         void this.onSandboxWorkbenchChange(nextBlocks, this.sandboxScene);
       },
-      onExportZip: () => this.exportZip(true),
+      onExportZip: () => {
+        if (this.workspaceRevision !== openRev) return;
+        this.exportZip(true);
+      },
     });
   }
 
@@ -1772,7 +2320,7 @@ class App {
     const s = this.spec;
     const controls = this.controlsFor();
     const tools = this.availableTools();
-    const disabled = this.running || this.loading;
+    const disabled = this.running || this.loading || this.applyingAsset;
     const key = JSON.stringify([slot, s.id, this.mode, this.config, controls, tools, disabled, getLang()]);
     if (!force && key === this.slotKey) return;
     if (this.slotPointerDown) {
@@ -1952,14 +2500,25 @@ class App {
             activeBlockIndex: this.sandboxActiveBlockIndex,
             failedBlockId: this.sandboxFailedBlockId,
             failedBlockIndex: this.sandboxFailedBlockIndex,
-            disabled: this.running || this.loading,
+            disabled: this.running || this.loading || this.applyingAsset,
             customAsset: this.customSandboxAsset,
             sandboxPassed: this.isSandboxPassed(),
             onImportAsset: () =>
               openCustomAssetImportModal({
-                onApply: (asset) => void this.applyCustomSandboxAsset(asset),
+                defaultArmdUrl: this.lastArmdUrl ?? undefined,
+                getCurrentWorkspaceRevision: () => this.workspaceRevision,
+                onArmdUrlChange: (url) => {
+                  this.lastArmdUrl = url;
+                },
+                onApply: (asset, expectedRevision) =>
+                  this.applyCustomSandboxAsset(asset, expectedRevision),
               }),
-            onClearCustomAsset: () => this.clearCustomSandboxAsset(),
+            onClearCustomAsset: () => {
+              void this.clearCustomSandboxAsset().catch((err) => {
+                this.loadError = err instanceof Error ? err.message : String(err);
+                this.renderDock();
+              });
+            },
             onOpenRealArmWizard: !this.isArmd ? () => this.openRealArmWizard() : undefined,
             pageBridge: {
               status: this.pageBridgeStatus,
@@ -2056,7 +2615,7 @@ class App {
     const focusId = active && this.hudLayer.contains(active) && !this.slotBody.contains(active) ? active.getAttribute('data-testid') : null;
 
     const s = this.spec;
-    const busy = this.running || this.loading;
+    const busy = this.running || this.loading || this.applyingAsset;
 
     this.renderNav();
     this.renderMission();
