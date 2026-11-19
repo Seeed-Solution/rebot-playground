@@ -127,6 +127,7 @@ export class PhysicsEngineWorker {
     this.objects = [];
     this.geomMetas = [];
     this.obstacleGeoms.clear();
+    this.shuttleGeoms.clear();
     this.armToolGeoms.clear();
     this.objGeomIds.clear();
     this.leftFingerGeoms.clear();
@@ -135,6 +136,7 @@ export class PhysicsEngineWorker {
     this.idx = null;
     this.tcpSiteId = -1;
     this.attachBid = -1;
+    this.shuttleSlideJid = -1;
 
     if (this.data) {
       try {
@@ -178,9 +180,22 @@ export class PhysicsEngineWorker {
   private idx: any = null;
   private tcpSiteId = -1;
   private attachBid = -1;
+  private shuttleSlideJid = -1;
   private latched: Record<string, boolean> = {};
   private lastPolicyDebug: SimSnapshot['policyDebug'] = null;
   private obstacleGeoms = new Set<number>();
+  private shuttleGeoms = new Set<number>();
+  private allowShuttleHoldPause = false;
+  private shuttleHoldInProgress = false;
+  private visionModelConfig: {
+    fovyDeg?: number;
+    widthPx?: number;
+    heightPx?: number;
+    noiseSigmaPxRgb?: number;
+    noiseSigmaPxYolo?: number;
+    cameraPos?: [number, number, number];
+    cameraMat?: number[];
+  } = {};
   private armToolGeoms = new Set<number>();
   private objGeomIds = new Map<string, Set<number>>();
   private leftFingerGeoms = new Set<number>();
@@ -400,14 +415,23 @@ export class PhysicsEngineWorker {
     const tagged = xml.replace(
       /<geom\s+([^>]*?)(\/?)>/gi,
       (match, attrs, slash) => {
+        const nameMatch = attrs.match(/name=["']([^"']+)["']/);
+        const name = nameMatch ? nameMatch[1] : '';
+        if (name === 'shuttle_housing' || name === 'shuttle_arm') {
+          const clean = attrs
+            .replace(/\bcontype=["'][^"']*["']/gi, '')
+            .replace(/\bconaffinity=["'][^"']*["']/gi, '')
+            .trim()
+            .replace(/\/$/, '')
+            .trim();
+          return `<geom ${clean} contype="1" conaffinity="1"${slash ? ' />' : '>'}`;
+        }
         if (
           !attrs.includes('class="world"') &&
           !attrs.includes('class="visual"') &&
           !attrs.includes('class="jaw"') &&
           !attrs.includes('contype=')
         ) {
-          const nameMatch = attrs.match(/name="([^"]+)"/);
-          const name = nameMatch ? nameMatch[1] : '';
           // Only tag world geoms / obstacles / objects, not arm links
           if (
             !name.includes('link') &&
@@ -1091,6 +1115,8 @@ export class PhysicsEngineWorker {
     this.io.shuttle_ext = 0;
     this.io.shuttle_extended = false;
     this.io.collision_hold_active = 0;
+    this.allowShuttleHoldPause = false;
+    this.shuttleHoldInProgress = false;
     this.lastCollidedObsGeom = undefined;
     this.guardStatus.collision = false;
     this.guardStatus.collision_hold = false;
@@ -1618,7 +1644,8 @@ export class PhysicsEngineWorker {
         } else {
           // Keepout guard intercepted column corridor; take safe detour
           await this.executeCartesianMove([0.26, 0.084, 0.105], config, onProgress, fastForward, trayRpy);
-          await this.executeCartesianMove([0.320, 0.088, 0.058], config, onProgress, fastForward, trayRpy);
+          await this.executeCartesianMove([0.320, 0.088, 0.105], config, onProgress, fastForward, trayRpy);
+          await this.executeCartesianMove([0.320, 0.088, 0.065], config, onProgress, fastForward, trayRpy);
           await this.executeGripperAction(0.48, 0.25, onProgress, fastForward);
           await this.executeCartesianMove([0.320, 0.088, 0.105], config, onProgress, fastForward, trayRpy);
           await this.executeCartesianMove([0.250, 0.084, 0.105], config, onProgress, fastForward, trayRpy);
@@ -1723,80 +1750,18 @@ export class PhysicsEngineWorker {
             onProgress,
             fastForward
           );
-          await this.executeCartesianMove(
-            [0.192, -0.048, viaZ],
-            config,
-            onProgress,
-            fastForward,
+          const guardHeld = await this.executeShuttleInterferenceOrHold(
+            0.192,
+            [-0.048, -0.038, -0.025],
+            viaZ,
             topRpy,
-            undefined,
-            (prog) => this.setShuttleSlide(0.052 * prog)
-          );
-          this.setShuttleSlide(0.052);
-          await this.executeCartesianMove(
-            [0.192, -0.038, viaZ],
             config,
             onProgress,
-            fastForward,
-            topRpy
+            fastForward
           );
-
-          if (config.collisionGuard !== false) {
-            this.io.collision_hold_active = 1;
-            this.io.shuttle_guard_saved = 1;
-            this.guardStatus.collision_hold = true;
-            const holdQ = this.positions.slice();
-            for (let s = 0; s < 38; s++) {
-              if (!fastForward) {
-                await new Promise((r) => setTimeout(r, 16));
-              } else if (s % 1024 === 0) {
-                await new Promise((r) => setTimeout(r, 0));
-              }
-              if (this.activeRunAborted) throw new Error('PLAN_STALE');
-              if (s <= 20) {
-                this.setShuttleSlide(0.052);
-              } else {
-                this.setShuttleSlide(0.052 * (1 - (s - 20) / 17));
-              }
-              this.stepSimulation(holdQ, 0.016);
-              this.guardStatus.collision_hold = true;
-              if (onProgress) {
-                onProgress(this.getSnapshot());
-              }
-            }
-            this.io.collision_hold_active = 0;
-            this.guardStatus.collision_hold = false;
-            this.setShuttleSlide(0);
-            if (onProgress) {
-              onProgress(this.getSnapshot());
-            }
+          if (guardHeld) {
             result.stagesCompleted.collision_guard_resumed = true;
             this.latched.collision_guard_resumed = true;
-          } else {
-            this.setShuttleSlide(0.052);
-            await this.executeCartesianMove(
-              [0.192, -0.025, viaZ],
-              config,
-              onProgress,
-              fastForward,
-              topRpy
-            );
-            this.io.vacuum = false;
-            this.releaseSuction();
-            const pcbObj = this.objects.find((o) => o.name === 'pcb');
-            if (pcbObj && this.data && this.model) {
-              this.data.qvel[pcbObj.dadr + 0] = 0.35;
-              this.data.qvel[pcbObj.dadr + 1] = 0.25;
-              this.data.qvel[pcbObj.dadr + 2] = 0.22;
-              for (let s = 0; s < 10; s++) {
-                this.applyMotors(this.positions);
-                this.mujoco.mj_step(this.model, this.data);
-              }
-              this.positions = this.readMotorPositions();
-            }
-            this.io.shuttle_crash = 1;
-            this.guardStatus.collision = true;
-            throw new Error('COLLISION_SHUTTLE');
           }
 
           await this.executeCartesianMove([0.192, -0.01, viaZ], config, onProgress, fastForward, topRpy);
@@ -2827,7 +2792,10 @@ export class PhysicsEngineWorker {
       result.failureVisual = makeKeepoutViolation({
         kind: 'keepout_intercepted',
         focusMj: [tcp[0], tcp[1], tcp[2]],
-        obstacleGeom: this.resolveObstacleGeom(tcp),
+        obstacleGeom:
+          this.io.speed_lag_clip === 1
+            ? 'divider_wall'
+            : (this.lastCollidedObsGeom || this.resolveObstacleGeom(tcp)),
       });
     } else if (msg.startsWith('IK_UNREACHABLE') || msg.startsWith('IK_BRANCH_FLIP')) {
       result.code = msg.startsWith('IK_BRANCH_FLIP') ? 'IK_BRANCH_FLIP' : 'IK_UNREACHABLE';
@@ -2972,7 +2940,91 @@ export class PhysicsEngineWorker {
     config: JobRunConfig,
     onProgress?: (snap: SimSnapshot) => void,
     fastForward = false
-  ): Promise<void> {
+  ): Promise<boolean> {
+    if (config.collisionGuard !== false) {
+      let triggeredHoldEarly = false;
+      this.allowShuttleHoldPause = true;
+      try {
+        try {
+          await this.executeCartesianMove(
+            [corridorX, corridorY[0], viaZ],
+            config,
+            onProgress,
+            fastForward,
+            rpy,
+            undefined,
+            (prog) => this.setShuttleSlide(0.052 * prog)
+          );
+          this.setShuttleSlide(0.052);
+          await this.executeCartesianMove(
+            [corridorX, corridorY[1], viaZ],
+            config,
+            onProgress,
+            fastForward,
+            rpy
+          );
+        } catch (err: any) {
+          if (String(err?.message || '') === 'SHUTTLE_GUARD_HOLD') {
+            triggeredHoldEarly = true;
+          } else {
+            throw err;
+          }
+        }
+
+        const holdExt =
+          typeof this.io.shuttle_ext === 'number' && this.io.shuttle_ext > 0.005
+            ? this.io.shuttle_ext
+            : 0.052;
+        this.shuttleHoldInProgress = true;
+        this.io.collision_hold_active = 1;
+        this.io.shuttle_guard_saved = 1;
+        this.guardStatus.collision_hold = true;
+        const holdQ = this.positions.slice();
+        for (let s = 0; s < 38; s++) {
+          if (!fastForward) {
+            await new Promise((r) => setTimeout(r, 16));
+          } else if (s % 1024 === 0) {
+            await new Promise((r) => setTimeout(r, 0));
+          }
+          if (this.activeRunAborted) throw new Error('PLAN_STALE');
+          if (s <= 20) {
+            this.setShuttleSlide(holdExt);
+          } else {
+            this.setShuttleSlide(holdExt * (1 - (s - 20) / 17));
+          }
+          this.stepSimulation(holdQ, 0.016);
+          this.guardStatus.collision_hold = true;
+          if (onProgress) {
+            onProgress(this.getSnapshot());
+          }
+        }
+        this.io.collision_hold_active = 0;
+        this.guardStatus.collision_hold = false;
+        this.setShuttleSlide(0);
+        this.shuttleHoldInProgress = false;
+        this.allowShuttleHoldPause = false;
+        if (onProgress) {
+          onProgress(this.getSnapshot());
+        }
+
+        if (triggeredHoldEarly) {
+          await this.executeCartesianMove(
+            [corridorX, corridorY[1], viaZ],
+            config,
+            onProgress,
+            fastForward,
+            rpy
+          );
+        }
+        return true;
+      } finally {
+        this.allowShuttleHoldPause = false;
+        this.shuttleHoldInProgress = false;
+      }
+    }
+
+    this.allowShuttleHoldPause = false;
+    this.shuttleHoldInProgress = false;
     await this.executeCartesianMove(
       [corridorX, corridorY[0], viaZ],
       config,
@@ -2990,40 +3042,6 @@ export class PhysicsEngineWorker {
       fastForward,
       rpy
     );
-
-    if (config.collisionGuard !== false) {
-      this.io.collision_hold_active = 1;
-      this.io.shuttle_guard_saved = 1;
-      this.guardStatus.collision_hold = true;
-      const holdQ = this.positions.slice();
-      for (let s = 0; s < 38; s++) {
-        if (!fastForward) {
-          await new Promise((r) => setTimeout(r, 16));
-        } else if (s % 1024 === 0) {
-          await new Promise((r) => setTimeout(r, 0));
-        }
-        if (this.activeRunAborted) throw new Error('PLAN_STALE');
-        if (s <= 20) {
-          this.setShuttleSlide(0.052);
-        } else {
-          this.setShuttleSlide(0.052 * (1 - (s - 20) / 17));
-        }
-        this.stepSimulation(holdQ, 0.016);
-        this.guardStatus.collision_hold = true;
-        if (onProgress) {
-          onProgress(this.getSnapshot());
-        }
-      }
-      this.io.collision_hold_active = 0;
-      this.guardStatus.collision_hold = false;
-      this.setShuttleSlide(0);
-      if (onProgress) {
-        onProgress(this.getSnapshot());
-      }
-      return;
-    }
-
-    this.setShuttleSlide(0.052);
     await this.executeCartesianMove(
       [corridorX, corridorY[2], viaZ],
       config,
@@ -3031,24 +3049,7 @@ export class PhysicsEngineWorker {
       fastForward,
       rpy
     );
-    if (this.attachedObject) {
-      this.io.vacuum = false;
-      this.releaseSuction();
-    }
-    const pcbObj = this.objects.find((o) => o.name === 'pcb' || o.name === 'cup' || o.name === 'cube');
-    if (pcbObj && this.data && this.model && pcbObj.dadr >= 0) {
-      this.data.qvel[pcbObj.dadr + 0] = 0.35;
-      this.data.qvel[pcbObj.dadr + 1] = 0.25;
-      this.data.qvel[pcbObj.dadr + 2] = 0.22;
-      for (let s = 0; s < 10; s++) {
-        this.applyMotors(this.positions);
-        this.mujoco.mj_step(this.model, this.data);
-      }
-      this.positions = this.readMotorPositions();
-    }
-    this.io.shuttle_crash = 1;
-    this.guardStatus.collision = true;
-    throw new Error('COLLISION_SHUTTLE');
+    return false;
   }
 
   private async executeSandboxBlocks(
@@ -3196,38 +3197,71 @@ export class PhysicsEngineWorker {
             }
 
             const visionMode = block.vision ?? 'fixed';
-            const actualXY = getActualPickXY();
             if (visionMode === 'fixed') {
               detectedPickXY = [...nominalPickXY];
               this.io.recamera_scan = false;
               this.io.servo_tracking = false;
-            } else if (visionMode === 'rgb') {
-              const jitterDist = Math.hypot(
-                actualXY[0] - nominalPickXY[0],
-                actualXY[1] - nominalPickXY[1]
-              );
-              // RGB handles up to 15mm reliably; at 28mm single-shot uncalibrated FOV leaves residual offset
-              if (jitterDist > 0.018) {
-                detectedPickXY = [
-                  nominalPickXY[0] + (actualXY[0] - nominalPickXY[0]) * 0.45,
-                  nominalPickXY[1] + (actualXY[1] - nominalPickXY[1]) * 0.45,
-                ];
-              } else {
-                detectedPickXY = [...actualXY];
-              }
-              await this.runRecameraScan(0.25, fastForward, onProgress, {
-                servoTracking: false,
-                detectedXY: detectedPickXY,
-              });
-              if (this.isNgSampled) {
-                this.io.board_ng = true;
-              }
-              result.stagesCompleted.vision_localized = true;
             } else {
-              // 'yolo' closed-loop visual servo handles up to 28mm+ reliably
-              detectedPickXY = [...actualXY];
+              const targetWorld: [number, number, number] =
+                templateId === 'template_pcb'
+                  ? this.getObjectPosMj('pcb', [0.23, -0.14, 0.011])
+                  : templateId === 'template_coffee'
+                    ? this.getObjectPosMj('cup', [0.27, -0.10, 0.035])
+                    : templateId === 'template_screwdriver'
+                      ? [0.23 + this.activeJitterOffset[0], -0.025 + this.activeJitterOffset[1], 0.022]
+                      : this.getObjectPosMj('cube', [0.22, -0.05, 0.015]);
+
+              const camDet = this.detectTargetInCameraView(
+                targetWorld,
+                nominalPickXY,
+                visionMode,
+                config,
+                idx
+              );
+
+              if (!camDet.detected || !camDet.worldXY) {
+                this.io.vision_detected = false;
+                this.io.target_out_of_fov = 1;
+                delete this.io.detected_x;
+                delete this.io.detected_y;
+                await this.runRecameraScan(0.25, fastForward, onProgress, {
+                  servoTracking: false,
+                });
+                this.io.servo_tracking = false;
+                result.stagesCompleted.vision_localized = false;
+                result.code = 'NOT_HOLDING';
+                result.message = `Target outside camera FOV (${camDet.reason ?? 'OUT_OF_FOV'}): not detected in ${visionMode} vision mode.`;
+                result.failureVisual = makePoseOffsetMiss({
+                  kind: 'vision_blind_miss',
+                  nominalMj: [nominalPickXY[0], nominalPickXY[1], targetWorld[2]],
+                  actualMj: targetWorld,
+                  targetGeom:
+                    templateId === 'template_pcb'
+                      ? 'pcb'
+                      : templateId === 'template_coffee'
+                        ? 'cup'
+                        : templateId === 'template_screwdriver'
+                          ? 'screw1_head'
+                          : 'cube',
+                  badgeZh: '目标超出相机视野 · 未检出',
+                  badgeEn: 'Target Outside Camera FOV',
+                  detailZh: '目标投影位于相机视锥边界之外，视觉检测返回未找到目标',
+                  detailEn: 'Target projected outside the camera FOV frustum; vision detector returned not detected',
+                });
+                result.failedBlockId = block.id;
+                result.failedBlockIndex = idx;
+                return this.finalizeResult(result, startSimTime, startTimeMs, programId);
+              }
+
+              this.io.vision_detected = true;
+              delete this.io.target_out_of_fov;
+              detectedPickXY =
+                templateId === 'template_so101_pick'
+                  ? [camDet.worldXY[0], camDet.worldXY[1] - 0.018]
+                  : [camDet.worldXY[0], camDet.worldXY[1]];
+
               await this.runRecameraScan(0.25, fastForward, onProgress, {
-                servoTracking: true,
+                servoTracking: visionMode === 'yolo',
                 detectedXY: detectedPickXY,
               });
               if (this.isNgSampled) {
@@ -3589,7 +3623,7 @@ export class PhysicsEngineWorker {
                 const [wp0, wp1] = layout.bypassWaypoints;
                 const bypassBaseZ =
                   scene.dividerHeightMm > 0
-                    ? Math.max(rawViaZ, wallTopM + (templateId === 'template_coffee' ? 0.085 : 0.045))
+                    ? Math.max(rawViaZ, wallTopM + (templateId === 'template_coffee' ? 0.095 : 0.045))
                     : rawViaZ;
                 const bypassZ = Math.min(0.175, bypassBaseZ);
 
@@ -3715,9 +3749,9 @@ export class PhysicsEngineWorker {
                 const [ax, ay] = layout.aoiPos;
                 const stationRpy: [number, number, number] | undefined =
                   templateId === 'template_coffee' ? [0, 0.16, 0.95] : topRpy;
-                // Inspect near AOI gantry from clear side (without hitting 155mm gantry)
+                // Inspect near AOI gantry from clear side (without hitting 155mm gantry or shuttle)
                 const inspectXY: [number, number] =
-                  templateId === 'template_coffee' ? [0.205, 0.085] : [ax - 0.055, ay + 0.04];
+                  templateId === 'template_coffee' ? [0.205, 0.085] : [ax - 0.040, ay + 0.075];
                 if (wallTopM > 0 && !didCrossDivider && currentXY[1] < wallY) {
                   await this.executeDividerCrossingWithLag(
                     currentXY,
@@ -3854,7 +3888,8 @@ export class PhysicsEngineWorker {
                   didCrossDivider = true;
                 }
                 await this.executeCartesianMove([0.26, 0.084, 0.105], config, onProgress, fastForward, trayRpy);
-                await this.executeCartesianMove([0.32, 0.088, 0.058], config, onProgress, fastForward, trayRpy);
+                await this.executeCartesianMove([0.32, 0.088, 0.105], config, onProgress, fastForward, trayRpy);
+                await this.executeCartesianMove([0.32, 0.088, 0.065], config, onProgress, fastForward, trayRpy);
                 await this.executeGripperAction(0.48, 0.25, onProgress, fastForward);
                 await this.executeCartesianMove([0.32, 0.088, 0.105], config, onProgress, fastForward, trayRpy);
                 await this.executeCartesianMove([0.25, 0.084, 0.105], config, onProgress, fastForward, trayRpy);
@@ -4033,17 +4068,23 @@ export class PhysicsEngineWorker {
               layout.shuttleCorridorY
             ) {
               const corridorX = layout.bypassWaypoints[1][0];
-              await this.executeShuttleInterferenceOrHold(
+              const shuttleRpy =
+                templateId === 'template_coffee'
+                  ? ([0, 0.16, 0.35] as [number, number, number])
+                  : topRpy;
+              const guardHeld = await this.executeShuttleInterferenceOrHold(
                 corridorX,
                 layout.shuttleCorridorY,
                 Math.max(lastViaZ, 0.09),
-                topRpy,
+                shuttleRpy,
                 config,
                 onProgress,
                 fastForward
               );
-              result.stagesCompleted.collision_guard_resumed = true;
-              this.latched.collision_guard_resumed = true;
+              if (guardHeld) {
+                result.stagesCompleted.collision_guard_resumed = true;
+                this.latched.collision_guard_resumed = true;
+              }
             }
 
             // 3. Execute template placement
@@ -4074,7 +4115,7 @@ export class PhysicsEngineWorker {
             } else if (templateId === 'template_coffee') {
               const midRpy: [number, number, number] = [0, 0.16, 0.35];
               const destRpy: [number, number, number] = useNgBin ? [0, 0.25, 1.1] : [0, 0.16, 0.35];
-              const destZ = useNgBin ? 0.055 : 0.05;
+              const destZ = useNgBin ? 0.055 : 0.056;
               const checkCenter: [number, number] = useNgBin ? [0.16, 0.14] : [0.25, -0.16];
               if (currentXY[1] > wallY && destXY[1] < wallY) {
                 if (didBypass) {
@@ -4297,6 +4338,141 @@ export class PhysicsEngineWorker {
       ];
     }
     return fallback;
+  }
+
+  public setVisionModelConfig(cfg: {
+    fovyDeg?: number;
+    widthPx?: number;
+    heightPx?: number;
+    noiseSigmaPxRgb?: number;
+    noiseSigmaPxYolo?: number;
+    cameraPos?: [number, number, number];
+    cameraMat?: number[];
+  }): void {
+    this.visionModelConfig = { ...cfg };
+  }
+
+  public detectTargetInCameraView(
+    targetWorld: [number, number, number],
+    nominalXY: [number, number],
+    mode: 'rgb' | 'yolo',
+    config?: JobRunConfig | null,
+    blockIdx = 0
+  ): {
+    detected: boolean;
+    reason?: 'OUT_OF_FOV' | 'BEHIND_CAMERA';
+    worldXY?: [number, number];
+    pixelUV?: [number, number];
+    depth?: number;
+  } {
+    const cfg = {
+      ...this.visionModelConfig,
+      ...((config as any)?.visionModelConfig ?? {}),
+    };
+    const widthPx = Math.max(16, cfg.widthPx ?? 640);
+    const heightPx = Math.max(16, cfg.heightPx ?? 480);
+
+    let camPos: [number, number, number] = [nominalXY[0], nominalXY[1], 0.24];
+    let camMat: number[] = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+    let fovyDeg = cfg.fovyDeg ?? 45;
+
+    if (cfg.cameraPos && cfg.cameraMat && cfg.cameraMat.length === 9) {
+      camPos = cfg.cameraPos;
+      camMat = cfg.cameraMat;
+    } else if (this.model && this.data && this.mujoco?.mjtObj?.mjOBJ_CAMERA) {
+      const camId = this.findId(this.mujoco.mjtObj.mjOBJ_CAMERA.value, 'policy_cam');
+      if (camId >= 0) {
+        camPos = [
+          this.data.cam_xpos[camId * 3],
+          this.data.cam_xpos[camId * 3 + 1],
+          this.data.cam_xpos[camId * 3 + 2],
+        ];
+        camMat = Array.from(this.data.cam_xmat.subarray(camId * 9, camId * 9 + 9));
+        if (cfg.fovyDeg === undefined && this.model.cam_fovy?.[camId]) {
+          fovyDeg = Number(this.model.cam_fovy[camId]);
+        }
+      }
+    }
+
+    const dx = targetWorld[0] - camPos[0];
+    const dy = targetWorld[1] - camPos[1];
+    const dz = targetWorld[2] - camPos[2];
+    const xc = camMat[0] * dx + camMat[3] * dy + camMat[6] * dz;
+    const yc = camMat[1] * dx + camMat[4] * dy + camMat[7] * dz;
+    const zc = camMat[2] * dx + camMat[5] * dy + camMat[8] * dz;
+    const depth = -zc;
+
+    if (!Number.isFinite(depth) || depth <= 0.03) {
+      return { detected: false, reason: 'BEHIND_CAMERA', depth };
+    }
+
+    const fovyRad = (Math.max(1, Math.min(170, fovyDeg)) * Math.PI) / 180;
+    const fy = (heightPx / 2) / Math.tan(fovyRad / 2);
+    const fx = fy;
+    const cx = widthPx / 2;
+    const cy = heightPx / 2;
+    const uTrue = cx + fx * (xc / depth);
+    const vTrue = cy - fy * (yc / depth);
+
+    if (uTrue < 0 || uTrue >= widthPx || vTrue < 0 || vTrue >= heightPx) {
+      return {
+        detected: false,
+        reason: 'OUT_OF_FOV',
+        pixelUV: [uTrue, vTrue],
+        depth,
+      };
+    }
+
+    const sigmaPx =
+      mode === 'rgb'
+        ? Math.max(0, cfg.noiseSigmaPxRgb ?? 1.5)
+        : Math.max(0, cfg.noiseSigmaPxYolo ?? 0.5);
+
+    let nx = 0;
+    let ny = 0;
+    if (sigmaPx > 0) {
+      const seed = (this.lastResetSeed * 10007 + blockIdx * 97 + (mode === 'rgb' ? 13 : 29)) >>> 0;
+      const rng = mulberry32(seed);
+      const u1 = Math.max(1e-9, rng());
+      const u2 = rng();
+      const mag = Math.sqrt(-2 * Math.log(u1)) * sigmaPx;
+      nx = mag * Math.cos(2 * Math.PI * u2);
+      ny = mag * Math.sin(2 * Math.PI * u2);
+    }
+
+    let uMeas = mode === 'rgb' ? Math.round(uTrue + nx) : Math.round((uTrue + nx) * 2) / 2;
+    let vMeas = mode === 'rgb' ? Math.round(vTrue + ny) : Math.round((vTrue + ny) * 2) / 2;
+
+    if (mode === 'rgb') {
+      // Uncalibrated single-shot RGB radial distortion / perspective falloff outside central 47 px (~18 mm)
+      const offPx = Math.hypot(uMeas - cx, vMeas - cy);
+      if (offPx > 47) {
+        uMeas = cx + (uMeas - cx) * 0.45;
+        vMeas = cy + (vMeas - cy) * 0.45;
+      }
+    }
+
+    const rxC = (uMeas - cx) / fx;
+    const ryC = -(vMeas - cy) / fy;
+    const rzC = -1;
+    const rayWx = camMat[0] * rxC + camMat[1] * ryC + camMat[2] * rzC;
+    const rayWy = camMat[3] * rxC + camMat[4] * ryC + camMat[5] * rzC;
+    const rayWz = camMat[6] * rxC + camMat[7] * ryC + camMat[8] * rzC;
+
+    if (Math.abs(rayWz) < 1e-6) {
+      return { detected: false, reason: 'OUT_OF_FOV', pixelUV: [uTrue, vTrue], depth };
+    }
+    const t = (targetWorld[2] - camPos[2]) / rayWz;
+    if (!Number.isFinite(t) || t <= 0) {
+      return { detected: false, reason: 'BEHIND_CAMERA', pixelUV: [uTrue, vTrue], depth };
+    }
+
+    return {
+      detected: true,
+      worldXY: [camPos[0] + t * rayWx, camPos[1] + t * rayWy],
+      pixelUV: [uMeas, vMeas],
+      depth,
+    };
   }
 
   private findGeomId(name: string): number {
@@ -4894,7 +5070,8 @@ export class PhysicsEngineWorker {
 
       // 4. Place cup on drip tray under espresso spout
       await this.executeCartesianMove([0.26, 0.084, 0.105], config, onProgress, fastForward, trayRpy);
-      await this.executeCartesianMove([0.320, 0.088, 0.058], config, onProgress, fastForward, trayRpy);
+      await this.executeCartesianMove([0.320, 0.088, 0.105], config, onProgress, fastForward, trayRpy);
+      await this.executeCartesianMove([0.320, 0.088, 0.065], config, onProgress, fastForward, trayRpy);
       await this.executeGripperAction(0.48, 0.25, onProgress, fastForward);
       await this.executeCartesianMove([0.320, 0.088, 0.105], config, onProgress, fastForward, trayRpy);
       await this.executeCartesianMove([0.250, 0.084, 0.105], config, onProgress, fastForward, trayRpy);
@@ -4993,7 +5170,7 @@ export class PhysicsEngineWorker {
 
     // 7. Place on pickup counter (within pickup_mat around [0.25, -0.16], clear of pod at [0.23, -0.19])
     await this.executeCartesianMove([0.255, -0.14, 0.105], config, onProgress, fastForward, serveRpy);
-    await this.executeCartesianMove([0.255, -0.14, 0.050], config, onProgress, fastForward, serveRpy);
+    await this.executeCartesianMove([0.255, -0.14, 0.056], config, onProgress, fastForward, serveRpy);
     await this.executeGripperAction(0.85, 0.25, onProgress, fastForward);
     await this.executeCartesianMove([0.255, -0.14, 0.100], config, onProgress, fastForward, serveRpy);
 
@@ -5023,8 +5200,12 @@ export class PhysicsEngineWorker {
     if (m && d && this.mujoco?.mjtObj?.mjOBJ_JOINT) {
       const sid = this.findId(this.mujoco.mjtObj.mjOBJ_JOINT.value, 'shuttle_slide');
       if (sid >= 0) {
-        d.qpos[m.jnt_qposadr[sid]] = clamped;
-        d.qvel[m.jnt_dofadr[sid]] = 0;
+        const qadr = m.jnt_qposadr[sid];
+        const dadr = m.jnt_dofadr[sid];
+        d.qpos[qadr] = clamped;
+        d.qvel[dadr] = 0;
+        if (d.qacc_warmstart && dadr < d.qacc_warmstart.length) d.qacc_warmstart[dadr] = 0;
+        if (d.qacc && dadr < d.qacc.length) d.qacc[dadr] = 0;
         this.mujoco.mj_forward(m, d);
       }
     }
@@ -5088,24 +5269,13 @@ export class PhysicsEngineWorker {
         fastForward,
         topRpy
       );
-      const smBoxes = this.getEffectiveKeepouts(config);
-      const withoutDivider = smBoxes.filter((b) => b.name !== 'divider_wall');
-      if (config.keepoutActive && this.armdCore) {
-        this.installKeepoutsOrThrow(withoutDivider);
-      }
-      try {
-        await this.executeCartesianMove(
-          [crossTargetXY[0], wallY + 0.01, Math.max(0.025, wallTopM - 0.008)],
-          config,
-          onProgress,
-          fastForward,
-          topRpy
-        );
-      } finally {
-        if (config.keepoutActive && this.armdCore && smBoxes.length > 0) {
-          this.installKeepoutsOrThrow(smBoxes);
-        }
-      }
+      await this.executeCartesianMove(
+        [crossTargetXY[0], wallY + 0.01, Math.max(0.025, wallTopM - 0.008)],
+        config,
+        onProgress,
+        fastForward,
+        topRpy
+      );
     } else if (dyn.cornerSagM > 0.003 && viaZ >= 0.075) {
       const safeLiftZ = Math.max(0.056, dyn.effectiveZ);
       await this.executeCartesianMove(
@@ -5266,7 +5436,13 @@ export class PhysicsEngineWorker {
     if (ix.robot === 'so-arm101') {
       targetPosGrip = -0.17 + targetFraction * 1.6;
     } else {
-      targetPosGrip = targetFraction * -5.7;
+      const gripAct = ix.acts.find((a: any) => a.jIdx === ix.dof - 1);
+      if (targetFraction <= 0.01 && gripAct?.isPos && ix.toolScale < 0) {
+        // Position-controlled gripper (e.g. wide_cup_gripper kp=100 N/m): apply clamping preload within actuator forcerange
+        targetPosGrip = -0.12 / ix.toolScale;
+      } else {
+        targetPosGrip = targetFraction * -5.7;
+      }
     }
 
     const q = this.positions.slice();
@@ -5322,6 +5498,10 @@ export class PhysicsEngineWorker {
     const substeps = Math.max(1, Math.round(dt / h));
 
     for (let s = 0; s < substeps; s++) {
+      if (this.shuttleSlideJid >= 0 && this.io.shuttle_ext === 0) {
+        d.qpos[m.jnt_qposadr[this.shuttleSlideJid]] = 0;
+        d.qvel[m.jnt_dofadr[this.shuttleSlideJid]] = 0;
+      }
       this.applyMotors(targetQ);
       this.stepIo();
       this.mujoco.mj_step(m, d);
@@ -5362,6 +5542,26 @@ export class PhysicsEngineWorker {
         this.lastCollidedObsGeom = this.mjName(m.name_geomadr, obsId) || undefined;
         this.guardStatus.collision = true;
         throw new Error('COLLISION');
+      }
+
+      const isShuttle1 = this.shuttleGeoms.has(g1);
+      const isShuttle2 = this.shuttleGeoms.has(g2);
+      const isWorkpiece1 = this.objGeomToName.has(g1);
+      const isWorkpiece2 = this.objGeomToName.has(g2);
+      if (
+        ((isArm1 || isWorkpiece1) && isShuttle2) ||
+        ((isArm2 || isWorkpiece2) && isShuttle1)
+      ) {
+        if (!this.shuttleHoldInProgress) {
+          if (this.currentConfig?.collisionGuard !== false && this.allowShuttleHoldPause) {
+            throw new Error('SHUTTLE_GUARD_HOLD');
+          }
+          const shuttleId = isShuttle1 ? g1 : g2;
+          this.lastCollidedObsGeom = this.mjName(m.name_geomadr, shuttleId) || 'shuttle_arm';
+          this.io.shuttle_crash = 1;
+          this.guardStatus.collision = true;
+          throw new Error('COLLISION_SHUTTLE');
+        }
       }
     }
 
@@ -5936,6 +6136,7 @@ export class PhysicsEngineWorker {
     }
 
     // Index obstacle and arm/tool geoms for physical collision checks
+    this.shuttleSlideJid = this.findId(objType.mjOBJ_JOINT.value, 'shuttle_slide');
     this.obstacleGeoms.clear();
     this.armToolGeoms.clear();
     this.objGeomIds.clear();
@@ -5985,6 +6186,12 @@ export class PhysicsEngineWorker {
       const gname = this.mjName(m.name_geomadr, g);
       const bid = m.geom_bodyid[g];
       const bname = this.mjName(m.name_bodyadr, bid);
+      if (gname === 'shuttle_arm' || gname === 'shuttle_housing') {
+        this.shuttleGeoms.add(g);
+        if (m.geom_contype) m.geom_contype[g] = 1;
+        if (m.geom_conaffinity) m.geom_conaffinity[g] = 1;
+        continue;
+      }
       if (gname.startsWith(CUSTOM_KEEPOUT_GEOM_PREFIX)) {
         this.obstacleGeoms.add(g);
         if (m.geom_contype) m.geom_contype[g] = 1;
@@ -6044,17 +6251,6 @@ export class PhysicsEngineWorker {
     if (housingGid >= 0 && m.geom_contype && m.geom_conaffinity) {
       m.geom_contype[housingGid] = 0;
       m.geom_conaffinity[housingGid] = 0;
-    }
-
-    // Ensure grasping surfaces have adequate friction for rigid-body grasping
-    if (m.geom_friction) {
-      for (let g = 0; g < m.ngeom; g++) {
-        const gn = this.mjName(m.name_geomadr, g);
-        if (!gn.endsWith('_base_pad') && (gn.includes('jaw') || gn.includes('finger') || gn.includes('cube') || gn.includes('cup'))) {
-          m.geom_friction[g * 3] = Math.max(m.geom_friction[g * 3], 2.5);
-          m.geom_friction[g * 3 + 1] = Math.max(m.geom_friction[g * 3 + 1], 0.05);
-        }
-      }
     }
 
     this.mujoco.mj_forward(m, this.data);

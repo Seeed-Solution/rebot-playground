@@ -10,7 +10,7 @@ import {
   getTemplate,
   presetToPipeline,
 } from '../src/engine/levels.ts';
-import { blocksToJobConfigPatch } from '../src/engine/sandboxSpec.ts';
+import { blocksToJobConfigPatch, patchSceneWorldXmlAndKeepouts } from '../src/engine/sandboxSpec.ts';
 import type {
   BundleFile,
   JobRunConfig,
@@ -266,8 +266,8 @@ describe('Real Physics & MuJoCo Engine Integration', () => {
     worker.resetScene(42);
     const resLagClip = await worker.runJobProgram(cfgLagClip, undefined, true);
     expect(resLagClip.success).toBe(false);
-    expect(resLagClip.code).toBe('COLLISION');
-    expect(resLagClip.collisionOccurred).toBe(true);
+    expect(resLagClip.code).toBe('WORKSPACE_VIOLATION');
+    expect(resLagClip.collisionOccurred).toBe(false);
     expect(resLagClip.finalIo.speed_lag_clip).toBe(1);
     expect(resLagClip.finalIo.lag_sag_mm).toBe(46);
     expect(resLagClip.finalIo.effective_clear_mm).toBe(64);
@@ -1283,5 +1283,200 @@ describe('Sandbox modular blocks & cell chaos physics', () => {
     expect(resNoPick.success).toBe(false);
     expect(resNoPick.code).toBe('NOT_HOLDING');
     expect(resNoPick.failedBlockId).toBe('pcb_st_nopick');
+  }, 40000);
+
+  it('P2-T2.1 (Shuttle Collider): shuttle geoms have non-zero contype/conaffinity and trigger COLLISION_SHUTTLE only on real MuJoCo contact', async () => {
+    const tplBundle = loadBundle('template_pcb');
+    const patched = patchSceneWorldXmlAndKeepouts(
+      tplBundle.scene_world_xml ?? '',
+      tplBundle.scene_manifest?.keepout_boxes ?? [],
+      'template_pcb',
+      {
+        dividerHeightMm: 50,
+        aoiColumnEnabled: false,
+        shuttleMode: 'fast',
+        jitterMm: 0,
+        ngRatePct: 0,
+      }
+    );
+    expect(patched.xml).toContain('name="shuttle_housing"');
+    expect(patched.xml).toContain('name="shuttle_arm"');
+    expect(patched.xml).not.toMatch(/name="shuttle_(?:housing|arm)"[^>]*contype="0"/);
+    expect(patched.xml).not.toMatch(/name="shuttle_(?:housing|arm)"[^>]*conaffinity="0"/);
+
+    await worker.loadBundle(tplBundle, 42);
+    const cfgFastNoGuard = buildSandboxConfig(
+      'template_pcb',
+      { dividerHeightMm: 50, aoiColumnEnabled: false, shuttleMode: 'fast', jitterMm: 0, ngRatePct: 0 },
+      [
+        { id: 'sh_det', kind: 'detect', vision: 'rgb' },
+        { id: 'sh_pick', kind: 'pick' },
+        { id: 'sh_via', kind: 'via', clearance: 'high', viaZ: 0.11 },
+        { id: 'sh_plc', kind: 'place', target: 'primary' },
+      ],
+      { collisionGuard: false }
+    );
+    const resCrash = await worker.runJobProgram(cfgFastNoGuard, undefined, true);
+    const metas = worker.getGeomMetas();
+    const housingMeta = metas.find((g) => g.name === 'shuttle_housing');
+    const armMeta = metas.find((g) => g.name === 'shuttle_arm');
+    expect(housingMeta).toBeDefined();
+    expect(armMeta).toBeDefined();
+    expect(housingMeta!.contype).toBeGreaterThan(0);
+    expect(housingMeta!.conaffinity).toBeGreaterThan(0);
+    expect(armMeta!.contype).toBeGreaterThan(0);
+    expect(armMeta!.conaffinity).toBeGreaterThan(0);
+
+    expect(resCrash.success).toBe(false);
+    expect(resCrash.code).toBe('COLLISION');
+    expect(resCrash.collisionOccurred).toBe(true);
+    expect(resCrash.finalIo.shuttle_crash).toBe(1);
+    expect(resCrash.failureVisual?.params?.obstacleGeom).toBe('shuttle_arm');
+
+    // Raising viaZ above shuttle_arm Z envelope (0.114 m) clears shuttle without physical contact
+    worker.resetScene(42);
+    const cfgHighClear = buildSandboxConfig(
+      'template_pcb',
+      { dividerHeightMm: 50, aoiColumnEnabled: false, shuttleMode: 'fast', jitterMm: 0, ngRatePct: 0 },
+      [
+        { id: 'sh_det_hi', kind: 'detect', vision: 'rgb' },
+        { id: 'sh_pick_hi', kind: 'pick' },
+        { id: 'sh_via_hi', kind: 'via', clearance: 'high', viaZ: 0.16 },
+        { id: 'sh_plc_hi', kind: 'place', target: 'primary' },
+      ],
+      { collisionGuard: false }
+    );
+    const resClear = await worker.runJobProgram(cfgHighClear, undefined, true);
+    expect(resClear.success).toBe(true);
+    expect(resClear.finalIo.shuttle_crash).toBeUndefined();
+  }, 40000);
+
+  it('P2-T2.1 (Keepout Integrity): divider_wall keepout is never uninstalled during lagInducedClip crossing', async () => {
+    await worker.loadBundle(loadBundle('level3_pcb'), 42);
+    const installedBatches: string[][] = [];
+    const armdCore = (worker as any).armdCore;
+    const origSetKeepout = armdCore.setKeepoutSync.bind(armdCore);
+    armdCore.setKeepoutSync = (boxes: Array<{ name: string }>) => {
+      installedBatches.push(boxes.map((b) => b.name));
+      return origSetKeepout(boxes);
+    };
+
+    try {
+      const cfgLagClip: JobRunConfig = {
+        ...LEVELS[2].initialConfig,
+        ...LEVELS[2].recommendedConfig,
+        viaPointZ: 0.11,
+        speedScale: 0.90,
+        linearSpeedMps: 0.14,
+        keepoutActive: true,
+        collisionGuard: true,
+      };
+      const res = await worker.runJobProgram(cfgLagClip, undefined, true);
+      expect(res.success).toBe(false);
+      expect(res.code).toBe('WORKSPACE_VIOLATION');
+      expect(res.finalIo.speed_lag_clip).toBe(1);
+      expect(res.failureVisual?.params?.obstacleGeom).toBe('divider_wall');
+      expect(installedBatches.length).toBeGreaterThan(0);
+      for (const batch of installedBatches) {
+        expect(batch).toContain('divider_wall');
+      }
+    } finally {
+      armdCore.setKeepoutSync = origSetKeepout;
+    }
+  }, 30000);
+
+  it('P2-T2.1 (Native MJCF Friction): runtime preserves MJCF geom_friction without overwriting to >= 2.5', async () => {
+    await worker.loadBundle(loadBundle('level1_coffee'), 42);
+    const model1 = (worker as any).model;
+    const cupGid = (worker as any).findGeomId('cup');
+    const leftFrontGid = (worker as any).findGeomId('left_front');
+    expect(cupGid).toBeGreaterThanOrEqual(0);
+    expect(leftFrontGid).toBeGreaterThanOrEqual(0);
+    // MJCF cup has friction="0.10 0.002 0.0002", default jaw has friction="1.5 0.04 0.01"
+    expect(model1.geom_friction[cupGid * 3]).toBeCloseTo(0.10, 4);
+    expect(model1.geom_friction[leftFrontGid * 3]).toBeCloseTo(1.5, 4);
+
+    await worker.hotSwapTool('wide_cup_gripper');
+    const modelWide = (worker as any).model;
+    const cupGidWide = (worker as any).findGeomId('cup');
+    const padLeftGid = (worker as any).findGeomId('cup_pad_left');
+    expect(modelWide.geom_friction[cupGidWide * 3]).toBeCloseTo(0.10, 4);
+    expect(modelWide.geom_friction[padLeftGid * 3]).toBeCloseTo(2.6, 4);
+
+    await worker.loadBundle(loadBundle('level3_pcb'), 42);
+    const model3 = (worker as any).model;
+    const pcbGid = (worker as any).findGeomId('pcb');
+    expect(pcbGid).toBeGreaterThanOrEqual(0);
+    expect(model3.geom_friction[pcbGid * 3]).toBeCloseTo(1.4, 4);
+  }, 30000);
+
+  it('P2-T2.1 (Camera FOV & Noise Vision): out-of-FOV targets are not detected in rgb/yolo branches and noise degrades localization', async () => {
+    await worker.loadBundle(loadBundle('template_pcb'), 42);
+    try {
+      // 1. Out-of-FOV check via narrow FOV + 28mm jitter for BOTH rgb and yolo
+      worker.setVisionModelConfig({ fovyDeg: 8, noiseSigmaPxRgb: 0, noiseSigmaPxYolo: 0 });
+      for (const vision of ['rgb', 'yolo'] as const) {
+        worker.resetScene(42);
+        const cfgOutFov = buildSandboxConfig(
+          'template_pcb',
+          { dividerHeightMm: 50, aoiColumnEnabled: false, shuttleMode: 'off', jitterMm: 28, ngRatePct: 0 },
+          [
+            { id: `fov_${vision}_det`, kind: 'detect', vision },
+            { id: `fov_${vision}_pick`, kind: 'pick' },
+          ]
+        );
+        const resOut = await worker.runJobProgram(cfgOutFov, undefined, true);
+        expect(resOut.success).toBe(false);
+        expect(resOut.code).toBe('NOT_HOLDING');
+        expect(resOut.failedBlockId).toBe(`fov_${vision}_det`);
+        expect(resOut.stagesCompleted.vision_localized).not.toBe(true);
+        expect(resOut.finalIo.vision_detected).toBe(false);
+        expect(resOut.finalIo.target_out_of_fov).toBe(1);
+        expect(resOut.finalIo.detected_x).toBeUndefined();
+        expect(resOut.finalIo.detected_y).toBeUndefined();
+      }
+
+      // 2. Direct unit check of camera projection bounds
+      const behind = worker.detectTargetInCameraView([0.23, -0.14, 0.30], [0.23, -0.14], 'yolo');
+      expect(behind.detected).toBe(false);
+      expect(behind.reason).toBe('BEHIND_CAMERA');
+
+      const outside = worker.detectTargetInCameraView([0.45, -0.14, 0.011], [0.23, -0.14], 'yolo', {
+        ...SANDBOX_TEMPLATES[1].initialConfig,
+        visionModelConfig: { fovyDeg: 45 },
+      } as any);
+      expect(outside.detected).toBe(false);
+      expect(outside.reason).toBe('OUT_OF_FOV');
+
+      // 3. Configurable measurement noise check: zero noise localizes accurately, large pixel noise introduces >11mm error and misses pick
+      worker.setVisionModelConfig({ fovyDeg: 45, noiseSigmaPxYolo: 0 });
+      worker.resetScene(42);
+      const pcbSnap = worker.getSnapshot();
+      const pcbPos = pcbSnap.objects!.pcb.pos;
+      const cleanDet = worker.detectTargetInCameraView(pcbPos, [0.23, -0.14], 'yolo');
+      expect(cleanDet.detected).toBe(true);
+      expect(Math.hypot(cleanDet.worldXY![0] - pcbPos[0], cleanDet.worldXY![1] - pcbPos[1])).toBeLessThan(0.001);
+
+      worker.setVisionModelConfig({ fovyDeg: 45, noiseSigmaPxYolo: 120 });
+      worker.resetScene(42);
+      const noisyDet = worker.detectTargetInCameraView(pcbPos, [0.23, -0.14], 'yolo');
+      expect(noisyDet.detected).toBe(true);
+      expect(Math.hypot(noisyDet.worldXY![0] - pcbPos[0], noisyDet.worldXY![1] - pcbPos[1])).toBeGreaterThan(0.011);
+
+      const cfgNoisy = buildSandboxConfig(
+        'template_pcb',
+        { dividerHeightMm: 50, aoiColumnEnabled: false, shuttleMode: 'off', jitterMm: 28, ngRatePct: 0 },
+        [
+          { id: 'noisy_det', kind: 'detect', vision: 'yolo' },
+          { id: 'noisy_pick', kind: 'pick' },
+        ]
+      );
+      const resNoisy = await worker.runJobProgram(cfgNoisy, undefined, true);
+      expect(resNoisy.success).toBe(false);
+      expect(resNoisy.code).toBe('NOT_HOLDING');
+      expect(resNoisy.failedBlockId).toBe('noisy_pick');
+    } finally {
+      worker.setVisionModelConfig({});
+    }
   }, 40000);
 });

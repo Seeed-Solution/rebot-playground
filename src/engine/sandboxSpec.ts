@@ -927,11 +927,11 @@ export function patchSceneWorldXmlAndKeepouts(
     const [sx, sy, sz] = layout.shuttleBasePos;
     snippets.push(
       `    <body name="feeder_shuttle_base" pos="${sx} ${sy} ${sz}">\n` +
-        `      <geom name="shuttle_housing" type="box" pos="0 0 0.052" size="0.022 0.020 0.052" rgba="0.22 0.25 0.30 1" contype="0" conaffinity="0"/>\n` +
+        `      <geom name="shuttle_housing" type="box" pos="0 0 0.052" size="0.022 0.020 0.052" rgba="0.22 0.25 0.30 1" contype="1" conaffinity="1"/>\n` +
         `      <body name="feeder_shuttle_arm" pos="0.022 0 0.102">\n` +
         `        <joint name="shuttle_slide" type="slide" axis="1 0 0" range="0 0.055" damping="4.0"/>\n` +
         `        <inertial pos="0.016 0 0" mass="0.25" diaginertia="2e-5 2e-5 2e-5"/>\n` +
-        `        <geom name="shuttle_arm" type="box" pos="0.016 0 0" size="0.018 0.014 0.012" rgba="0.92 0.62 0.10 1" contype="0" conaffinity="0"/>\n` +
+        `        <geom name="shuttle_arm" type="box" pos="0.016 0 0" size="0.018 0.014 0.012" rgba="0.92 0.62 0.10 1" contype="1" conaffinity="1"/>\n` +
         `      </body>\n` +
         `    </body>`
     );
