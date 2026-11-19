@@ -11,9 +11,11 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
-import type { GeomMeta, RobotId, SimSnapshot, ToolId } from '../adapters/types.ts';
-import { B601RobotVisual, B601_READY_POSE, loadB601Assets, releaseCachedRobotGpu } from './RobotVisual.ts';
-import { SceneVisuals } from './SceneVisuals.ts';
+import type { FailureVisualSpec, GeomMeta, RobotId, SimSnapshot, ToolId } from '../adapters/types.ts';
+import { computeDynamicClearance, computeEffectiveLinearSpeedMps } from '../engine/levels.ts';
+import { pick } from '../i18n/index.ts';
+import { B601RobotVisual, B601_READY_POSE, loadB601Assets, loadToolAssets, releaseCachedRobotGpu } from './RobotVisual.ts';
+import { SceneVisuals, type ParamPreviewState, type WristCameraPose } from './SceneVisuals.ts';
 
 export interface ViewportContext {
   robot: RobotId;
@@ -29,6 +31,11 @@ export interface KeepoutBox {
 
 const PCAM_SIZE = 64;
 const SLOW_FRAME_MS = 40;
+/** Failure focus: camera distance (m), tween duration (ms), preferred Three-world view direction. */
+const FOCUS_DIST = 0.44;
+const FOCUS_TWEEN_MS = 650;
+const FOCUS_DIR = new THREE.Vector3(0.58, 0.52, 0.63).normalize();
+const FOCUS_MIN_CAM_Y = 0.14;
 
 /** Raw MuJoCo geoms of the B601-DM arm and its tools (replaced by the URDF visual). */
 const ARM_BODIES = new Set([
@@ -47,7 +54,7 @@ const ARM_BODIES = new Set([
   'driver_spindle',
   'suction_valve_body',
 ]);
-const ARM_GEOM_RE = /^(base_link|link\d|end_link|finger_(left|right)|palm|motor_housing|left_\w+|right_\w+|cup_(palm|motor_housing|carriage_\w+|pad_\w+)|suction_\w+|driver_\w+|wrist\w*)$/;
+const ARM_GEOM_RE = /^(base_link|link\d|end_link|finger_(left|right)|palm|motor_housing|left_\w+|right_\w+|cup_(palm|motor_housing|carriage_\w+|pad_\w+|nose_(left|right)|chord_\w+)|suction_\w+|driver_\w+|wrist\w*)$/;
 
 function isArmGeom(m: GeomMeta): boolean {
   return ARM_BODIES.has(m.bodyName || '') || ARM_GEOM_RE.test(m.name || '');
@@ -92,6 +99,14 @@ export class Viewport3D {
   private readonly grid: THREE.GridHelper;
   private readonly triad: THREE.AxesHelper;
   private ghostLine: THREE.Line | null = null;
+  private idealRefLine: THREE.Line | null = null;
+  private ghostDot: THREE.Mesh | null = null;
+  private ghostPoints: THREE.Vector3[] = [];
+  private ghostCumDist: number[] = [];
+  private ghostPathLen = 0;
+  private ghostPulseT = 0;
+  private paramPreview: ParamPreviewState | null = null;
+  private lastKeepoutBoxes: KeepoutBox[] = [];
 
   private readonly mainLights: Array<{ light: THREE.Light; intensity: number }> = [];
   private readonly sunLight: THREE.DirectionalLight;
@@ -127,6 +142,24 @@ export class Viewport3D {
   /** Adaptive quality: 0 full, 1 no shadows, 2 render scale 0.75, 3 render scale 0.5. */
   private qualityLevel = 0;
   private readonly resizeObserver: ResizeObserver;
+
+  /** Failure focus: floating callout + camera tween (cancelled the moment the user grabs the controls). */
+  private readonly callout: HTMLDivElement;
+  private failureSpec: FailureVisualSpec | null = null;
+  private readonly focusAnchor = new THREE.Vector3();
+  private focusTween: {
+    t0: number;
+    fromTarget: THREE.Vector3;
+    toTarget: THREE.Vector3;
+    fromPos: THREE.Vector3;
+    toPos: THREE.Vector3;
+  } | null = null;
+  private readonly projTmp = new THREE.Vector3();
+  private hudLeftRight = 0;
+  private hudTopBottom = 0;
+  private dockTop = 0;
+  private pipRect: { left: number; top: number; bottom: number } | null = null;
+  private hudLeftCheckedAt = -1;
 
   constructor(container: HTMLElement) {
     this.container = container;
@@ -194,6 +227,18 @@ export class Viewport3D {
     this.controls.maxDistance = 3.5;
     this.controls.maxPolarAngle = Math.PI * 0.495;
     this.controls.update();
+    // any user orbit / zoom / pan (mouse, wheel, touch) cancels an active focus tween immediately
+    this.controls.addEventListener('start', () => {
+      this.focusTween = null;
+    });
+
+    if (getComputedStyle(container).position === 'static') container.style.position = 'relative';
+    this.callout = document.createElement('div');
+    this.callout.className = 'failure-callout';
+    this.callout.dataset.testid = 'failure-callout';
+    this.callout.setAttribute('role', 'status');
+    this.callout.hidden = true;
+    container.appendChild(this.callout);
 
     // Lighting (the environment map supplies most of the fill)
     const hemi = new THREE.HemisphereLight(0xdbe7f5, 0x1a1f26, 0.45);
@@ -234,6 +279,7 @@ export class Viewport3D {
     this.rootGroup.rotation.x = -Math.PI / 2;
     this.scene.add(this.rootGroup);
     this.rootGroup.add(this.geomGroup, this.keepoutGroup, this.sceneVisuals.root);
+    this.sceneVisuals.setWristCameraPoseGetter(() => this.getWristCameraPose());
 
     this.triad = new THREE.AxesHelper(0.05);
     (this.triad.material as THREE.Material).depthTest = false;
@@ -290,9 +336,150 @@ export class Viewport3D {
     this.lastRender = now;
     this.robotVisual?.animate(dt);
     this.sceneVisuals.animate(dt);
+    this.stepGhostPulse(dt);
+    this.stepFocusTween(now);
     this.controls.update();
     this.renderer.render(this.scene, this.camera);
+    this.positionCallout(now);
   };
+
+  // ---------------------------------------------------------------- failure focus
+
+  /** Focuses the camera + floating callout on a failure (null clears the callout, tween and 3D failure FX). */
+  public showFailureFocus(spec: FailureVisualSpec | null): void {
+    this.focusTween = null;
+    this.failureSpec = spec;
+    if (!spec) {
+      this.callout.hidden = true;
+      this.callout.replaceChildren();
+      this.sceneVisuals.clearFailureFx();
+      return;
+    }
+    const [x, y, z] = spec.focusMj;
+    const focus = new THREE.Vector3(x, z, -y);
+    this.focusAnchor.set(focus.x, focus.y + 0.065, focus.z);
+    // front-3/4 view: blend the current view direction toward the preferred one
+    const cur = this.camera.position.clone().sub(this.controls.target);
+    const dir = cur.lengthSq() > 1e-8 ? cur.normalize().lerp(FOCUS_DIR, 0.65) : FOCUS_DIR.clone();
+    if (dir.lengthSq() < 1e-8) dir.copy(FOCUS_DIR);
+    dir.normalize();
+    const camPos = focus.clone().addScaledVector(dir, FOCUS_DIST);
+    if (camPos.y < FOCUS_MIN_CAM_Y) camPos.y = FOCUS_MIN_CAM_Y;
+    this.focusTween = {
+      t0: performance.now(),
+      fromTarget: this.controls.target.clone(),
+      toTarget: focus,
+      fromPos: this.camera.position.clone(),
+      toPos: camPos,
+    };
+    this.sceneVisuals.triggerStaticFailureFx(spec);
+    this.renderCallout();
+    this.callout.hidden = false;
+    this.hudLeftCheckedAt = -1;
+  }
+
+  /** Re-renders the callout text in the current UI language. */
+  public refreshFailureCalloutLang(): void {
+    if (this.failureSpec) {
+      this.renderCallout();
+      this.hudLeftCheckedAt = -1;
+    }
+  }
+
+  private renderCallout(): void {
+    const spec = this.failureSpec;
+    if (!spec) return;
+    const badge = document.createElement('div');
+    badge.className = 'fc-badge';
+    const dot = document.createElement('span');
+    dot.className = 'fc-dot';
+    const label = document.createElement('span');
+    label.textContent = pick(spec.badgeZh, spec.badgeEn);
+    badge.append(dot, label);
+    const detail = document.createElement('p');
+    detail.className = 'fc-detail';
+    detail.textContent = pick(spec.detailZh, spec.detailEn);
+    this.callout.replaceChildren(badge, detail);
+  }
+
+  private stepFocusTween(now: number): void {
+    const tw = this.focusTween;
+    if (!tw) return;
+    const k = Math.min(1, Math.max(0, (now - tw.t0) / FOCUS_TWEEN_MS));
+    const e = 1 - Math.pow(1 - k, 3);
+    this.controls.target.lerpVectors(tw.fromTarget, tw.toTarget, e);
+    this.camera.position.lerpVectors(tw.fromPos, tw.toPos, e);
+    if (k >= 1) this.focusTween = null;
+  }
+
+  /** HUD obstacles in container pixels: left column right edge (desktop), top stack bottom, dock top, and visible PiP rect. */
+  private measureHudBounds(desktop: boolean): void {
+    const c = this.container.getBoundingClientRect();
+    const hud = document.querySelector<HTMLElement>('.hud-left');
+    const r = hud?.getBoundingClientRect();
+    this.hudLeftRight = r && r.width > 0 && r.height > 0 ? r.right - c.left : 0;
+    this.hudTopBottom = 0;
+    this.dockTop = 0;
+    const tops: Element[] = [...document.querySelectorAll('.hud-top')];
+    if (!desktop) {
+      tops.push(...document.querySelectorAll('.hud-layer > :first-child'));
+      if (hud) tops.push(...hud.children);
+    }
+    for (const el of tops) {
+      const b = el.getBoundingClientRect();
+      if (b.width > 0 && b.height > 0) this.hudTopBottom = Math.max(this.hudTopBottom, b.bottom - c.top);
+    }
+    const dock = document.querySelector<HTMLElement>('.bottom-cluster')?.getBoundingClientRect();
+    if (dock && dock.height > 0) this.dockTop = dock.top - c.top;
+    const pb = document.querySelector<HTMLElement>('.pip:not([hidden])')?.getBoundingClientRect();
+    this.pipRect =
+      pb && pb.width > 0 && pb.height > 0
+        ? { left: pb.left - c.left, top: pb.top - c.top, bottom: pb.bottom - c.top }
+        : null;
+  }
+
+  /** Projects the focus anchor to pixels and clamps the callout inside the free viewport band. */
+  private positionCallout(now: number): void {
+    if (!this.failureSpec || this.callout.hidden) return;
+    const w = this.container.clientWidth;
+    const h = this.container.clientHeight;
+    const p = this.projTmp.copy(this.focusAnchor).project(this.camera);
+    if (p.z > 1 || p.z < -1) {
+      this.callout.style.visibility = 'hidden';
+      return;
+    }
+    const desktop = window.innerWidth >= 768;
+    if (this.hudLeftCheckedAt < 0 || now - this.hudLeftCheckedAt > 300) {
+      this.hudLeftCheckedAt = now;
+      this.measureHudBounds(desktop);
+    }
+    const cw = this.callout.offsetWidth;
+    const ch = this.callout.offsetHeight;
+    const minLeft = desktop ? Math.max(295, this.hudLeftRight + 12) : 12;
+    let maxRight = desktop ? w - 16 : w - 12;
+    // free band between the top HUD (e.g. 2-row Sandbox template pills / mobile stack) and the dock
+    const minTop = Math.max(desktop ? 84 : 96, this.hudTopBottom + 10);
+    const maxBottom = Math.min(desktop ? h - 96 : h - 150, this.dockTop > 0 ? this.dockTop - 10 : h);
+    // callout sits 10 px above the anchor (tail gap, see .failure-callout transform)
+    const loY = minTop + ch + 10;
+    if (maxBottom < loY) {
+      // no free band (e.g. phone with the diagnosis card open): the banner already carries the text
+      this.callout.style.visibility = 'hidden';
+      return;
+    }
+    this.callout.style.visibility = '';
+    let x = ((p.x + 1) / 2) * w;
+    let y = ((1 - p.y) / 2) * h;
+    y = Math.min(maxBottom, Math.max(loY, y));
+    if (desktop && this.pipRect && y >= this.pipRect.top - 8 && y - ch - 10 <= this.pipRect.bottom + 8) {
+      maxRight = Math.min(maxRight, this.pipRect.left - 12);
+    }
+    const loX = minLeft + cw / 2;
+    const hiX = maxRight - cw / 2;
+    x = hiX >= loX ? Math.min(hiX, Math.max(loX, x)) : (minLeft + maxRight) / 2;
+    this.callout.style.left = `${Math.round(x)}px`;
+    this.callout.style.top = `${Math.round(y)}px`;
+  }
 
   /**
    * Steps quality down while the average frame time over a 20-frame window exceeds SLOW_FRAME_MS.
@@ -325,6 +512,12 @@ export class Viewport3D {
     if (baseUrl === this.baseUrl) return;
     this.baseUrl = baseUrl;
     this.robotLoadFailed = false;
+    // tools.bin feeds the SO-101 wrist camera too; loadB601Assets() reuses the same cached promise
+    loadToolAssets(baseUrl)
+      .then((tools) => {
+        if (!this.disposed && baseUrl === this.baseUrl) this.sceneVisuals.setToolAssets(tools);
+      })
+      .catch(() => undefined);
     this.ensureRobotVisual();
   }
 
@@ -352,6 +545,7 @@ export class Viewport3D {
         if (this.lastSnap) v.applySnapshot(this.lastSnap);
         else v.setPositions(B601_READY_POSE);
         this.applyVisibility();
+        this.sceneVisuals.refreshParamFx();
       })
       .catch(() => {
         // Keep the raw MuJoCo collision proxies as the fallback rendering
@@ -543,50 +737,270 @@ export class Viewport3D {
     }
   }
 
-  public updateGhostTrajectory(points: Array<[number, number, number]>): void {
+  private getWristCameraPose(): WristCameraPose | null {
+    if (!this.robotVisual || !this.robotVisualActive()) return null;
+    const endLink = this.robotVisual.getLink('end_link');
+    const cam = endLink?.getObjectByName('recamera_2002w');
+    if (!cam) return null;
+    const chain: THREE.Object3D[] = [];
+    let cur: THREE.Object3D | null = cam;
+    while (cur && cur !== this.robotVisual.object) {
+      chain.push(cur);
+      cur = cur.parent;
+    }
+    if (cur !== this.robotVisual.object) return null;
+    const mat = new THREE.Matrix4();
+    for (let i = chain.length - 1; i >= 0; i--) {
+      chain[i].updateMatrix();
+      mat.multiply(chain[i].matrix);
+    }
+    const pos = new THREE.Vector3(0.0245, 0, 0).applyMatrix4(mat);
+    const quat = new THREE.Quaternion().setFromRotationMatrix(mat);
+    const dir = new THREE.Vector3(1, 0, 0).applyQuaternion(quat).normalize();
+    const up = new THREE.Vector3(0, 0, 1).applyQuaternion(quat).normalize();
+    return {
+      pos: [pos.x, pos.y, pos.z],
+      dir: [dir.x, dir.y, dir.z],
+      up: [up.x, up.y, up.z],
+    };
+  }
+
+  public setParamPreview(state: ParamPreviewState | null): void {
+    const normalized: ParamPreviewState | null = state
+      ? {
+          ...state,
+          visionPreset: state.visionPreset ?? state.config.visionPreset,
+          visionPipeline: state.visionPipeline ?? state.config.visionPipeline,
+          sandboxWorkflow: state.sandboxWorkflow ?? state.config.sandboxWorkflow,
+        }
+      : null;
+    this.paramPreview = normalized;
+    this.sceneVisuals.setParamPreview(normalized);
+    this.refreshGhostStyleAndPulse();
+  }
+
+  private getGhostColorHex(): number {
+    const cfg = this.paramPreview?.config;
+    const sceneId = this.paramPreview?.sceneId ?? '';
+    const explicitDividerMm = cfg?.sandboxScene?.dividerHeightMm;
+    const hasExplicitDivider = explicitDividerMm !== undefined;
+    const wallTopM = hasExplicitDivider ? explicitDividerMm / 1000 : undefined;
+    const isBypass =
+      cfg?.pathMode === 'bypass' ||
+      Boolean(cfg?.sandboxBlocks?.some((b) => b.kind === 'via' && b.clearance === 'bypass'));
+    const hasDivider = hasExplicitDivider
+      ? explicitDividerMm > 0
+      : this.sceneVisuals.hasDividerWall() ||
+        Boolean(sceneId && /level3|level4|level5|template_pcb|pcb_/.test(sceneId)) ||
+        this.lastKeepoutBoxes.some((b) => b.name.includes('divider'));
+    const dyn = computeDynamicClearance(
+      cfg?.viaPointZ ?? 0.11,
+      cfg?.speedScale ?? 0.3,
+      cfg?.linearSpeedMps ?? 0.05,
+      wallTopM
+    );
+    if (hasDivider && !isBypass && !dyn.dynamicSafe) return 0xef4444;
+    if (sceneId.includes('level3') && !cfg?.keepoutActive) return 0xef4444;
+    if (cfg?.sandboxScene?.aoiColumnEnabled && !isBypass) return 0xef4444;
+    if ((cfg?.speedScale ?? 0.3) > 0.5 || (!isBypass && dyn.cornerSagMm >= 4)) return 0xf59e0b;
+    if (explicitDividerMm === 0 || isBypass) return 0xa6e3a1;
+    return 0x22d3ee;
+  }
+
+  private refreshGhostStyleAndPulse(): void {
+    const colorHex = this.getGhostColorHex();
+    if (this.ghostLine) {
+      const mat = this.ghostLine.material as THREE.LineBasicMaterial | THREE.LineDashedMaterial;
+      mat.color.setHex(colorHex);
+    }
+    if (this.ghostDot) {
+      const mat = this.ghostDot.material as THREE.MeshBasicMaterial;
+      mat.color.setHex(colorHex);
+      this.ghostDot.visible = this.ghostPoints.length >= 2 && !(this.paramPreview?.running);
+    }
+  }
+
+  private stepGhostPulse(dt: number): void {
+    if (!this.ghostDot || this.ghostPoints.length < 2 || this.paramPreview?.running) {
+      if (this.ghostDot) this.ghostDot.visible = false;
+      return;
+    }
+    this.ghostDot.visible = true;
+    if (this.ghostPathLen <= 1e-6) {
+      this.ghostDot.position.copy(this.ghostPoints[0]);
+      return;
+    }
+    const speedScale = this.paramPreview?.config.speedScale ?? 0.3;
+    const linearSpeedMps = this.paramPreview?.config.linearSpeedMps ?? 0.05;
+    const effMps = computeEffectiveLinearSpeedMps(linearSpeedMps, speedScale);
+    const pathLen = Math.max(0.12, this.ghostPathLen);
+    const speedMps = Math.max(0.04, effMps * 6);
+    this.ghostPulseT = (this.ghostPulseT + (dt * speedMps) / pathLen) % 1;
+
+    const targetDist = this.ghostPulseT * this.ghostPathLen;
+    let idx = 0;
+    while (idx < this.ghostCumDist.length - 2 && this.ghostCumDist[idx + 1] < targetDist) {
+      idx++;
+    }
+    const d0 = this.ghostCumDist[idx];
+    const d1 = this.ghostCumDist[idx + 1];
+    const segLen = d1 - d0;
+    const alpha = segLen > 1e-6 ? Math.min(1, Math.max(0, (targetDist - d0) / segLen)) : 0;
+    this.ghostDot.position.lerpVectors(this.ghostPoints[idx], this.ghostPoints[idx + 1], alpha);
+  }
+
+  public updateGhostTrajectory(
+    idealPoints: Array<[number, number, number]>,
+    dynamicPoints?: Array<[number, number, number]>
+  ): void {
     if (this.ghostLine) {
       this.rootGroup.remove(this.ghostLine);
       disposeTree(this.ghostLine);
       this.ghostLine = null;
     }
-    if (!points || points.length < 2) return;
-    const geom = new THREE.BufferGeometry().setFromPoints(
-      points.map((p) => new THREE.Vector3(p[0], p[1], p[2]))
+    if (this.idealRefLine) {
+      this.rootGroup.remove(this.idealRefLine);
+      disposeTree(this.idealRefLine);
+      this.idealRefLine = null;
+    }
+    if (this.ghostDot) {
+      this.rootGroup.remove(this.ghostDot);
+      disposeTree(this.ghostDot);
+      this.ghostDot = null;
+    }
+    this.ghostPoints = [];
+    this.ghostCumDist = [];
+    this.ghostPathLen = 0;
+    this.ghostPulseT = 0;
+
+    let hasDualDiff = false;
+    if (dynamicPoints && dynamicPoints.length >= 2 && idealPoints && idealPoints.length >= 2) {
+      let maxDz = 0;
+      if (dynamicPoints.length === idealPoints.length) {
+        for (let i = 0; i < idealPoints.length; i++) {
+          const dz = Math.abs(idealPoints[i][2] - dynamicPoints[i][2]);
+          if (dz > maxDz) maxDz = dz;
+        }
+      } else {
+        const len = Math.min(idealPoints.length, dynamicPoints.length);
+        for (let i = 0; i < len; i++) {
+          const ia = Math.round((i / Math.max(1, len - 1)) * (idealPoints.length - 1));
+          const ib = Math.round((i / Math.max(1, len - 1)) * (dynamicPoints.length - 1));
+          const dz = Math.abs(idealPoints[ia][2] - dynamicPoints[ib][2]);
+          if (dz > maxDz) maxDz = dz;
+        }
+      }
+      hasDualDiff = maxDz > 0.002;
+    }
+
+    const activePoints =
+      dynamicPoints && dynamicPoints.length >= 2 ? dynamicPoints : idealPoints;
+    if (!activePoints || activePoints.length < 2) return;
+
+    this.ghostPoints = activePoints.map((p) => new THREE.Vector3(p[0], p[1], p[2]));
+    this.ghostCumDist = [0];
+    let total = 0;
+    for (let i = 1; i < this.ghostPoints.length; i++) {
+      total += this.ghostPoints[i - 1].distanceTo(this.ghostPoints[i]);
+      this.ghostCumDist.push(total);
+    }
+    this.ghostPathLen = total;
+
+    if (hasDualDiff && idealPoints && idealPoints.length >= 2) {
+      const refVecs = idealPoints.map((p) => new THREE.Vector3(p[0], p[1], p[2]));
+      const refGeom = new THREE.BufferGeometry().setFromPoints(refVecs);
+      const refMat = new THREE.LineDashedMaterial({
+        color: 0xe0f2fe,
+        dashSize: 0.011,
+        gapSize: 0.007,
+        transparent: true,
+        opacity: 0.72,
+        depthWrite: false,
+      });
+      const refLine = new THREE.Line(refGeom, refMat);
+      refLine.computeLineDistances();
+      refLine.renderOrder = 4;
+      this.idealRefLine = refLine;
+      this.rootGroup.add(refLine);
+    }
+
+    const colorHex = this.getGhostColorHex();
+    const geom = new THREE.BufferGeometry().setFromPoints(this.ghostPoints);
+    if (hasDualDiff) {
+      const mat = new THREE.LineBasicMaterial({
+        color: colorHex,
+        transparent: true,
+        opacity: 0.92,
+        depthWrite: false,
+      });
+      const line = new THREE.Line(geom, mat);
+      line.renderOrder = 5;
+      this.ghostLine = line;
+      this.rootGroup.add(line);
+    } else {
+      const mat = new THREE.LineDashedMaterial({
+        color: colorHex,
+        dashSize: 0.012,
+        gapSize: 0.007,
+        transparent: true,
+        opacity: 0.85,
+        depthWrite: false,
+      });
+      const line = new THREE.Line(geom, mat);
+      line.computeLineDistances();
+      line.renderOrder = 5;
+      this.ghostLine = line;
+      this.rootGroup.add(line);
+    }
+
+    const dot = new THREE.Mesh(
+      new THREE.SphereGeometry(0.0055, 12, 12),
+      new THREE.MeshBasicMaterial({
+        color: colorHex,
+        transparent: true,
+        opacity: 0.95,
+        depthWrite: false,
+        toneMapped: false,
+      })
     );
-    const mat = new THREE.LineDashedMaterial({
-      color: 0x06b6d4,
-      dashSize: 0.012,
-      gapSize: 0.007,
-      transparent: true,
-      opacity: 0.85,
-      depthWrite: false,
-    });
-    const line = new THREE.Line(geom, mat);
-    line.computeLineDistances();
-    line.renderOrder = 5;
-    this.ghostLine = line;
-    this.rootGroup.add(line);
+    dot.position.copy(this.ghostPoints[0]);
+    dot.renderOrder = 6;
+    dot.visible = !(this.paramPreview?.running);
+    this.ghostDot = dot;
+    this.rootGroup.add(dot);
   }
 
-  public setKeepoutBoxes(boxes: KeepoutBox[], active: boolean): void {
+  public setKeepoutBoxes(boxes: KeepoutBox[], active: boolean, showInactiveGhost = false): void {
+    this.lastKeepoutBoxes = boxes;
     disposeTree(this.keepoutGroup);
     this.keepoutGroup.clear();
-    if (!active) return;
-    for (const b of boxes) {
-      const min = new THREE.Vector3(...b.min);
-      const max = new THREE.Vector3(...b.max);
-      const box = new THREE.Box3(min, max);
-      const helper = new THREE.Box3Helper(box, new THREE.Color(0xef4444));
-      this.keepoutGroup.add(helper);
-      const size = new THREE.Vector3().subVectors(max, min);
-      const center = new THREE.Vector3().addVectors(min, max).multiplyScalar(0.5);
-      const fill = new THREE.Mesh(
-        new THREE.BoxGeometry(size.x, size.y, size.z),
-        new THREE.MeshBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.08, depthWrite: false })
-      );
-      fill.position.copy(center);
-      this.keepoutGroup.add(fill);
+    if (active || showInactiveGhost) {
+      for (const b of boxes) {
+        const min = new THREE.Vector3(...b.min);
+        const max = new THREE.Vector3(...b.max);
+        const box = new THREE.Box3(min, max);
+        if (active) {
+          const helper = new THREE.Box3Helper(box, new THREE.Color(0xef4444));
+          this.keepoutGroup.add(helper);
+          const size = new THREE.Vector3().subVectors(max, min);
+          const center = new THREE.Vector3().addVectors(min, max).multiplyScalar(0.5);
+          const fill = new THREE.Mesh(
+            new THREE.BoxGeometry(size.x, size.y, size.z),
+            new THREE.MeshBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.1, depthWrite: false })
+          );
+          fill.position.copy(center);
+          this.keepoutGroup.add(fill);
+        } else if (showInactiveGhost) {
+          const helper = new THREE.Box3Helper(box, new THREE.Color(0xf59e0b));
+          const mat = helper.material as THREE.LineBasicMaterial;
+          mat.transparent = true;
+          mat.opacity = 0.32;
+          mat.depthWrite = false;
+          this.keepoutGroup.add(helper);
+        }
+      }
     }
+    this.refreshGhostStyleAndPulse();
   }
 
   // ---------------------------------------------------------------- policy camera
@@ -612,6 +1026,8 @@ export class Viewport3D {
     const prevEnv = this.scene.environment;
     const overlays: THREE.Object3D[] = [this.keepoutGroup, this.triad, this.grid, this.sky, this.sceneVisuals.root];
     if (this.ghostLine) overlays.push(this.ghostLine);
+    if (this.idealRefLine) overlays.push(this.idealRefLine);
+    if (this.ghostDot) overlays.push(this.ghostDot);
     if (this.robotVisual) overlays.push(this.robotVisual.object);
     const prevVisible = overlays.map((o) => o.visible);
     const rawVisible = this.raw.map((g) => g.mesh.visible);
@@ -675,6 +1091,7 @@ export class Viewport3D {
    * up by 4% so the cell sits clear of the bottom dock; the fit uses 70% of the canvas height.
    */
   public resetView(): void {
+    this.focusTween = null;
     // Cell bounds in MuJoCo coords: x [-0.12, 0.5], y [-0.25, 0.25], z [0, 0.5] (arm at ready pose)
     const centerMj = new THREE.Vector3(0.18, 0.0, 0.17);
     const radius = 0.46;
@@ -695,9 +1112,11 @@ export class Viewport3D {
     cancelAnimationFrame(this.rafId);
     this.resizeObserver.disconnect();
     this.controls.dispose();
+    this.callout.remove();
     for (const r of this.raw) if (r.displayMat !== r.pcamMat) r.displayMat.dispose();
     this.robotVisual?.dispose();
     this.robotVisual = null;
+    this.sceneVisuals.setWristCameraPoseGetter(null);
     this.sceneVisuals.dispose();
     disposeTree(this.scene);
     releaseCachedRobotGpu();

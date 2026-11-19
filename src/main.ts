@@ -7,36 +7,120 @@ import './styles/main.css';
 import type {
   BatchRunResult,
   BundleFile,
+  CustomSandboxAssetV1,
   EpisodeRunResult,
   JobRunConfig,
+  LevelControls,
   LevelSpec,
+  LoadoutSlotId,
+  SandboxBlock,
+  SandboxSceneSpec,
+  SandboxTemplateId,
   SandboxTemplateSpec,
   SimAdapter,
   SimSnapshot,
 } from './adapters/types.ts';
 import { StaticWasmAdapter } from './adapters/StaticWasmAdapter.ts';
 import { ArmdLiveAdapter } from './adapters/ArmdLiveAdapter.ts';
-import { LEVELS, SANDBOX_TEMPLATES, computeFeasibilityAndBom, evaluateLevelPass } from './engine/levels.ts';
-import { buildDeployProfileJson, createJobBundleZip } from './exporter/zipExporter.ts';
+import {
+  BridgeRpcError,
+  SANDBOX_BRIDGE_PROTOCOL,
+  installSandboxBridge,
+  type InstalledSandboxBridge,
+  type SandboxArtifactExport,
+  type SandboxStateSnapshot,
+} from './adapters/sandboxBridge.ts';
+import {
+  PageBridgeTargetError,
+  buildLocalLaunchFallbackUrl,
+  type PageBridgeStatus,
+} from './adapters/pageBridgeClient.ts';
+import {
+  LEVELS,
+  SANDBOX_TEMPLATES,
+  computeFeasibilityAndBom,
+  evaluateLevelPass,
+  getTemplate,
+  inferFaultSlots,
+  resolveVisionPipeline,
+} from './engine/levels.ts';
+import {
+  blocksToJobConfigPatch,
+  computeSandboxDynamicTrajectory,
+  computeSandboxGhostTrajectory,
+  defaultBlocksForTemplate,
+  defaultSandboxSceneForTemplate,
+  getSandboxBlockLabel,
+  getTemplateSandboxCapabilities,
+  isSandboxTemplateId,
+  normalizeSandboxSceneForTemplate,
+  patchSceneWorldXmlAndKeepouts,
+  syncBlocksFromSlotPatch,
+  validateSandboxPatch,
+  type SandboxBaseControlPoints,
+} from './engine/sandboxSpec.ts';
+import { ensureFailureVisual } from './engine/failureCatalog.ts';
+import {
+  buildDeployProfileJson,
+  createJobBundleZip,
+  generateSandboxPythonScript,
+} from './exporter/zipExporter.ts';
 import { recordFunnelEvent } from './telemetry/funnel.ts';
 import { getLang, onLangChange, pick, t } from './i18n/index.ts';
 import { Viewport3D, type KeepoutBox } from './ui/Viewport3D.ts';
 import { Header, type AppMode } from './ui/Header.ts';
-import { ALL_CONTROLS, buildControls } from './ui/Controls.ts';
+import { ALL_CONTROLS, buildSlotControls } from './ui/Controls.ts';
+import { LoadoutDeck, SLOT_IDS, slotTitle } from './ui/LoadoutDeck.ts';
+import { visionBadge } from './ui/VisionPanel.ts';
+import { buildSandboxWorkbench, type SandboxWorkbenchTab } from './ui/SandboxWorkbench.ts';
 import { DiagnosticBanner } from './ui/DiagnosticBanner.ts';
 import { BomModal } from './ui/BomModal.ts';
 import { PolicyPip } from './ui/PolicyPip.ts';
 import { ArmdOverlay } from './ui/ArmdOverlay.ts';
+import { openCustomAssetImportModal, openRealArmWizardModal } from './ui/RealArmWizardModal.ts';
 import { el, fmt } from './ui/dom.ts';
+import {
+  SCENE_PREVIEWS,
+  computePreviewDynamicTrajectory,
+  computePreviewGhostTrajectory,
+  getScenePreviewSnapshot,
+} from './engine/scenePreviews.ts';
 
 type Spec = LevelSpec | SandboxTemplateSpec;
 
-const GHOST_KEYS: Array<keyof JobRunConfig> = ['viaPointZ', 'linearSpeedMps', 'speedScale', 'keepoutActive'];
+const GHOST_KEYS: Array<keyof JobRunConfig> = [
+  'viaPointZ',
+  'linearSpeedMps',
+  'speedScale',
+  'keepoutActive',
+  'collisionGuard',
+  'dwellS',
+  'ngSorting',
+  'sandboxWorkflow',
+  'sandboxScene',
+  'sandboxBlocks',
+  'pathMode',
+];
 const PROGRESS_KEY = 'cyclops_progress';
 const BATCH_RUNS = 10;
+const BUNDLE_ASSET_VERSION = '6';
 
 function isLevel(s: Spec): s is LevelSpec {
   return 'index' in s;
+}
+
+function getSandboxBasePoints(templateId: SandboxTemplateId): SandboxBaseControlPoints {
+  switch (templateId) {
+    case 'template_coffee':
+      return { pick: [0.27, -0.1, 0.052], place: [0.255, -0.14, 0.05], ng: [0.16, 0.14, 0.055] };
+    case 'template_screwdriver':
+      return { pick: [0.23, -0.025, 0.022], place: [0.27, 0.025, 0.022], ng: [0.16, 0.14, 0.03] };
+    case 'template_so101_pick':
+      return { pick: [0.22, -0.068, 0.015], place: [0.22, 0.08, 0.045], ng: [0.16, 0.14, 0.045] };
+    case 'template_pcb':
+    default:
+      return { pick: [0.23, -0.14, 0.018], place: [0.26, 0.14, 0.03], ng: [0.16, 0.14, 0.03] };
+  }
 }
 
 function loadProgress(): Set<string> {
@@ -49,10 +133,32 @@ function loadProgress(): Set<string> {
 
 class App {
   private readonly isArmd = new URLSearchParams(window.location.search).get('mode') === 'armd';
+  private readonly initialSandboxTemplate: SandboxTemplateId | null = (() => {
+    const params = new URLSearchParams(window.location.search);
+    const tpl = params.get('template');
+    const validTpl = tpl && isSandboxTemplateId(tpl) ? tpl : null;
+    const sandboxFlag =
+      params.get('sandbox') === '1' ||
+      params.get('sandbox') === 'true' ||
+      params.get('mode') === 'sandbox';
+    if (validTpl) return validTpl;
+    if (sandboxFlag) return SANDBOX_TEMPLATES[0].id as SandboxTemplateId;
+    return null;
+  })();
   private readonly baseUrl = new URL('./', window.location.href).href;
   private adapter: SimAdapter;
   private runPromise: Promise<void> | null = null;
   private adapterUsed = false;
+  /** WASM mode: single cached adapter.init() (cleared on failure so a later load can retry). */
+  private adapterInitPromise: Promise<void> | null = null;
+  /** WASM mode: serialized background hydration (bundle fetch + MuJoCo load) behind the instant preview. */
+  private engineQueue: Promise<void> = Promise.resolve();
+  /** Resolves when the current scene's engine hydration settles (success or failure). */
+  private engineReadyPromise: Promise<void> = Promise.resolve();
+  private engineReady = false;
+  private previewToolIds: string[] = [];
+  /** Set by stop()/reset() to cancel a run that is still waiting for engine warmup. */
+  private warmupAbort = false;
 
   private readonly header: Header;
   private viewport!: Viewport3D;
@@ -65,20 +171,25 @@ class App {
   private readonly missionSlot: HTMLElement;
   private readonly statusSlot: HTMLElement;
   private readonly resultSlot: HTMLElement;
+  private readonly hudLeft: HTMLElement;
   private readonly dockBar: HTMLElement;
-  private readonly paramsPopover: HTMLElement;
-  private readonly paramsTitle: HTMLElement;
-  private readonly paramsCloseBtn: HTMLButtonElement;
-  private readonly paramsBody: HTMLElement;
+  private readonly deck: LoadoutDeck;
+  private readonly slotPopover: HTMLElement;
+  private readonly slotTitleEl: HTMLElement;
+  private readonly slotCloseBtn: HTMLButtonElement;
+  private readonly slotBody: HTMLElement;
 
   private mode: AppMode = 'campaign';
   private spec: Spec = LEVELS[0];
   private config: JobRunConfig = { ...LEVELS[0].initialConfig, programId: LEVELS[0].id };
   private bundle: BundleFile | null = null;
+  private baseKeepoutBoxes: KeepoutBox[] = [];
   private keepoutBoxes: KeepoutBox[] = [];
   private result: EpisodeRunResult | null = null;
   private batch: BatchRunResult | null = null;
   private batchProgress = 0;
+  private batchTotalRuns = BATCH_RUNS;
+  private batchNgSampledCount = 0;
   private running = false;
   private loading = true;
   private loadError: string | null = null;
@@ -88,18 +199,47 @@ class App {
   private lastSnap: SimSnapshot | null = null;
   private passed = loadProgress();
   private commitTimer = 0;
-  /** Params popover state survives every renderDock(). */
-  private paramsOpen = false;
-  private paramsKey = '';
-  /** A pointer is held inside the popover (slider drag): defer control rebuilds until release. */
-  private paramsPointerDown = false;
-  private paramsDirty = false;
+  /** Open loadout slot drawer; survives every renderDock(). */
+  private openSlot: LoadoutSlotId | null = null;
+  private slotKey = '';
+  private slotContextKey = '';
+  /** A pointer is held inside the drawer (slider drag): defer control rebuilds until release. */
+  private slotPointerDown = false;
+  private slotDirty = false;
   private missionCollapsed = window.matchMedia('(max-width: 767px), (max-height: 500px)').matches;
+
+  // Sandbox workbench session state
+  private sandboxScene: SandboxSceneSpec = defaultSandboxSceneForTemplate('template_pcb');
+  private sandboxBlocks: SandboxBlock[] = defaultBlocksForTemplate('template_pcb');
+  private sandboxTab: SandboxWorkbenchTab = 'blocks';
+  private sandboxExpandedBlockId: string | null = null;
+  private sandboxActiveBlockIndex: number | null = null;
+  private sandboxFailedBlockId: string | null = null;
+  private sandboxFailedBlockIndex: number | null = null;
+  private customSandboxAsset: CustomSandboxAssetV1 | null = null;
+  private sandboxPassedKey: string | null = null;
+  private bridgeHandle: InstalledSandboxBridge | null = null;
+  private bridgeReadyEmitted = false;
+  private pageBridgeStatus: PageBridgeStatus = {
+    state: 'disconnected',
+    endpoint: null,
+    sessionId: null,
+    error: null,
+  };
+  private bridgePopoverOpen = false;
+  private bridgeDraftCode = '';
+  private bridgeInlineError: string | null = null;
+  private lastAttemptedBridgeTarget: string | null = null;
+  private bridgeStatusUnsub: (() => void) | null = null;
 
   constructor(root: HTMLElement) {
     this.adapter = this.isArmd ? new ArmdLiveAdapter() : new StaticWasmAdapter();
 
     this.header = new Header(this.isArmd, (m) => void this.setMode(m), () => this.viewport?.resetView());
+    if (this.initialSandboxTemplate) {
+      this.mode = 'sandbox';
+      this.header.setMode('sandbox');
+    }
     this.stage = el('div', { class: 'viewport-wrap' });
     this.bom = new BomModal(() => this.exportZip());
 
@@ -111,7 +251,7 @@ class App {
     this.missionSlot = el('div', { class: 'hud-slot' });
     this.statusSlot = el('div', { class: 'hud-slot' });
     this.resultSlot = el('div', { class: 'hud-slot' });
-    const leftCol = el('div', { class: 'hud-left' }, [
+    this.hudLeft = el('div', { class: 'hud-left' }, [
       this.missionSlot,
       this.armd ? this.armd.root : null,
       this.statusSlot,
@@ -119,47 +259,51 @@ class App {
       this.resultSlot,
     ]);
 
-    // Params popover: built once; only its body is rebuilt, and never mid-drag.
-    this.paramsTitle = el('h3', { class: 'popover-title', id: 'params-popover-title' });
-    this.paramsCloseBtn = el('button', { type: 'button', class: 'icon-btn', 'data-testid': 'params-close-btn' }, ['✕']);
-    this.paramsCloseBtn.addEventListener('click', () => this.setParamsOpen(false, true));
-    this.paramsBody = el('div', { class: 'popover-body' });
-    this.paramsPopover = el('section', {
-      class: 'glass-card params-popover',
-      id: 'params-popover',
-      'data-testid': 'params-popover',
+    // Slot drawer: built once; only its body is rebuilt, and never mid-drag.
+    this.slotTitleEl = el('h3', { class: 'popover-title', id: 'slot-popover-title' });
+    this.slotCloseBtn = el('button', { type: 'button', class: 'icon-btn', 'data-testid': 'slot-close-btn' }, ['✕']);
+    this.slotCloseBtn.addEventListener('click', () => this.setSlotOpen(null, true));
+    this.slotBody = el('div', { class: 'popover-body' });
+    this.slotPopover = el('section', {
+      class: 'glass-card slot-popover',
+      id: 'slot-popover',
+      'data-testid': 'slot-popover',
       role: 'dialog',
-      'aria-labelledby': 'params-popover-title',
+      'aria-labelledby': 'slot-popover-title',
       hidden: '',
-    }, [el('div', { class: 'popover-head' }, [this.paramsTitle, this.paramsCloseBtn]), this.paramsBody]);
-    this.paramsPopover.addEventListener('pointerdown', () => {
-      this.paramsPointerDown = true;
+    }, [el('div', { class: 'popover-head' }, [this.slotTitleEl, this.slotCloseBtn]), this.slotBody]);
+    this.slotPopover.addEventListener('pointerdown', () => {
+      this.slotPointerDown = true;
     });
     const release = () => {
-      if (!this.paramsPointerDown) return;
-      this.paramsPointerDown = false;
-      if (this.paramsDirty) window.setTimeout(() => this.renderParams(), 0);
+      if (!this.slotPointerDown) return;
+      this.slotPointerDown = false;
+      if (this.slotDirty) window.setTimeout(() => this.renderSlot(), 0);
     };
     window.addEventListener('pointerup', release);
     window.addEventListener('pointercancel', release);
 
+    this.deck = new LoadoutDeck((slot) => this.setSlotOpen(this.openSlot === slot ? null : slot, false, true));
+
     const pipWrap = el('div', { class: 'pip-anchor' }, [this.pip.root]);
-    this.dockBar = el('nav', { class: 'glass-dock dock-bar' });
+    this.dockBar = el('nav', { class: 'dock-bar' });
     this.hudLayer = el('div', { class: 'hud-layer' }, [
       this.header.root,
-      el('div', { class: 'hud-mid' }, [leftCol, pipWrap, this.paramsPopover]),
-      el('div', { class: 'hud-bottom' }, [this.dockBar]),
+      el('div', { class: 'hud-mid' }, [this.hudLeft, pipWrap, this.slotPopover]),
+      el('div', { class: 'hud-bottom' }, [
+        el('div', { class: 'glass-dock bottom-cluster' }, [this.deck.root, el('span', { class: 'dock-divider', 'aria-hidden': 'true' }), this.dockBar]),
+      ]),
     ]);
 
-    // Close the popover on a press on the 3D canvas (orbit drags start there) or Escape.
+    // Close the drawer on a press on the 3D canvas (orbit drags start there) or Escape.
     this.stage.addEventListener('pointerdown', () => {
-      if (this.paramsOpen) this.setParamsOpen(false, false);
+      if (this.openSlot) this.setSlotOpen(null, false);
     });
     document.addEventListener('keydown', (e) => {
-      if (e.key !== 'Escape' || !this.paramsOpen || this.bom.isOpen()) return;
+      if (e.key !== 'Escape' || !this.openSlot || this.bom.isOpen()) return;
       if (this.armd && !this.armd.confirmRoot.hidden) return;
       e.preventDefault();
-      this.setParamsOpen(false, true);
+      this.setSlotOpen(null, true);
     });
 
     root.replaceChildren(this.stage, this.hudLayer, this.bom.root, ...(this.armd ? [this.armd.confirmRoot] : []));
@@ -168,10 +312,13 @@ class App {
       this.header.render();
       this.pip.renderText();
       this.diag.render();
+      this.viewport?.refreshFailureCalloutLang();
       this.armd?.render();
       if (this.bom.isOpen()) this.bom.render();
       this.renderHud();
       this.renderDock();
+      this.pushParamPreview();
+      this.refreshKeepouts();
       document.title = `reBot Cyclops · ${t('brandSubtitle')}`;
     });
     document.documentElement.lang = getLang() === 'zh' ? 'zh-CN' : 'en';
@@ -179,22 +326,365 @@ class App {
   }
 
   async start(): Promise<void> {
+    this.installBridge();
+    const autoSandbox =
+      !this.initialSandboxTemplate &&
+      (this.pageBridgeStatus.state === 'connecting' ||
+        this.pageBridgeStatus.state === 'connected' ||
+        (this.pageBridgeStatus.state === 'error' &&
+          Boolean(
+            this.lastAttemptedBridgeTarget &&
+              buildLocalLaunchFallbackUrl(this.lastAttemptedBridgeTarget, window.location.href)
+          )));
+    if (autoSandbox) {
+      this.mode = 'sandbox';
+      this.header.setMode('sandbox');
+    }
     this.viewport = new Viewport3D(this.stage);
     this.viewport.setBaseUrl(this.baseUrl);
     this.viewport.onPolicyFrame((f) => this.pip.paintFrame(f));
     this.renderHud();
     this.renderDock();
     recordFunnelEvent(this.isArmd ? 'armd_mode_connect' : 'landing_view');
+    const sandboxTplId = this.initialSandboxTemplate ?? (autoSandbox ? 'template_pcb' : null);
+    const initialSpec: Spec = sandboxTplId
+      ? (SANDBOX_TEMPLATES.find((tpl) => tpl.id === sandboxTplId) ??
+        SANDBOX_TEMPLATES[0])
+      : LEVELS[0];
+    if (!this.isArmd) {
+      // WASM: render the level preview on frame 1; MuJoCo init + bundle load hydrate in the background
+      void this.ensureAdapterInit().catch(() => {});
+      await this.loadSpec(initialSpec);
+      return;
+    }
     try {
       await this.adapter.init(this.baseUrl);
     } catch (err) {
       this.loadError = `${t('engineInitFailed')}: ${(err as Error)?.message ?? err}`;
       this.renderDock();
+      this.markBridgeReady();
       return;
     }
     this.bindAdapter();
     if (this.armd && this.adapter instanceof ArmdLiveAdapter) await this.armd.attach(this.adapter);
-    await this.loadSpec(LEVELS[0]);
+    await this.loadSpec(initialSpec);
+  }
+
+  private getSandboxStateSnapshot(): SandboxStateSnapshot {
+    const templateId: SandboxTemplateId = isSandboxTemplateId(this.spec.id)
+      ? this.spec.id
+      : 'template_pcb';
+    return {
+      mode: this.mode,
+      templateId,
+      scene: { ...this.sandboxScene },
+      blocks: this.sandboxBlocks.map((b) => ({ ...b })),
+      config: {
+        ...this.config,
+        ...(this.config.visionPipeline
+          ? { visionPipeline: { ...this.config.visionPipeline } }
+          : {}),
+        ...(this.config.sandboxScene ? { sandboxScene: { ...this.config.sandboxScene } } : {}),
+        ...(this.config.sandboxBlocks
+          ? { sandboxBlocks: this.config.sandboxBlocks.map((b) => ({ ...b })) }
+          : {}),
+      },
+      lastResult: this.result,
+      capabilities: getTemplateSandboxCapabilities(templateId),
+    };
+  }
+
+  private exportSandboxArtifact(): SandboxArtifactExport {
+    const templateId: SandboxTemplateId = isSandboxTemplateId(this.spec.id)
+      ? this.spec.id
+      : 'template_pcb';
+    const tplSpec = SANDBOX_TEMPLATES.find((tpl) => tpl.id === templateId) ?? this.spec;
+    return {
+      protocol: SANDBOX_BRIDGE_PROTOCOL,
+      templateId,
+      deployProfile: buildDeployProfileJson(
+        this.config,
+        tplSpec,
+        this.result ?? undefined,
+        this.bundle ?? undefined
+      ),
+      pythonScript: generateSandboxPythonScript(templateId, this.config),
+      scene: { ...this.sandboxScene },
+      blocks: this.sandboxBlocks.map((b) => ({ ...b })),
+    };
+  }
+
+  private formatPageBridgeError(code: string | null | undefined, fallback: string): string {
+    switch (code) {
+      case 'NON_LOOPBACK_HOST':
+        return t('sandbox.bridge.errorNonLoopback');
+      case 'INVALID_PORT':
+        return t('sandbox.bridge.errorInvalidPort');
+      case 'EMPTY_TOKEN':
+        return t('sandbox.bridge.errorEmptyToken');
+      case 'UNSUPPORTED_SCHEME':
+        return t('sandbox.bridge.errorUnsupportedScheme');
+      case 'INVALID_TARGET':
+        return t('sandbox.bridge.errorInvalidTarget');
+      default:
+        return fallback;
+    }
+  }
+
+  private markBridgeReady(): void {
+    if (this.bridgeReadyEmitted) return;
+    this.bridgeReadyEmitted = true;
+    this.bridgeHandle?.emitEvent('ready', this.getSandboxStateSnapshot());
+  }
+
+  private installBridge(): void {
+    if (this.bridgeHandle) return;
+    this.bridgeHandle = installSandboxBridge({
+      getState: () => this.getSandboxStateSnapshot(),
+      applyPatch: async (rawPatch: unknown) => {
+        if (this.running || this.loading) {
+          return {
+            ok: false,
+            error: {
+              code: 'BUSY',
+              message: 'Cannot applyPatch while simulation is running or loading.',
+            },
+          };
+        }
+        const currentTid: SandboxTemplateId = isSandboxTemplateId(this.spec.id)
+          ? this.spec.id
+          : 'template_pcb';
+        const validation = validateSandboxPatch(rawPatch, currentTid);
+        if (!validation.ok) {
+          return {
+            ok: false,
+            error: { code: validation.code, message: validation.error },
+          };
+        }
+        const p = validation.patch;
+        const targetTid: SandboxTemplateId = p.templateId ?? currentTid;
+
+        const prev = {
+          mode: this.mode,
+          spec: this.spec,
+          config: {
+            ...this.config,
+            ...(this.config.visionPipeline
+              ? { visionPipeline: { ...this.config.visionPipeline } }
+              : {}),
+            ...(this.config.sandboxScene ? { sandboxScene: { ...this.config.sandboxScene } } : {}),
+            ...(this.config.sandboxBlocks
+              ? { sandboxBlocks: this.config.sandboxBlocks.map((b) => ({ ...b })) }
+              : {}),
+          },
+          sandboxScene: { ...this.sandboxScene },
+          sandboxBlocks: this.sandboxBlocks.map((b) => ({ ...b })),
+          sandboxExpandedBlockId: this.sandboxExpandedBlockId,
+          sandboxFailedBlockId: this.sandboxFailedBlockId,
+          sandboxFailedBlockIndex: this.sandboxFailedBlockIndex,
+          baseKeepoutBoxes: this.baseKeepoutBoxes.map((b) => ({
+            name: b.name,
+            min: [...b.min] as [number, number, number],
+            max: [...b.max] as [number, number, number],
+          })),
+          keepoutBoxes: this.keepoutBoxes.map((b) => ({
+            name: b.name,
+            min: [...b.min] as [number, number, number],
+            max: [...b.max] as [number, number, number],
+          })),
+          loadError: this.loadError,
+        };
+
+        try {
+          if (this.mode !== 'sandbox' || this.spec.id !== targetTid) {
+            this.mode = 'sandbox';
+            this.header.setMode('sandbox');
+            const targetSpec =
+              SANDBOX_TEMPLATES.find((tpl) => tpl.id === targetTid) ?? SANDBOX_TEMPLATES[0];
+            await this.loadSpec(targetSpec);
+          }
+
+          if (this.warmingUp()) {
+            await this.engineReadyPromise;
+          }
+          if (this.loadError) {
+            throw new Error(this.loadError);
+          }
+
+          const nextScene = normalizeSandboxSceneForTemplate(targetTid, {
+            ...this.sandboxScene,
+            ...(p.scene ?? {}),
+          });
+          let nextBlocks = p.blocks
+            ? p.blocks.map((b) => ({ ...b }))
+            : this.sandboxBlocks.map((b) => ({ ...b }));
+
+          if (p.viaPointZ !== undefined) {
+            nextBlocks = syncBlocksFromSlotPatch(targetTid, nextBlocks, 'motion', {
+              viaPointZ: p.viaPointZ,
+            });
+          }
+          if (p.dwellS !== undefined) {
+            nextBlocks = syncBlocksFromSlotPatch(targetTid, nextBlocks, 'motion', {
+              dwellS: p.dwellS,
+            });
+          }
+          if (p.ngSorting !== undefined) {
+            nextBlocks = syncBlocksFromSlotPatch(targetTid, nextBlocks, 'safety', {
+              ngSorting: p.ngSorting,
+            });
+          }
+          const pExt = p as Partial<JobRunConfig>;
+          if (pExt.visionPreset !== undefined || pExt.visionPipeline !== undefined) {
+            nextBlocks = syncBlocksFromSlotPatch(targetTid, nextBlocks, 'vision', {
+              ...(pExt.visionPreset !== undefined ? { visionPreset: pExt.visionPreset } : {}),
+              ...(pExt.visionPipeline !== undefined ? { visionPipeline: pExt.visionPipeline } : {}),
+            });
+          }
+
+          this.sandboxScene = nextScene;
+          this.sandboxBlocks = nextBlocks;
+          if (
+            this.sandboxExpandedBlockId &&
+            !nextBlocks.some((b) => b.id === this.sandboxExpandedBlockId)
+          ) {
+            this.sandboxExpandedBlockId = nextBlocks[0]?.id ?? null;
+          }
+          this.sandboxFailedBlockId = null;
+          this.sandboxFailedBlockIndex = null;
+
+          const derived = blocksToJobConfigPatch(targetTid, nextBlocks, nextScene);
+          const nextConfig: JobRunConfig = {
+            ...this.config,
+            ...derived,
+            programId: targetTid,
+          };
+          if (p.toolId !== undefined) nextConfig.toolId = p.toolId;
+          if (p.speedScale !== undefined) nextConfig.speedScale = p.speedScale;
+          if (p.linearSpeedMps !== undefined) nextConfig.linearSpeedMps = p.linearSpeedMps;
+          if (p.viaPointZ !== undefined) nextConfig.viaPointZ = p.viaPointZ;
+          if (p.dwellS !== undefined) nextConfig.dwellS = p.dwellS;
+          if (p.ngSorting !== undefined) nextConfig.ngSorting = p.ngSorting;
+          if (p.keepoutActive !== undefined) nextConfig.keepoutActive = p.keepoutActive;
+          if (p.collisionGuard !== undefined) nextConfig.collisionGuard = p.collisionGuard;
+
+          this.config = nextConfig;
+          this.updatePipVisibility();
+          this.recomputeSandboxKeepouts();
+          if (p.toolId !== undefined) this.pushViewportContext();
+          this.pushParamPreview();
+          this.refreshKeepouts();
+          this.updateGhostPreview(SCENE_PREVIEWS[targetTid]?.sceneId ?? targetTid);
+          this.invalidateResult();
+          this.viewport.showFailureFocus(null);
+          this.renderDock();
+
+          await this.syncConfig(Object.keys(nextConfig) as Array<keyof JobRunConfig>);
+          this.renderDock();
+
+          const snapshot = this.getSandboxStateSnapshot();
+          this.bridgeHandle?.emitEvent('stateChanged', snapshot);
+          return { ok: true, state: snapshot };
+        } catch (err) {
+          const specChanged = this.spec.id !== prev.spec.id;
+          this.mode = prev.mode;
+          this.header.setMode(prev.mode);
+          this.spec = prev.spec;
+          this.config = prev.config;
+          this.updatePipVisibility();
+          this.sandboxScene = prev.sandboxScene;
+          this.sandboxBlocks = prev.sandboxBlocks;
+          this.sandboxExpandedBlockId = prev.sandboxExpandedBlockId;
+          this.sandboxFailedBlockId = prev.sandboxFailedBlockId;
+          this.sandboxFailedBlockIndex = prev.sandboxFailedBlockIndex;
+          this.baseKeepoutBoxes = prev.baseKeepoutBoxes;
+          this.keepoutBoxes = prev.keepoutBoxes;
+          this.loadError = prev.loadError;
+          this.hudLeft.classList.toggle('is-sandbox', !isLevel(prev.spec));
+          this.pushViewportContext();
+          this.pushParamPreview();
+          this.refreshKeepouts();
+          this.updateGhostPreview(SCENE_PREVIEWS[prev.spec.id]?.sceneId ?? prev.spec.id);
+          this.renderMission();
+          this.renderDock();
+          if (specChanged) {
+            void this.loadSpec(prev.spec);
+          }
+          const message = err instanceof Error ? err.message : String(err);
+          return { ok: false, error: { code: 'PATCH_FAILED', message } };
+        }
+      },
+      runTest: async (seed?: number) => {
+        if (this.running || this.loading || !this.lastSnap || this.loadError) {
+          throw new BridgeRpcError('BUSY', 'Simulation is busy or not ready.');
+        }
+        const res = await this.runCycle(seed ?? 42);
+        return res ?? this.errorResult(new Error('RUN_ABORTED'));
+      },
+      runBatch: async (count?: number) => {
+        if (this.running || this.loading || !this.lastSnap || this.loadError) {
+          throw new BridgeRpcError('BUSY', 'Simulation is busy or not ready.');
+        }
+        if (
+          count !== undefined &&
+          (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count > 50)
+        ) {
+          throw new BridgeRpcError('INVALID_PARAMS', 'runBatch count must be an integer between 1 and 50.');
+        }
+        await this.runBatch(count ?? BATCH_RUNS);
+        if (!this.batch) {
+          throw new Error(this.result?.message ?? 'Batch run did not complete.');
+        }
+        return this.batch;
+      },
+      reset: async (seed?: number) => {
+        await this.reset(seed ?? 42);
+        const snap = this.getSandboxStateSnapshot();
+        this.bridgeHandle?.emitEvent('reset', snap);
+        return snap;
+      },
+      exportArtifact: () => this.exportSandboxArtifact(),
+    });
+    this.bridgeStatusUnsub?.();
+    this.bridgeStatusUnsub = this.bridgeHandle.onPageBridgeStatusChange((status) => {
+      this.pageBridgeStatus = status;
+      if (status.state === 'connected') {
+        this.bridgeInlineError = null;
+        this.bridgeDraftCode = '';
+        this.lastAttemptedBridgeTarget = null;
+      } else if (status.state === 'error' && status.error) {
+        this.bridgeInlineError = this.formatPageBridgeError(
+          status.error.code,
+          status.error.message
+        );
+      }
+      if (!isLevel(this.spec) && this.viewport) {
+        this.renderMission();
+      }
+    });
+    if (this.bridgeHandle.initialHashTarget && this.pageBridgeStatus.state !== 'connected') {
+      this.lastAttemptedBridgeTarget = this.bridgeHandle.initialHashTarget;
+    }
+  }
+
+  /** WASM mode: lazily starts adapter.init() once; on failure records loadError and allows a retry. */
+  private ensureAdapterInit(): Promise<void> {
+    if (!this.adapterInitPromise) {
+      const adapter = this.adapter;
+      const p = adapter.init(this.baseUrl).then(
+        () => {
+          if (adapter === this.adapter) this.bindAdapter();
+        },
+        (err: unknown) => {
+          if (this.adapterInitPromise === p) this.adapterInitPromise = null;
+          this.loadError = `${t('engineInitFailed')}: ${(err as Error)?.message ?? err}`;
+          this.renderDock();
+          throw err;
+        }
+      );
+      this.adapterInitPromise = p;
+    }
+    return this.adapterInitPromise;
   }
 
   // ------------------------------------------------------------------ loading
@@ -250,18 +740,56 @@ class App {
     if (this.running) await this.stop();
     if (this.runPromise) await this.runPromise.catch(() => {});
     this.spec = spec;
-    this.config = { ...spec.initialConfig, programId: spec.id };
+    this.sandboxActiveBlockIndex = null;
+    this.sandboxFailedBlockId = null;
+    this.sandboxFailedBlockIndex = null;
+    this.customSandboxAsset = null;
+    this.sandboxPassedKey = null;
+    if (!isLevel(spec)) {
+      const tplId: SandboxTemplateId = isSandboxTemplateId(spec.id) ? spec.id : 'template_pcb';
+      this.sandboxScene = defaultSandboxSceneForTemplate(tplId);
+      this.sandboxBlocks = defaultBlocksForTemplate(tplId);
+      this.sandboxExpandedBlockId =
+        this.sandboxBlocks.find((b) => b.kind === 'via' || b.kind === 'detect')?.id ??
+        this.sandboxBlocks[0]?.id ??
+        null;
+      const patch = blocksToJobConfigPatch(tplId, this.sandboxBlocks, this.sandboxScene);
+      this.config = { ...spec.initialConfig, ...patch, programId: spec.id };
+    } else {
+      this.config = { ...spec.initialConfig, programId: spec.id };
+    }
+    this.hudLeft.classList.toggle('is-sandbox', !isLevel(spec));
     this.result = null;
     this.batch = null;
     this.batchProgress = 0;
+    this.batchTotalRuns = BATCH_RUNS;
+    this.batchNgSampledCount = 0;
     this.loading = true;
     this.loadError = null;
-    this.pip.setVisible(spec.id === 'level5_policy');
+    this.updatePipVisibility();
     this.diag.show(null, spec.id);
+    this.viewport?.showFailureFocus(null);
+    // Desktop: open the level's primary slot; phones keep the drawer collapsed over the 3D scene.
+    const auto = isLevel(spec) ? spec.autoOpenSlot : undefined;
+    const nextSlot = auto && window.innerWidth >= 768 && this.unlockedSlots().has(auto) ? auto : null;
+    if (nextSlot && nextSlot === this.openSlot) {
+      this.slotPointerDown = false;
+      this.slotKey = '';
+      this.renderSlot(true);
+    } else {
+      this.setSlotOpen(nextSlot, false);
+    }
     this.renderDock();
 
+    if (!this.isArmd) {
+      await this.loadSpecWasm(spec, token);
+      return;
+    }
     try {
-      const absBundleUrl = new URL(spec.bundlePath, this.baseUrl).href;
+      const absBundleUrl = new URL(
+        spec.bundlePath + (spec.bundlePath.includes('?') ? '' : `?v=${BUNDLE_ASSET_VERSION}`),
+        this.baseUrl
+      ).href;
       const bundle: BundleFile = await fetch(absBundleUrl).then((r) => {
         if (!r.ok) throw new Error(`Failed to load bundle: ${r.statusText}`);
         return r.json();
@@ -274,14 +802,16 @@ class App {
       await this.adapter.loadBundle(bundle, 42);
       if (token !== this.loadToken) return;
       this.bundle = bundle;
-      this.keepoutBoxes = this.extractKeepouts(bundle);
+      this.baseKeepoutBoxes = this.extractKeepouts(bundle);
+      this.recomputeSandboxKeepouts();
 
       const metas = await this.adapter.getGeomMetas();
       this.pushViewportContext();
       this.viewport.rebuildScene(metas);
       await this.adapter.setConfig(this.config);
       this.applySnapshot(await this.adapter.getSnapshot());
-      this.viewport.setKeepoutBoxes(this.keepoutBoxes, this.config.keepoutActive);
+      this.refreshKeepouts();
+      this.pushParamPreview();
       await this.refreshGhost();
 
       if (this.adapter.setCameraFrameProvider) {
@@ -295,7 +825,146 @@ class App {
     } finally {
       if (token === this.loadToken) {
         this.loading = false;
+        this.engineReady = true;
         this.renderDock();
+        this.pushParamPreview();
+        this.refreshKeepouts();
+        this.markBridgeReady();
+      }
+    }
+  }
+
+  /**
+   * WASM load: with a baked preview the full workbench renders immediately and the bundle fetch +
+   * MuJoCo hydration run on engineQueue; without one (SO-ARM101) the load waits for the engine.
+   */
+  private async loadSpecWasm(spec: Spec, token: number): Promise<void> {
+    this.bundle = null;
+    const preview = SCENE_PREVIEWS[spec.id];
+    const absBundleUrl = new URL(
+      spec.bundlePath + (spec.bundlePath.includes('?') ? '' : `?v=${BUNDLE_ASSET_VERSION}`),
+      this.baseUrl
+    ).href;
+    const bundleFetch: Promise<BundleFile> = fetch(absBundleUrl).then((r) => {
+      if (!r.ok) throw new Error(`Failed to load bundle: ${r.statusText}`);
+      return r.json() as Promise<BundleFile>;
+    });
+    bundleFetch.catch(() => {}); // surfaced through the job below
+
+    this.engineReady = false;
+    if (preview) {
+      this.loading = false;
+      this.baseKeepoutBoxes = preview.keepoutBoxes as KeepoutBox[];
+      this.recomputeSandboxKeepouts();
+      this.previewToolIds = preview.toolIds.slice();
+      this.pushViewportContext();
+      this.viewport.rebuildScene(preview.metas);
+      this.applySnapshot(getScenePreviewSnapshot(preview));
+      this.refreshKeepouts();
+      this.pushParamPreview();
+      this.updateGhostPreview(preview.sceneId);
+      this.renderDock();
+      if (isLevel(spec)) recordFunnelEvent('level_start', { levelId: spec.id, toolId: this.config.toolId });
+    } else {
+      this.loading = true;
+      this.baseKeepoutBoxes = [];
+      this.recomputeSandboxKeepouts();
+      this.previewToolIds = [];
+      this.pushParamPreview();
+      this.refreshKeepouts();
+      this.renderDock();
+    }
+
+    const job = this.engineQueue.then(() => this.hydrateEngine(spec, token, absBundleUrl, bundleFetch, !preview));
+    this.engineQueue = job.catch(() => {});
+    this.engineReadyPromise = this.engineQueue;
+    if (!preview) await this.engineQueue;
+  }
+
+  private async hydrateEngine(
+    spec: Spec,
+    token: number,
+    absBundleUrl: string,
+    bundleFetch: Promise<BundleFile>,
+    blocking: boolean
+  ): Promise<void> {
+    const stale = () => token !== this.loadToken;
+    if (stale()) return;
+    try {
+      const [bundle] = await Promise.all([bundleFetch, this.ensureAdapterInit()]);
+      if (stale()) return;
+      bundle.bundle_url = new URL('./', absBundleUrl).href;
+      await this.recycleStaticAdapter();
+      if (stale()) return;
+      await this.adapter.loadBundle(bundle, 42);
+      if (stale()) return;
+      this.bundle = bundle;
+      this.baseKeepoutBoxes = this.extractKeepouts(bundle);
+      this.recomputeSandboxKeepouts();
+      await this.adapter.setConfig(this.config);
+      if (stale()) return;
+      const metas = await this.adapter.getGeomMetas();
+      if (stale()) return;
+      // A run clicked during warmup is still parked on engineReadyPromise, so swapping the preview
+      // for the exact MuJoCo scene here cannot disturb an in-flight episode.
+      this.pushViewportContext();
+      this.viewport.rebuildScene(metas);
+      this.applySnapshot(await this.adapter.getSnapshot());
+      if (stale()) return;
+      this.refreshKeepouts();
+      this.pushParamPreview();
+      if (this.adapter.setCameraFrameProvider) {
+        this.adapter.setCameraFrameProvider(spec.id === 'level5_policy' ? () => this.viewport.capturePolicyCamFrame() : null);
+      }
+      this.engineReady = true;
+      await this.refreshGhost();
+      if (stale()) return;
+      if (blocking && isLevel(spec)) recordFunnelEvent('level_start', { levelId: spec.id, toolId: this.config.toolId });
+    } catch (err) {
+      if (stale()) return;
+      this.loadError = `${t('loadFailed')}: ${(err as Error)?.message ?? err}`;
+      this.engineReady = false;
+    } finally {
+      if (!stale()) {
+        this.loading = false;
+        this.renderDock();
+        this.pushParamPreview();
+        this.refreshKeepouts();
+        this.markBridgeReady();
+      }
+    }
+  }
+
+  private recomputeSandboxKeepouts(): void {
+    if (isLevel(this.spec) || !isSandboxTemplateId(this.spec.id)) {
+      this.keepoutBoxes = this.baseKeepoutBoxes.map((b) => ({
+        name: b.name,
+        min: [...b.min] as [number, number, number],
+        max: [...b.max] as [number, number, number],
+      }));
+      return;
+    }
+    const patched = patchSceneWorldXmlAndKeepouts(
+      '<mujoco><worldbody></worldbody></mujoco>',
+      this.baseKeepoutBoxes,
+      this.spec.id,
+      this.sandboxScene
+    );
+    this.keepoutBoxes = patched.keepouts.map((b) => ({
+      name: b.name,
+      min: [...(b.min_m ?? b.min)] as [number, number, number],
+      max: [...(b.max_m ?? b.max)] as [number, number, number],
+    }));
+    if (this.customSandboxAsset?.keepoutBoxes?.length) {
+      const seen = new Set(this.keepoutBoxes.map((b) => b.name));
+      for (const box of this.customSandboxAsset.keepoutBoxes) {
+        if (seen.has(box.name)) continue;
+        seen.add(box.name);
+        this.keepoutBoxes.push({
+          name: box.name,
+          min: [...(box.min_m ?? box.min)] as [number, number, number],
+          max: [...(box.max_m ?? box.max)] as [number, number, number],
+        });
       }
     }
   }
@@ -312,103 +981,429 @@ class App {
     if (!this.viewport) return;
     const s = this.spec;
     this.viewport.setContext({
-      robot: this.bundle?.robot ?? ('robot' in s ? s.robot : 'b601dm'),
-      sceneId: this.bundle?.scene_id ?? s.id,
+      robot: this.bundle?.robot ?? SCENE_PREVIEWS[s.id]?.robot ?? ('robot' in s ? s.robot : 'b601dm'),
+      sceneId: this.bundle?.scene_id ?? SCENE_PREVIEWS[s.id]?.sceneId ?? s.id,
       // The worker hot-swaps to config.toolId on setConfig, so that is the tool carried in sim.
       toolId: this.config.toolId,
     });
   }
 
+  private updatePipVisibility(): void {
+    const visionActive =
+      Boolean(this.config.policyEnabled) ||
+      resolveVisionPipeline(this.config).detector !== 'none';
+    this.pip.setVisible(this.spec.id === 'level5_policy' && visionActive);
+  }
+
+  private pushParamPreview(): void {
+    this.viewport?.setParamPreview({
+      openSlot: this.openSlot,
+      sceneId: this.spec.id,
+      config: this.config,
+      controls: this.controlsFor(),
+      running: this.running,
+      isSandbox: !isLevel(this.spec),
+      visionPreset: this.config.visionPreset,
+      visionPipeline: resolveVisionPipeline(this.config),
+      sandboxWorkflow: this.config.sandboxWorkflow,
+    });
+  }
+
+  private refreshKeepouts(): void {
+    if (!this.viewport) return;
+    const showInactiveGhost =
+      !this.running &&
+      this.openSlot === 'safety' &&
+      Boolean(this.controlsFor().keepoutToggle);
+    this.viewport.setKeepoutBoxes(this.keepoutBoxes, this.config.keepoutActive, showInactiveGhost);
+  }
+
   private availableTools(): string[] {
     const packs = this.bundle?.tool_packs ? Object.keys(this.bundle.tool_packs) : [];
     if (packs.length > 0) return packs;
+    if (!this.bundle && this.previewToolIds.length > 0) return this.previewToolIds;
     return [this.bundle?.tool_id ?? this.config.toolId];
   }
 
   // ------------------------------------------------------------------ config
 
-  private onConfigChange(patch: Partial<JobRunConfig>, commit: boolean): void {
-    this.config = { ...this.config, ...patch, programId: this.spec.id };
-    const keys = Object.keys(patch) as Array<keyof JobRunConfig>;
+  private onConfigChange(
+    patch: Partial<JobRunConfig>,
+    commit: boolean,
+    replaceConfig = false
+  ): void {
+    const prevConfig = this.config;
+    let nextConfig: JobRunConfig = replaceConfig
+      ? ({ ...patch, programId: this.spec.id } as JobRunConfig)
+      : { ...this.config, ...patch, programId: this.spec.id };
+
+    if (!isLevel(this.spec) && isSandboxTemplateId(this.spec.id) && !('sandboxBlocks' in patch)) {
+      const slotHint: LoadoutSlotId =
+        this.openSlot ??
+        ('visionPreset' in patch || 'visionPipeline' in patch || 'policyEnabled' in patch
+          ? 'vision'
+          : 'ngSorting' in patch || 'keepoutActive' in patch || 'collisionGuard' in patch
+            ? 'safety'
+            : 'toolId' in patch
+              ? 'tool'
+              : 'motion');
+      this.sandboxBlocks = syncBlocksFromSlotPatch(
+        this.spec.id,
+        this.sandboxBlocks,
+        slotHint,
+        patch
+      );
+      const derived = blocksToJobConfigPatch(
+        this.spec.id,
+        this.sandboxBlocks,
+        this.sandboxScene
+      );
+      nextConfig = {
+        ...nextConfig,
+        sandboxBlocks: this.sandboxBlocks.map((b) => ({ ...b })),
+        sandboxScene: { ...this.sandboxScene },
+        sandboxWorkflow: derived.sandboxWorkflow,
+        pathMode: derived.pathMode,
+        onNg: derived.onNg,
+      };
+      if (!('keepoutActive' in patch)) {
+        nextConfig.keepoutActive = replaceConfig
+          ? Boolean(derived.keepoutActive ?? prevConfig.keepoutActive)
+          : prevConfig.keepoutActive;
+      }
+    }
+
+    this.config = nextConfig;
+    this.updatePipVisibility();
+    const keys: Array<keyof JobRunConfig> = replaceConfig
+      ? Array.from(
+          new Set<keyof JobRunConfig>([
+            ...(Object.keys(patch) as Array<keyof JobRunConfig>),
+            'sandboxWorkflow',
+            'sandboxScene',
+            'sandboxBlocks',
+            'viaPointZ',
+            'dwellS',
+            'ngSorting',
+            'visionPreset',
+            'visionPipeline',
+            'keepoutActive',
+          ])
+        )
+      : (Object.keys(patch) as Array<keyof JobRunConfig>);
     if (keys.includes('toolId')) this.pushViewportContext();
+    this.pushParamPreview();
+    if (keys.includes('keepoutActive')) this.refreshKeepouts();
+    const affectsGhost =
+      keys.some((k) => GHOST_KEYS.includes(k)) ||
+      keys.includes('visionPreset') ||
+      keys.includes('visionPipeline');
     if (!commit) {
       // Slider drag: preview the ghost path without re-rendering the dock
+      if (affectsGhost) {
+        const sceneId = SCENE_PREVIEWS[this.spec.id]?.sceneId ?? this.spec.id;
+        this.updateGhostPreview(sceneId);
+      }
       window.clearTimeout(this.commitTimer);
       this.commitTimer = window.setTimeout(() => void this.syncConfig(keys), 120);
       return;
     }
     window.clearTimeout(this.commitTimer);
+    if (affectsGhost) {
+      const sceneId = SCENE_PREVIEWS[this.spec.id]?.sceneId ?? this.spec.id;
+      this.updateGhostPreview(sceneId);
+    }
+    this.sandboxFailedBlockId = null;
+    this.sandboxFailedBlockIndex = null;
     this.invalidateResult();
-    void this.syncConfig(keys).then(() => this.renderDock());
+    this.viewport.showFailureFocus(null);
+    void this.syncConfig(keys).then(() => {
+      this.renderDock();
+      if (!isLevel(this.spec)) {
+        this.bridgeHandle?.emitEvent('stateChanged', this.getSandboxStateSnapshot());
+      }
+    });
     this.renderDock();
   }
 
+  private async onSandboxWorkbenchChange(
+    nextBlocks: SandboxBlock[],
+    nextScene: SandboxSceneSpec
+  ): Promise<void> {
+    if (this.running || isLevel(this.spec) || !isSandboxTemplateId(this.spec.id)) return;
+    const tplId = this.spec.id;
+    const normalizedScene = normalizeSandboxSceneForTemplate(tplId, nextScene);
+    const clonedBlocks = nextBlocks.map((b) => ({ ...b }));
+    this.sandboxScene = normalizedScene;
+    this.sandboxBlocks = clonedBlocks;
+    if (
+      this.sandboxExpandedBlockId &&
+      !clonedBlocks.some((b) => b.id === this.sandboxExpandedBlockId)
+    ) {
+      this.sandboxExpandedBlockId = clonedBlocks[0]?.id ?? null;
+    }
+
+    const patch = blocksToJobConfigPatch(tplId, clonedBlocks, normalizedScene);
+    this.config = { ...this.config, ...patch, programId: this.spec.id };
+    this.updatePipVisibility();
+
+    this.recomputeSandboxKeepouts();
+    this.pushParamPreview();
+    this.refreshKeepouts();
+    const sceneId = SCENE_PREVIEWS[this.spec.id]?.sceneId ?? this.spec.id;
+    this.updateGhostPreview(sceneId);
+    this.sandboxFailedBlockId = null;
+    this.sandboxFailedBlockIndex = null;
+    this.invalidateResult();
+    this.viewport.showFailureFocus(null);
+    this.renderDock();
+
+    const keys: Array<keyof JobRunConfig> = [
+      'sandboxBlocks',
+      'sandboxScene',
+      'sandboxWorkflow',
+      'visionPreset',
+      'visionPipeline',
+      'policyEnabled',
+      'viaPointZ',
+      'pathMode',
+      'dwellS',
+      'ngSorting',
+      'onNg',
+      'keepoutActive',
+    ];
+    await this.syncConfig(keys);
+    this.renderDock();
+    this.bridgeHandle?.emitEvent('stateChanged', this.getSandboxStateSnapshot());
+  }
+
+  /** Engine still hydrating behind the preview (WASM only): config lives in this.config until loadBundle. */
+  private warmingUp(): boolean {
+    return !this.isArmd && !this.engineReady;
+  }
+
   private async syncConfig(keys: Array<keyof JobRunConfig>): Promise<void> {
+    if (this.warmingUp()) {
+      // hydrateEngine() applies this.config right after loadBundle
+      this.refreshKeepouts();
+      await this.refreshGhost();
+      return;
+    }
     await this.adapter.setConfig(this.config);
-    if (keys.includes('keepoutActive')) this.viewport.setKeepoutBoxes(this.keepoutBoxes, this.config.keepoutActive);
+    if (keys.includes('keepoutActive')) this.refreshKeepouts();
     if (keys.some((k) => GHOST_KEYS.includes(k))) await this.refreshGhost();
   }
 
+  private updateGhostPreview(sceneId: string, idealOverride?: Array<[number, number, number]>): void {
+    if (!isLevel(this.spec) && isSandboxTemplateId(this.spec.id)) {
+      const basePts = getSandboxBasePoints(this.spec.id);
+      const ideal = computeSandboxGhostTrajectory(
+        this.spec.id,
+        this.sandboxBlocks,
+        this.sandboxScene,
+        this.config,
+        basePts
+      );
+      const dyn =
+        idealOverride && idealOverride.length >= 2
+          ? idealOverride
+          : computeSandboxDynamicTrajectory(
+              this.spec.id,
+              this.sandboxBlocks,
+              this.sandboxScene,
+              this.config,
+              basePts
+            );
+      this.viewport.updateGhostTrajectory(ideal, dyn);
+      return;
+    }
+    const ideal =
+      idealOverride && !sceneId.includes('level3')
+        ? idealOverride
+        : computePreviewGhostTrajectory(sceneId, this.config);
+    const dyn = computePreviewDynamicTrajectory(sceneId, this.config);
+    this.viewport.updateGhostTrajectory(ideal, dyn);
+  }
+
   private async refreshGhost(): Promise<void> {
+    const sceneId = SCENE_PREVIEWS[this.spec.id]?.sceneId ?? this.spec.id;
+    if (this.warmingUp()) {
+      this.updateGhostPreview(sceneId);
+      return;
+    }
     if (!this.adapter.getGhostTrajectory) return;
     const points = await this.adapter.getGhostTrajectory(this.config);
-    this.viewport.updateGhostTrajectory(points);
+    this.updateGhostPreview(sceneId, points);
   }
 
   private applyRecommended(): void {
     const s = this.spec;
-    const patch: Partial<JobRunConfig> = isLevel(s) ? s.recommendedConfig : { ...s.initialConfig, toolId: s.defaultTool };
-    this.onConfigChange({ ...patch }, true);
+    if (isLevel(s)) {
+      this.onConfigChange({ ...s.recommendedConfig }, true);
+      return;
+    }
+    const tplId: SandboxTemplateId = isSandboxTemplateId(s.id) ? s.id : 'template_pcb';
+    this.sandboxScene = defaultSandboxSceneForTemplate(tplId);
+    this.sandboxBlocks = defaultBlocksForTemplate(tplId);
+    this.sandboxExpandedBlockId =
+      this.sandboxBlocks.find((b) => b.kind === 'via' || b.kind === 'detect')?.id ??
+      this.sandboxBlocks[0]?.id ??
+      null;
+    const patch = blocksToJobConfigPatch(tplId, this.sandboxBlocks, this.sandboxScene);
+    this.recomputeSandboxKeepouts();
+    this.onConfigChange(
+      {
+        ...s.initialConfig,
+        ...patch,
+        toolId: s.defaultTool,
+      },
+      true,
+      true
+    );
   }
 
   private invalidateResult(): void {
     this.result = null;
     this.batch = null;
     this.batchProgress = 0;
+    this.batchTotalRuns = BATCH_RUNS;
+    this.batchNgSampledCount = 0;
     this.diag.show(null, this.spec.id);
   }
 
   // ------------------------------------------------------------------ runs
+
+  private syncSandboxBlockProgressDom(): void {
+    const cards = this.missionSlot.querySelectorAll<HTMLElement>('[data-testid="sandbox-block-card"]');
+    for (const card of Array.from(cards)) {
+      const idx = Number(card.dataset.blockIndex);
+      card.classList.toggle('is-running', this.sandboxActiveBlockIndex === idx);
+    }
+  }
 
   private applySnapshot(snap: SimSnapshot | null): void {
     if (!snap) return;
     this.lastSnap = snap;
     this.viewport.updateSnapshot(snap);
     if (snap.policyDebug) this.pip.setDebug(snap.policyDebug);
+    if (!isLevel(this.spec) && this.running) {
+      const snapWithBlock = snap as SimSnapshot & {
+        blockProgress?: { blockIndex?: number };
+      };
+      const rawIdx =
+        snapWithBlock.blockProgress?.blockIndex !== undefined
+          ? snapWithBlock.blockProgress.blockIndex
+          : snap.io?.block_index !== undefined
+            ? Number(snap.io.block_index)
+            : undefined;
+      const blockIdx =
+        typeof rawIdx === 'number' && Number.isFinite(rawIdx) ? rawIdx : null;
+      if (blockIdx !== this.sandboxActiveBlockIndex) {
+        this.sandboxActiveBlockIndex = blockIdx;
+        this.syncSandboxBlockProgressDom();
+      }
+    }
     this.renderHud();
   }
 
-  private async runCycle(): Promise<void> {
-    if (this.running || this.loading) return;
+  private async runCycle(seed = 42): Promise<EpisodeRunResult | null> {
+    if (this.running || this.loading) return null;
     this.running = true;
+    this.sandboxActiveBlockIndex = null;
+    this.sandboxFailedBlockId = null;
+    this.sandboxFailedBlockIndex = null;
+    this.warmupAbort = false;
+    // keep the scene (pick, scan cone, reticle) unobstructed while the cycle runs
+    this.setSlotOpen(null, false);
+    this.pushParamPreview();
+    this.refreshKeepouts();
+    if (window.innerWidth < 768 && !this.missionCollapsed) {
+      this.missionCollapsed = true;
+      this.renderMission();
+    }
     this.invalidateResult();
+    this.viewport.showFailureFocus(null);
     this.renderDock();
+    if (this.warmingUp()) {
+      await this.engineReadyPromise;
+      if (this.warmupAbort || !this.engineReady || this.loadError || !this.running) {
+        this.warmupAbort = false;
+        this.running = false;
+        this.sandboxActiveBlockIndex = null;
+        this.pushParamPreview();
+        this.refreshKeepouts();
+        this.renderDock();
+        return null;
+      }
+    }
+    this.bridgeHandle?.emitEvent('runStarted', { templateId: this.spec.id, seed });
     let res: EpisodeRunResult;
     try {
-      if (!this.isArmd) await this.adapter.reset(42);
+      if (!this.isArmd) await this.adapter.reset(seed);
       await this.adapter.setConfig(this.config);
       res = await this.adapter.runCycle((snap) => this.applySnapshot(snap));
-      if (isLevel(this.spec)) res = evaluateLevelPass(this.spec, res);
+      if (isLevel(this.spec)) res = evaluateLevelPass(this.spec, res, this.config);
       this.applySnapshot(await this.adapter.getSnapshot());
     } catch (err) {
       res = this.errorResult(err);
     }
     this.running = false;
+    this.sandboxActiveBlockIndex = null;
+    if (!isLevel(this.spec) && !res.success) {
+      this.sandboxFailedBlockId = res.failedBlockId ?? null;
+      this.sandboxFailedBlockIndex =
+        typeof res.failedBlockIndex === 'number' ? res.failedBlockIndex : null;
+    }
     this.result = res;
     this.afterResult(this.result);
+    this.bridgeHandle?.emitEvent('runCompleted', this.result);
+    return this.result;
   }
 
-  private async runBatch(): Promise<void> {
+  private async runBatch(count = BATCH_RUNS): Promise<void> {
     if (this.running || this.loading || !this.adapter.runBatch) return;
+    const safeCount = typeof count === 'number' && Number.isFinite(count) ? count : BATCH_RUNS;
+    const totalRuns = Math.min(50, Math.max(1, Math.round(safeCount)));
     this.running = true;
+    this.sandboxActiveBlockIndex = null;
+    this.sandboxFailedBlockId = null;
+    this.sandboxFailedBlockIndex = null;
+    this.warmupAbort = false;
+    this.setSlotOpen(null, false);
+    this.pushParamPreview();
+    this.refreshKeepouts();
     this.invalidateResult();
+    this.batchTotalRuns = totalRuns;
+    this.viewport.showFailureFocus(null);
     this.renderDock();
+    if (this.warmingUp()) {
+      await this.engineReadyPromise;
+      if (this.warmupAbort || !this.engineReady || this.loadError || !this.running) {
+        this.warmupAbort = false;
+        this.running = false;
+        this.sandboxActiveBlockIndex = null;
+        this.pushParamPreview();
+        this.refreshKeepouts();
+        this.renderDock();
+        return;
+      }
+    }
     try {
       await this.adapter.setConfig(this.config);
-      const batch = await this.adapter.runBatch(BATCH_RUNS, (i) => {
+      const batch = await this.adapter.runBatch(totalRuns, (i) => {
         this.batchProgress = i + 1;
         this.renderBatchProgress();
       });
+      const ngSampledRuns = batch.results.filter((r) =>
+        Boolean(r.telemetry?.isNgSampled || r.finalIo?.ng_sampled || r.finalIo?.board_ng)
+      );
+      const ngSortedCorrect = ngSampledRuns.filter((r) =>
+        Boolean(r.telemetry?.ngSortedCorrectly || r.stagesCompleted?.ng_bin)
+      ).length;
+      this.batchNgSampledCount = ngSampledRuns.length;
+      if (ngSampledRuns.length > 0) {
+        batch.ngSortedCorrectly = ngSortedCorrect;
+      }
       this.batch = batch;
       this.applySnapshot(await this.adapter.getSnapshot());
       // Strict: the batch passes only if every requested run completed and passed
@@ -425,10 +1420,12 @@ class App {
         collisionOccurred: batch.results.some((r) => r.collisionOccurred),
         torqueHoldOccurred: batch.results.some((r) => r.torqueHoldOccurred),
       };
+      this.bridgeHandle?.emitEvent('batchCompleted', batch);
     } catch (err) {
       this.result = this.errorResult(err);
     }
     this.running = false;
+    this.sandboxActiveBlockIndex = null;
     this.afterResult(this.result);
   }
 
@@ -454,11 +1451,14 @@ class App {
   }
 
   private afterResult(res: EpisodeRunResult): void {
-    if (res.code === 'LEASE_BUSY') this.armd?.markLeaseBusy(this.lastSnap?.leaseHolder);
+    this.sandboxActiveBlockIndex = null;
     const s = this.spec;
-    const uph = res.cycleTimeS > 0 ? Math.round(3600 / res.cycleTimeS) : 0;
+    const resolved = res.success ? res : ensureFailureVisual(res, s.id, this.config, this.lastSnap?.tcp);
+    this.result = resolved;
+    if (resolved.code === 'LEASE_BUSY') this.armd?.markLeaseBusy(this.lastSnap?.leaseHolder);
+    const uph = resolved.cycleTimeS > 0 ? Math.round(3600 / resolved.cycleTimeS) : 0;
     if (isLevel(s)) {
-      if (res.success) {
+      if (resolved.success) {
         this.passed.add(s.id);
         try {
           localStorage.setItem(PROGRESS_KEY, JSON.stringify([...this.passed]));
@@ -467,9 +1467,12 @@ class App {
         }
         recordFunnelEvent('level_pass', { levelId: s.id, estimatedUph: uph, toolId: this.config.toolId });
       } else {
-        recordFunnelEvent('level_fail', { levelId: s.id, failureCode: res.code ?? undefined, toolId: this.config.toolId });
+        recordFunnelEvent('level_fail', { levelId: s.id, failureCode: resolved.code ?? undefined, toolId: this.config.toolId });
       }
     } else {
+      if (resolved.success) {
+        this.sandboxPassedKey = this.currentSandboxPassKey();
+      }
       recordFunnelEvent('sandbox_complete', {
         levelId: s.id,
         estimatedUph: uph,
@@ -477,23 +1480,48 @@ class App {
         metadata: this.batch ? { runs: this.batch.runs, passed: this.batch.passed } : { runs: 1 },
       });
     }
-    this.diag.show(res, s.id);
+    this.diag.show(resolved, s.id, { config: this.config, faultSlots: this.faultSlots() });
+    this.viewport.showFailureFocus(!resolved.success && !this.batch ? (resolved.failureVisual ?? null) : null);
     this.renderDock();
+    this.pushParamPreview();
+    this.refreshKeepouts();
   }
 
   private async stop(): Promise<void> {
+    if (this.warmingUp()) {
+      // nothing is executing yet: cancel a run parked on engineReadyPromise instead of poking the worker
+      if (this.running) this.warmupAbort = true;
+      return;
+    }
     await this.adapter.stop().catch(() => {});
   }
 
-  private async reset(): Promise<void> {
+  private async reset(seed = 42): Promise<void> {
+    this.sandboxActiveBlockIndex = null;
+    this.sandboxFailedBlockId = null;
+    this.sandboxFailedBlockIndex = null;
+    this.viewport.showFailureFocus(null);
+    if (this.warmingUp()) {
+      // Engine not loaded yet: re-show the preview pose and cancel any run waiting for warmup
+      if (this.running) this.warmupAbort = true;
+      const preview = SCENE_PREVIEWS[this.spec.id];
+      if (preview) this.applySnapshot(getScenePreviewSnapshot(preview));
+      this.invalidateResult();
+      this.renderDock();
+      this.pushParamPreview();
+      this.refreshKeepouts();
+      return;
+    }
     if (this.running) await this.stop();
     if (this.runPromise) await this.runPromise.catch(() => {});
     if (!this.isArmd) {
-      await this.adapter.reset(42);
+      await this.adapter.reset(seed);
       this.applySnapshot(await this.adapter.getSnapshot());
     }
     this.invalidateResult();
     this.renderDock();
+    this.pushParamPreview();
+    this.refreshKeepouts();
   }
 
   /** BOM/export are available after a passing campaign run, or any completed sandbox run. */
@@ -512,10 +1540,140 @@ class App {
     recordFunnelEvent('bom_open', { levelId: this.spec.id, toolId: this.config.toolId });
   }
 
-  private exportZip(): void {
-    if (!this.reportReady() || !this.result) return;
-    const profile = buildDeployProfileJson(this.config, this.spec, this.result, this.bundle ?? undefined);
-    const zip = createJobBundleZip(profile, this.summary());
+  private currentSandboxPassKey(): string {
+    return JSON.stringify([
+      this.spec.id,
+      this.config.toolId,
+      this.config.speedScale,
+      this.config.linearSpeedMps,
+      this.config.keepoutActive,
+      this.config.collisionGuard,
+      this.config.policyEnabled,
+      this.sandboxScene,
+      this.sandboxBlocks,
+      this.customSandboxAsset?.id ?? null,
+    ]);
+  }
+
+  private isSandboxPassed(): boolean {
+    return (
+      !isLevel(this.spec) &&
+      this.sandboxPassedKey !== null &&
+      this.sandboxPassedKey === this.currentSandboxPassKey()
+    );
+  }
+
+  private async applyCustomSandboxAsset(asset: CustomSandboxAssetV1): Promise<void> {
+    if (this.running) return;
+    const targetTpl = getTemplate(asset.baseTemplateId) ?? SANDBOX_TEMPLATES[0];
+    if (this.mode !== 'sandbox' || this.spec.id !== targetTpl.id) {
+      this.mode = 'sandbox';
+      this.header.setMode('sandbox');
+      await this.loadSpec(targetTpl);
+    }
+    this.customSandboxAsset = asset;
+    this.sandboxPassedKey = null;
+
+    const nextScene = normalizeSandboxSceneForTemplate(
+      targetTpl.id,
+      asset.scene ? { ...this.sandboxScene, ...asset.scene } : this.sandboxScene
+    );
+    let nextBlocks = asset.blocks
+      ? asset.blocks.map((b) => ({ ...b }))
+      : defaultBlocksForTemplate(targetTpl.id);
+    if (asset.targetLabel) {
+      nextBlocks = nextBlocks.map((b) =>
+        b.kind === 'detect' && !b.targetLabel ? { ...b, targetLabel: asset.targetLabel } : b
+      );
+    }
+
+    this.sandboxScene = nextScene;
+    this.sandboxBlocks = nextBlocks;
+    this.sandboxExpandedBlockId = nextBlocks.find((b) => b.kind === 'detect' || b.kind === 'via')?.id ?? nextBlocks[0]?.id ?? null;
+
+    const patch = blocksToJobConfigPatch(targetTpl.id, nextBlocks, nextScene);
+    this.config = {
+      ...this.config,
+      ...patch,
+      programId: targetTpl.id,
+      robot: asset.robot,
+      toolId: asset.toolId || this.config.toolId,
+      keepoutActive: asset.keepoutBoxes?.length ? true : Boolean(patch.keepoutActive ?? this.config.keepoutActive),
+    };
+    this.updatePipVisibility();
+    this.recomputeSandboxKeepouts();
+    this.pushViewportContext();
+    this.pushParamPreview();
+    this.refreshKeepouts();
+    const sceneId = SCENE_PREVIEWS[this.spec.id]?.sceneId ?? this.spec.id;
+    this.updateGhostPreview(sceneId);
+    this.invalidateResult();
+    this.renderDock();
+    await this.syncConfig([
+      'toolId',
+      'keepoutActive',
+      'sandboxBlocks',
+      'sandboxScene',
+      'sandboxWorkflow',
+      'visionPreset',
+      'visionPipeline',
+      'policyEnabled',
+      'viaPointZ',
+      'pathMode',
+      'dwellS',
+      'ngSorting',
+    ]);
+  }
+
+  private clearCustomSandboxAsset(): void {
+    this.customSandboxAsset = null;
+    this.sandboxPassedKey = null;
+    this.recomputeSandboxKeepouts();
+    this.refreshKeepouts();
+    this.renderDock();
+  }
+
+  private openRealArmWizard(): void {
+    if (isLevel(this.spec)) return;
+    openRealArmWizardModal({
+      templateId: this.spec.id,
+      config: this.config,
+      scene: this.sandboxScene,
+      blocks: this.sandboxBlocks,
+      customAsset: this.customSandboxAsset,
+      baseKeepoutBoxes: this.keepoutBoxes,
+      sandboxPassed: this.isSandboxPassed(),
+      onTargetLabelChange: (label) => {
+        const nextBlocks = this.sandboxBlocks.map((b) =>
+          b.kind === 'detect' ? { ...b, targetLabel: label || undefined } : { ...b }
+        );
+        void this.onSandboxWorkbenchChange(nextBlocks, this.sandboxScene);
+      },
+      onExportZip: () => this.exportZip(true),
+    });
+  }
+
+  private exportZip(force = false): void {
+    if (!force && (!this.reportReady() || !this.result)) return;
+    const fallbackResult: EpisodeRunResult = this.result ?? {
+      success: false,
+      code: null,
+      cycleTimeS: 0,
+      simTimeS: 0,
+      stagesCompleted: {},
+      collisionOccurred: false,
+      torqueHoldOccurred: false,
+      finalIo: {},
+    };
+    const profile = buildDeployProfileJson(
+      this.config,
+      this.spec,
+      fallbackResult,
+      this.bundle ?? undefined,
+      this.customSandboxAsset
+    );
+    const summary = computeFeasibilityAndBom(this.config, fallbackResult, this.spec);
+    const zip = createJobBundleZip(profile, summary);
     const blob = new Blob([zip.slice()], { type: 'application/zip' });
     const url = URL.createObjectURL(blob);
     const a = el('a', { href: url, download: `rebot_cyclops_${profile.scene_id}_bundle.zip` });
@@ -528,50 +1686,141 @@ class App {
 
   // ------------------------------------------------------------------ render
 
-  private setParamsOpen(open: boolean, returnFocus: boolean): void {
-    if (open === this.paramsOpen) return;
-    this.paramsOpen = open;
-    this.paramsPointerDown = false;
-    this.paramsPopover.hidden = !open;
-    const toggle = this.dockBar.querySelector<HTMLButtonElement>('[data-testid="params-toggle-btn"]');
-    toggle?.setAttribute('aria-expanded', String(open));
-    toggle?.classList.toggle('is-open', open);
-    if (open) {
-      this.renderParams(true);
-      this.paramsPopover.querySelector<HTMLElement>('input:not(:disabled), button:not(:disabled)')?.focus({ preventScroll: true });
-    } else if (returnFocus) {
-      toggle?.focus({ preventScroll: true });
+  private controlsFor(): LevelControls {
+    if (isLevel(this.spec)) return this.spec.controls;
+    if (
+      isSandboxTemplateId(this.spec.id) &&
+      !getTemplateSandboxCapabilities(this.spec.id).supportsNg
+    ) {
+      return { ...ALL_CONTROLS, ngSorting: false };
+    }
+    return ALL_CONTROLS;
+  }
+
+  /** Campaign levels unlock slots progressively; sandbox unlocks all four. */
+  private unlockedSlots(): Set<LoadoutSlotId> {
+    const s = this.spec;
+    return new Set(this.mode === 'campaign' && isLevel(s) ? (s.unlockedSlots ?? SLOT_IDS) : SLOT_IDS);
+  }
+
+  private faultSlots(): Set<LoadoutSlotId> {
+    const r = this.result;
+    if (!r || r.success || !r.code || this.running) return new Set();
+    return new Set(inferFaultSlots(r.code, this.config, this.spec.id));
+  }
+
+  private slotBadges(): Record<LoadoutSlotId, string> {
+    const c = this.config;
+    const ctl = this.controlsFor();
+    const isLevel4Focus = this.mode === 'campaign' && this.spec.id === 'level4_inspection';
+    const toolKey = ({ default: 'toolDefault', wide_cup_gripper: 'toolWide', suction: 'toolSuction', screwdriver: 'toolScrewdriver' } as const)[
+      c.toolId as 'default'
+    ];
+    const motion: string[] = [];
+    if (isLevel4Focus && ctl.dwellSlider) motion.push(`${fmt(c.dwellS ?? 1.0, 1)}s`);
+    if (ctl.speedSliders || !(ctl.viaPointZ || ctl.dwellSlider)) motion.push(`${fmt(c.speedScale ?? 0.3, 2)}×`);
+    if (ctl.viaPointZ) motion.push(`Z ${Math.round((c.viaPointZ ?? 0.11) * 1000)}mm`);
+    if (!isLevel4Focus && ctl.dwellSlider) motion.push(`${fmt(c.dwellS ?? 1.0, 1)}s`);
+    const mark = (on: boolean | undefined) => (on ? '✓' : '✗');
+    const safety: string[] = [];
+    if (isLevel4Focus && ctl.ngSorting) safety.push(`${t('badgeNg')}${mark(c.ngSorting)}`);
+    if (ctl.keepoutToggle || !(ctl.collisionGuard || ctl.ngSorting || ctl.policyToggle)) safety.push(`${t('badgeKeepout')}${mark(c.keepoutActive)}`);
+    if (ctl.collisionGuard) safety.push(`${t('badgeGuard')}${mark(c.collisionGuard)}`);
+    if (!isLevel4Focus && ctl.ngSorting) safety.push(`${t('badgeNg')}${mark(c.ngSorting)}`);
+    if (ctl.policyToggle) safety.push(`${t('badgePolicy')}${mark(c.policyEnabled)}`);
+    return {
+      tool: toolKey ? t(toolKey) : c.toolId,
+      vision: visionBadge(c),
+      motion: motion.join(' · '),
+      safety: safety.join(' '),
+    };
+  }
+
+  private renderDeck(): void {
+    this.deck.render({ unlocked: this.unlockedSlots(), open: this.openSlot, faults: this.faultSlots(), badges: this.slotBadges() });
+  }
+
+  private setSlotOpen(slot: LoadoutSlotId | null, returnFocus: boolean, focusInside = false): void {
+    if (slot === this.openSlot) return;
+    const prev = this.openSlot;
+    this.openSlot = slot;
+    this.slotPointerDown = false;
+    this.slotPopover.hidden = !slot;
+    if (!slot) this.slotContextKey = '';
+    if (slot && !isLevel(this.spec) && window.innerWidth < 768 && !this.missionCollapsed) {
+      this.missionCollapsed = true;
+      this.renderMission();
+    }
+    this.renderDeck();
+    this.pushParamPreview();
+    this.refreshKeepouts();
+    if (slot) {
+      this.renderSlot(true);
+      if (focusInside) this.slotPopover.querySelector<HTMLElement>('input:not(:disabled), button:not(:disabled)')?.focus({ preventScroll: true });
+    } else if (returnFocus && prev) {
+      this.deck.focusSlot(prev);
     }
   }
 
   /**
-   * Rebuilds the controls inside the popover only when their inputs changed, never while a
-   * pointer is held inside it (slider drag), and restores focus / scroll afterwards.
+   * Rebuilds the open slot's controls only when their inputs changed, never while a pointer is
+   * held inside the drawer (slider drag), and restores focus / scroll afterwards.
    */
-  private renderParams(force = false): void {
+  private renderSlot(force = false): void {
+    const slot = this.openSlot;
+    if (!slot) return;
     const s = this.spec;
-    const controls = isLevel(s) ? s.controls : ALL_CONTROLS;
+    const controls = this.controlsFor();
     const tools = this.availableTools();
     const disabled = this.running || this.loading;
-    const key = JSON.stringify([s.id, this.config, controls, tools, disabled, getLang()]);
-    if (!force && key === this.paramsKey) return;
-    if (this.paramsPointerDown) {
-      this.paramsDirty = true;
+    const key = JSON.stringify([slot, s.id, this.mode, this.config, controls, tools, disabled, getLang()]);
+    if (!force && key === this.slotKey) return;
+    if (this.slotPointerDown) {
+      this.slotDirty = true;
       return;
     }
-    this.paramsDirty = false;
-    this.paramsKey = key;
-    const active = document.activeElement as HTMLElement | null;
-    const focusId = active && this.paramsBody.contains(active) ? active.getAttribute('data-testid') : null;
-    const scrollTop = this.paramsBody.scrollTop;
-    this.paramsTitle.textContent = t('parameters');
-    this.paramsCloseBtn.setAttribute('aria-label', t('paramsClose'));
-    this.paramsCloseBtn.title = t('paramsClose');
-    this.paramsBody.replaceChildren(
-      buildControls({ config: this.config, controls, availableTools: tools, disabled, onChange: (patch, commit) => this.onConfigChange(patch, commit) })
+    this.slotDirty = false;
+    this.slotKey = key;
+    const contextKey = `${slot}|${this.mode}|${s.id}`;
+    const sameContext = contextKey === this.slotContextKey;
+    this.slotContextKey = contextKey;
+    const active = sameContext ? (document.activeElement as HTMLElement | null) : null;
+    const focusId = active && this.slotBody.contains(active) ? active.getAttribute('data-testid') : null;
+    const scrollTop = sameContext ? this.slotBody.scrollTop : 0;
+    const foldStates = new Map<string, boolean>();
+    if (sameContext) {
+      for (const d of Array.from(this.slotBody.querySelectorAll<HTMLDetailsElement>('details'))) {
+        const k = d.dataset.testid || d.className;
+        if (k) foldStates.set(k, d.open);
+      }
+    }
+    this.slotPopover.dataset.slot = slot;
+    this.slotTitleEl.textContent = slotTitle(slot);
+    this.slotCloseBtn.setAttribute('aria-label', t('slotClose'));
+    this.slotCloseBtn.title = t('slotClose');
+    this.slotBody.replaceChildren(
+      buildSlotControls(slot, {
+        config: this.config,
+        controls,
+        availableTools: tools,
+        disabled,
+        sceneId: this.spec.id,
+        isCampaign: this.mode === 'campaign',
+        onChange: (patch, commit) => this.onConfigChange(patch, commit),
+      })
     );
-    this.paramsBody.scrollTop = scrollTop;
-    if (focusId) this.paramsBody.querySelector<HTMLElement>(`[data-testid="${focusId}"]`)?.focus({ preventScroll: true });
+    if (sameContext) {
+      for (const d of Array.from(this.slotBody.querySelectorAll<HTMLDetailsElement>('details'))) {
+        const k = d.dataset.testid || d.className;
+        if (k && foldStates.has(k)) {
+          d.open = foldStates.get(k)!;
+        }
+      }
+      this.slotBody.scrollTop = scrollTop;
+      if (focusId) this.slotBody.querySelector<HTMLElement>(`[data-testid="${focusId}"]`)?.focus({ preventScroll: true });
+    } else {
+      this.slotBody.scrollTop = 0;
+    }
   }
 
   private renderHud(): void {
@@ -579,25 +1828,36 @@ class App {
     const tcp = s?.tcp ?? [0, 0, 0];
     const stages = s?.task?.stages ?? {};
     const done = Object.keys(stages).filter((k) => stages[k]);
-    const stage = s?.task?.current_stage ?? (this.running ? done[done.length - 1] : null) ?? t('hudIdle');
+    const isHold =
+      this.running &&
+      (Boolean(s?.guardStatus?.collision_hold) || Boolean(s?.io?.collision_hold_active));
+    const stage = isHold
+      ? pick('防撞驻留 · 等滑台缩回', 'COLLISION_HOLD · Wait')
+      : (s?.task?.current_stage ?? (this.running ? done[done.length - 1] : null) ?? t('hudIdle'));
     const pill = (label: string, value: string, cls = '') =>
       el('div', { class: `glass-pill tele ${cls}` }, [el('span', { class: 'tele-label' }, [label]), el('span', { class: 'tele-value mono' }, [value])]);
+    const stagePill = pill(t('hudStage'), stage, isHold ? 'tele-stage tele-warn' : 'tele-stage');
+    if (isHold) {
+      const valEl = stagePill.querySelector<HTMLElement>('.tele-value');
+      if (valEl) valEl.style.color = '#fbbf24';
+    }
     const r = this.result;
     const slot = this.header.telemetrySlot;
     slot.setAttribute('aria-label', t('hudAria'));
     slot.replaceChildren(
       pill(t('hudTcp'), `${fmt(tcp[0], 3)}, ${fmt(tcp[1], 3)}, ${fmt(tcp[2], 3)}`, 'tele-tcp'),
       pill(t('hudSimTime'), `${fmt(s?.simTimeS ?? 0, 2)} s`),
-      pill(t('hudStage'), stage, 'tele-stage'),
+      stagePill,
       ...(r && r.cycleTimeS > 0 ? [pill(t('hudCycleUph'), `${fmt(r.cycleTimeS, 2)} s · ${Math.round(3600 / r.cycleTimeS)}`)] : [])
     );
   }
 
   private renderBatchProgress(): void {
+    const total = Math.max(1, this.batchTotalRuns);
     const node = this.resultSlot.querySelector('.batch-progress-value');
-    if (node) node.textContent = `${this.batchProgress}/${BATCH_RUNS}`;
+    if (node) node.textContent = `${this.batchProgress}/${total}`;
     const bar = this.resultSlot.querySelector<HTMLElement>('.batch-bar-fill');
-    if (bar) bar.style.width = `${(this.batchProgress / BATCH_RUNS) * 100}%`;
+    if (bar) bar.style.width = `${(this.batchProgress / total) * 100}%`;
   }
 
   private renderNav(): void {
@@ -641,6 +1901,12 @@ class App {
   }
 
   private renderMission(): void {
+    const prevMission = this.missionSlot.querySelector<HTMLElement>('.mission');
+    const prevScroll = prevMission ? prevMission.scrollTop : 0;
+    const activeEl = document.activeElement as HTMLElement | null;
+    const focusId =
+      activeEl && this.missionSlot.contains(activeEl) ? activeEl.getAttribute('data-testid') : null;
+
     const s = this.spec;
     const kicker = isLevel(s) ? `LEVEL ${s.index} / ${LEVELS.length}` : s.robot === 'so-arm101' ? 'SO-ARM101' : 'reBot B601-DM';
     const title = isLevel(s) ? pick(s.titleZh, s.titleEn) : pick(s.nameZh, s.nameEn);
@@ -674,7 +1940,96 @@ class App {
           el('div', { class: 'mission-label' }, [t('scenario')]),
           el('p', { class: 'mission-body' }, [pick(s.industrialScenarioZh, s.industrialScenarioEn)]),
         ]
-      : [el('p', { class: 'mission-body' }, [pick(s.descriptionZh, s.descriptionEn)])];
+      : [
+          el('p', { class: 'mission-body' }, [pick(s.descriptionZh, s.descriptionEn)]),
+          buildSandboxWorkbench({
+            templateId: s.id,
+            scene: this.sandboxScene,
+            blocks: this.sandboxBlocks,
+            config: this.config,
+            activeTab: this.sandboxTab,
+            expandedBlockId: this.sandboxExpandedBlockId,
+            activeBlockIndex: this.sandboxActiveBlockIndex,
+            failedBlockId: this.sandboxFailedBlockId,
+            failedBlockIndex: this.sandboxFailedBlockIndex,
+            disabled: this.running || this.loading,
+            customAsset: this.customSandboxAsset,
+            sandboxPassed: this.isSandboxPassed(),
+            onImportAsset: () =>
+              openCustomAssetImportModal({
+                onApply: (asset) => void this.applyCustomSandboxAsset(asset),
+              }),
+            onClearCustomAsset: () => this.clearCustomSandboxAsset(),
+            onOpenRealArmWizard: !this.isArmd ? () => this.openRealArmWizard() : undefined,
+            pageBridge: {
+              status: this.pageBridgeStatus,
+              popoverOpen: this.bridgePopoverOpen,
+              draftCode: this.bridgeDraftCode,
+              inlineError: this.bridgeInlineError,
+              localLaunchUrl:
+                this.pageBridgeStatus.state === 'error' &&
+                window.location.protocol === 'https:' &&
+                window.top === window &&
+                this.lastAttemptedBridgeTarget
+                  ? buildLocalLaunchFallbackUrl(
+                      this.lastAttemptedBridgeTarget,
+                      window.location.href
+                    )
+                  : null,
+              onTogglePopover: (open) => {
+                this.bridgePopoverOpen = open;
+                if (!open && this.pageBridgeStatus.state !== 'error') {
+                  this.bridgeInlineError = null;
+                }
+                this.renderMission();
+              },
+              onDraftCodeChange: (code) => {
+                this.bridgeDraftCode = code;
+              },
+              onConnect: (rawCode) => {
+                const code = rawCode.trim();
+                this.bridgeDraftCode = rawCode;
+                if (!code) {
+                  this.bridgeInlineError = t('sandbox.bridge.errorEmpty');
+                  this.renderMission();
+                  return;
+                }
+                this.lastAttemptedBridgeTarget = code;
+                this.bridgeInlineError = null;
+                try {
+                  this.bridgeHandle?.connectPageBridge(code);
+                } catch (err) {
+                  const errCode = err instanceof PageBridgeTargetError ? err.code : null;
+                  const fallback = err instanceof Error ? err.message : String(err);
+                  this.bridgeInlineError = this.formatPageBridgeError(errCode, fallback);
+                  this.renderMission();
+                }
+              },
+              onDisconnect: () => {
+                this.lastAttemptedBridgeTarget = null;
+                this.bridgeInlineError = null;
+                this.bridgeHandle?.disconnectPageBridge();
+              },
+              onOpenLocalLaunch: (url) => {
+                window.location.assign(url);
+              },
+            },
+            onTabChange: (tab) => {
+              this.sandboxTab = tab;
+              this.renderMission();
+            },
+            onExpandedChange: (blockId) => {
+              this.sandboxExpandedBlockId = blockId;
+              this.renderMission();
+            },
+            onBlocksChange: (nextBlocks) =>
+              void this.onSandboxWorkbenchChange(nextBlocks, this.sandboxScene),
+            onSceneChange: (nextScene) =>
+              void this.onSandboxWorkbenchChange(this.sandboxBlocks, nextScene),
+            onResetDefaults: () => this.applyRecommended(),
+            onOpenSlot: (slot) => this.setSlotOpen(slot, false, true),
+          }),
+        ];
     this.missionSlot.replaceChildren(
       el('section', { class: 'glass-card mission' }, [
         el('div', { class: 'mission-head' }, [
@@ -685,11 +2040,20 @@ class App {
         ...body,
       ])
     );
+
+    const nextMission = this.missionSlot.querySelector<HTMLElement>('.mission');
+    if (nextMission) nextMission.scrollTop = prevScroll;
+    if (focusId) {
+      const target = this.missionSlot.querySelector<HTMLElement>(`[data-testid="${focusId}"]`);
+      if (target && !(target as HTMLButtonElement).disabled) {
+        target.focus({ preventScroll: true });
+      }
+    }
   }
 
   private renderDock(): void {
     const active = document.activeElement as HTMLElement | null;
-    const focusId = active && this.hudLayer.contains(active) && !this.paramsBody.contains(active) ? active.getAttribute('data-testid') : null;
+    const focusId = active && this.hudLayer.contains(active) && !this.slotBody.contains(active) ? active.getAttribute('data-testid') : null;
 
     const s = this.spec;
     const busy = this.running || this.loading;
@@ -697,10 +2061,35 @@ class App {
     this.renderNav();
     this.renderMission();
 
-    // Loading / load error
+    // Loading / load error / sandbox failed block status
+    let failedBlockBanner: HTMLElement | null = null;
+    if (
+      !isLevel(s) &&
+      !this.running &&
+      this.result &&
+      !this.result.success &&
+      this.sandboxFailedBlockIndex !== null
+    ) {
+      const failedBlk = this.sandboxBlocks[this.sandboxFailedBlockIndex];
+      const failedLabel = failedBlk
+        ? getSandboxBlockLabel(failedBlk, getLang())
+        : (this.sandboxFailedBlockId ?? '');
+      failedBlockBanner = el('div', {
+        class: 'glass-card notice-fail sandbox-failed-banner',
+        'data-testid': 'sandbox-failed-status',
+        role: 'status',
+      }, [
+        t('sandbox.status.failedAt', {
+          index: this.sandboxFailedBlockIndex + 1,
+          label: failedLabel,
+        }),
+      ]);
+    }
+
     this.statusSlot.replaceChildren(
       ...(this.loading ? [el('div', { class: 'glass-pill notice' }, [el('span', { class: 'spinner', 'aria-hidden': 'true' }), t('loading')])] : []),
-      ...(this.loadError ? [el('div', { class: 'glass-card notice-fail', role: 'alert' }, [this.loadError])] : [])
+      ...(this.loadError ? [el('div', { class: 'glass-card notice-fail', role: 'alert' }, [this.loadError])] : []),
+      ...(failedBlockBanner ? [failedBlockBanner] : [])
     );
 
     // Pass card / KPI card, batch card
@@ -730,24 +2119,48 @@ class App {
         } else {
           card.append(el('p', { class: 'pass-note' }, [t('allLevelsPassed')]));
         }
+      } else if (!this.isArmd) {
+        const deployBtn = el('button', {
+          type: 'button',
+          class: 'glass-btn btn-primary btn-block',
+          'data-testid': 'deploy-real-arm-btn',
+        }, [t('sandbox.btn.deployRealArm')]);
+        deployBtn.addEventListener('click', () => this.openRealArmWizard());
+        card.append(deployBtn);
       }
       results.push(card);
     }
     if (!isLevel(s) && (this.batch || this.running)) {
       const b = this.batch;
+      const total = Math.max(1, b ? b.runs : this.batchTotalRuns);
       const n = b ? b.runs : this.batchProgress;
+      const showNgMetric =
+        Boolean(b) && (this.sandboxScene.ngRatePct > 0 || this.batchNgSampledCount > 0);
+      const ngSortedText = b
+        ? this.batchNgSampledCount > 0
+          ? `${Math.round((b.ngSortedCorrectly / this.batchNgSampledCount) * 100)}% (${b.ngSortedCorrectly}/${this.batchNgSampledCount})`
+          : `${b.ngSortedCorrectly}/0`
+        : '';
       results.push(
         el('section', { class: 'glass-card batch', 'data-testid': 'batch-card' }, [
           el('div', { class: 'batch-head' }, [
             el('span', { class: 'card-title' }, [b ? t('batchSummary') : t('batchProgress')]),
-            el('span', { class: 'batch-progress-value mono' }, [`${n}/${BATCH_RUNS}`]),
+            el('span', { class: 'batch-progress-value mono' }, [`${n}/${total}`]),
           ]),
-          el('div', { class: 'batch-bar' }, [el('div', { class: 'batch-bar-fill', style: `width:${(n / BATCH_RUNS) * 100}%` })]),
+          el('div', { class: 'batch-bar' }, [el('div', { class: 'batch-bar-fill', style: `width:${(n / total) * 100}%` })]),
           b
             ? el('div', { class: 'kpi-strip' }, [
                 el('div', { class: 'kpi' }, [el('span', { class: 'kpi-label' }, [t('batchPassed')]), el('span', { class: 'kpi-value mono' }, [`${b.passed}/${b.runs}`])]),
                 el('div', { class: 'kpi' }, [el('span', { class: 'kpi-label' }, [t('batchMeanCycle')]), el('span', { class: 'kpi-value mono' }, [`${fmt(b.meanCycleTimeS)} s`])]),
                 el('div', { class: 'kpi' }, [el('span', { class: 'kpi-label' }, [t('batchUph')]), el('span', { class: 'kpi-value mono' }, [String(b.uph)])]),
+                ...(showNgMetric
+                  ? [
+                      el('div', { class: 'kpi', 'data-testid': 'batch-ng-sorted' }, [
+                        el('span', { class: 'kpi-label' }, [t('sandbox.batch.ngSorted')]),
+                        el('span', { class: 'kpi-value mono' }, [ngSortedText]),
+                      ]),
+                    ]
+                  : []),
                 el('div', { class: `kpi ${b.safetyMargin === 'Pass' ? 'kpi-pass' : b.safetyMargin === 'Warn' ? 'kpi-warn' : 'kpi-fail'}` }, [
                   el('span', { class: 'kpi-label' }, [t('kpiSafety')]),
                   el('span', { class: 'kpi-value mono' }, [b.safetyMargin.toUpperCase()]),
@@ -772,28 +2185,19 @@ class App {
     };
     const ready = this.reportReady();
     const runLabel = this.running ? t('running') : nextOffered ? t('runAgain') : t('runCycle');
-    const toolKey = ({ default: 'toolDefault', wide_cup_gripper: 'toolWide', suction: 'toolSuction', screwdriver: 'toolScrewdriver' } as const)[
-      this.config.toolId as 'default'
-    ];
-    const paramsBtn = btn('params-toggle-btn', '⚙', t('paramsToggle'), `btn-params ${this.paramsOpen ? 'is-open' : ''}`, () => this.setParamsOpen(!this.paramsOpen, false), false);
-    paramsBtn.setAttribute('aria-expanded', String(this.paramsOpen));
-    paramsBtn.setAttribute('aria-controls', 'params-popover');
-    paramsBtn.append(
-      el('span', { class: 'params-badge mono' }, [`${toolKey ? t(toolKey) : this.config.toolId} · ${fmt(this.config.speedScale ?? 0.3, 2)}×`])
-    );
     this.dockBar.setAttribute('aria-label', t('dockAria'));
     this.dockBar.replaceChildren(
-      btn('run-cycle-btn', this.running ? '◌' : '▶', runLabel, nextOffered ? 'btn-run' : 'btn-primary btn-run', () => this.track(this.runCycle()), busy || !!this.loadError),
+      btn('run-cycle-btn', this.running ? '◌' : '▶', runLabel, nextOffered ? 'btn-run' : 'btn-primary btn-run', () => this.track(this.runCycle().then(() => {})), busy || !!this.loadError),
       btn('stop-btn', '■', t('stop'), 'btn-danger-ghost btn-icon-sm', () => void this.stop(), !this.running),
       btn('reset-btn', '↺', t('reset'), 'btn-icon-sm', () => void this.reset(), this.loading),
       btn('apply-recommended-btn', '⚡', t('applyRecommended'), 'btn-apply', () => this.applyRecommended(), busy),
-      paramsBtn,
       btn('run-batch-btn', '⧉', t('runBatch'), 'btn-batch', () => this.track(this.runBatch()), busy || !!this.loadError || !this.adapter.runBatch, isLevel(s)),
       btn('open-bom-btn', '¥', t('openBom'), 'btn-report', () => this.openBom(), !ready, !ready),
       btn('export-zip-btn', '⇩', t('exportZip'), 'btn-report btn-accent', () => this.exportZip(), !ready, !ready)
     );
 
-    this.renderParams();
+    this.renderDeck();
+    this.renderSlot();
     this.renderHud();
 
     // Restore focus if the focused HUD control was replaced by this render

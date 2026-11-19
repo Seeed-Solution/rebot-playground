@@ -10,7 +10,7 @@
 
 import * as THREE from 'three';
 import type { SimSnapshot, ToolId } from '../adapters/types.ts';
-import { ResourceBag, cylX, latheX, mesh, rbox, box, std, torusX, setGlow } from './three/resources.ts';
+import { ResourceBag, canvasTexture, cylX, latheX, mesh, rbox, box, std, torusX, setGlow } from './three/resources.ts';
 
 // ------------------------------------------------------------------ data formats
 
@@ -57,6 +57,31 @@ export interface UrdfModel {
 interface B601Assets {
   urdf: UrdfModel;
   partsByLink: Map<string, Array<{ part: Rbm1Part; geometry: THREE.BufferGeometry }>>;
+  tools: ToolAssets;
+}
+
+export interface ToolPose {
+  position: [number, number, number];
+  quaternion: [number, number, number, number];
+}
+
+export interface ToolPoses {
+  b601_cam_in_end_link: ToolPose;
+  so101_cam_in_wrist_geom: ToolPose;
+  screwdriver_bit_origin_end_link: [number, number, number];
+  suction_cup_tips_left: [number, number, number];
+  suction_cup_tips_right: [number, number, number];
+}
+
+/** Decoded tools.bin (reCamera, wrist mounts, end-effectors); geometries live in partGeometryCache. */
+export interface ToolAssets {
+  parts: Map<string, THREE.BufferGeometry>;
+  links: Map<string, string[]>;
+  poses: ToolPoses;
+}
+
+interface ToolManifest extends Rbm1Manifest {
+  poses: ToolPoses;
 }
 
 // ------------------------------------------------------------------ constants
@@ -64,7 +89,8 @@ interface B601Assets {
 export const B601_READY_POSE = [0, -1.167, -1.565, 1.435, 0, Math.PI / 2, 0];
 const JAW_M_PER_RAD = 0.0425 / 5.7;
 const FINGER_MAX_M = 0.0425;
-const WIDE_JAW_MAX_M = 0.052;
+/** Screwdriver floating carriage stroke toward -X_end while driving / at torque. */
+const DRIVER_COMPRESS_M = 0.003;
 const CREASE_COS = Math.cos((35 * Math.PI) / 180);
 const STEM_TO_LINK: Record<string, string> = {
   gripper_body: 'end_link',
@@ -77,6 +103,7 @@ const FINGER_LINKS = ['left_finger', 'right_finger'];
 
 const partGeometryCache = new Map<string, THREE.BufferGeometry>();
 const assetCache = new Map<string, Promise<B601Assets>>();
+const toolCache = new Map<string, Promise<ToolAssets>>();
 
 /** Frees GPU buffers of cached arm geometry; CPU data stays so a later renderer re-uploads it. */
 export function releaseCachedRobotGpu(): void {
@@ -212,19 +239,32 @@ export function parseUrdf(text: string): UrdfModel {
 
 // ------------------------------------------------------------------ asset loading
 
+/** Cache-buster shared with the preload tags in index.html. */
+const MODEL_ASSET_VERSION = '3';
+const DEFAULT_MESH_FILE = 'arm.bin';
+
 export function loadB601Assets(baseUrl: string): Promise<B601Assets> {
   const cached = assetCache.get(baseUrl);
   if (cached) return cached;
   const p = (async (): Promise<B601Assets> => {
-    const [urdfRes, manRes] = await Promise.all([
-      fetch(new URL('models/reBot-DevArm_gripper.urdf', baseUrl).href),
-      fetch(new URL('models/b601dm_meshes/manifest.json', baseUrl).href),
+    // Single round trip: URDF, manifest, arm.bin and tools_manifest/tools.bin in parallel. URLs (incl. ?v=3)
+    // match the <link rel="preload" as="fetch" crossorigin="anonymous"> tags in index.html so Chrome reuses them.
+    const [urdfRes, manRes, binGuess, tools] = await Promise.all([
+      fetch(new URL(`models/reBot-DevArm_gripper.urdf?v=${MODEL_ASSET_VERSION}`, baseUrl).href),
+      fetch(new URL(`models/b601dm_meshes/manifest.json?v=${MODEL_ASSET_VERSION}`, baseUrl).href),
+      fetch(new URL(`models/b601dm_meshes/${DEFAULT_MESH_FILE}?v=${MODEL_ASSET_VERSION}`, baseUrl).href),
+      loadToolAssets(baseUrl),
     ]);
     if (!urdfRes.ok || !manRes.ok) throw new Error('B601 model assets unavailable');
     const urdf = parseUrdf(await urdfRes.text());
     const man = (await manRes.json()) as Rbm1Manifest;
     if (man.format !== 'rbm1' || !/^[\w.-]+$/.test(man.file || '')) throw new Error('unsupported mesh manifest');
-    const binRes = await fetch(new URL(`models/b601dm_meshes/${man.file}`, baseUrl).href);
+    let binRes = binGuess;
+    if (man.file !== DEFAULT_MESH_FILE) {
+      // manifest points at a different blob: drop the speculative body and fetch the named file
+      void binGuess.body?.cancel().catch(() => undefined);
+      binRes = await fetch(new URL(`models/b601dm_meshes/${man.file}?v=${MODEL_ASSET_VERSION}`, baseUrl).href);
+    }
     if (!binRes.ok) throw new Error('arm.bin unavailable');
     const buf = await binRes.arrayBuffer();
     if (buf.byteLength !== man.bytes) throw new Error('arm.bin size mismatch');
@@ -242,11 +282,79 @@ export function loadB601Assets(baseUrl: string): Promise<B601Assets> {
         })
       );
     }
-    return { urdf, partsByLink };
+    return { urdf, partsByLink, tools };
   })();
   assetCache.set(baseUrl, p);
   p.catch(() => assetCache.delete(baseUrl));
   return p;
+}
+
+/** tools_manifest.json + tools.bin (cached per baseUrl; geometry keys prefixed `tool:` to never collide with arm.bin). */
+export function loadToolAssets(baseUrl: string): Promise<ToolAssets> {
+  const cached = toolCache.get(baseUrl);
+  if (cached) return cached;
+  const p = (async (): Promise<ToolAssets> => {
+    const [manRes, binRes] = await Promise.all([
+      fetch(new URL(`models/b601dm_meshes/tools_manifest.json?v=${MODEL_ASSET_VERSION}`, baseUrl).href),
+      fetch(new URL(`models/b601dm_meshes/tools.bin?v=${MODEL_ASSET_VERSION}`, baseUrl).href),
+    ]);
+    if (!manRes.ok || !binRes.ok) throw new Error('tool model assets unavailable');
+    const man = (await manRes.json()) as ToolManifest;
+    if (man.format !== 'rbm1' || !man.poses) throw new Error('unsupported tool manifest');
+    const buf = await binRes.arrayBuffer();
+    if (buf.byteLength !== man.bytes) throw new Error('tools.bin size mismatch');
+    const parts = new Map<string, THREE.BufferGeometry>();
+    const links = new Map<string, string[]>();
+    for (const [link, list] of Object.entries(man.links)) {
+      links.set(link, list.map((pt) => pt.part));
+      for (const pt of list) {
+        const key = `tool:${pt.part}`;
+        let g = partGeometryCache.get(key);
+        if (!g) {
+          g = decodeRbm1Part(buf, pt);
+          partGeometryCache.set(key, g);
+        }
+        parts.set(pt.part, g);
+      }
+    }
+    return { parts, links, poses: man.poses };
+  })();
+  toolCache.set(baseUrl, p);
+  p.catch(() => toolCache.delete(baseUrl));
+  return p;
+}
+
+/** CAD part mesh (shared cached geometry, never registered in a ResourceBag); null when the part is missing. */
+function toolPart(tools: ToolAssets, part: string, mat: THREE.Material): THREE.Mesh | null {
+  const g = tools.parts.get(part);
+  if (!g) return null;
+  const m = new THREE.Mesh(g, mat);
+  m.name = part;
+  m.castShadow = true;
+  m.receiveShadow = true;
+  return m;
+}
+
+function addParts(parent: THREE.Object3D, tools: ToolAssets, spec: Array<[string, THREE.Material]>): void {
+  for (const [part, mat] of spec) {
+    const m = toolPart(tools, part, mat);
+    if (m) parent.add(m);
+  }
+}
+
+function applyPose(obj: THREE.Object3D, pose: ToolPose): void {
+  obj.position.set(...pose.position);
+  obj.quaternion.set(...pose.quaternion).normalize();
+}
+
+/** Socket-head cap screw, axis along `axis` (unit), head bottom-centred at `seat`. */
+function capScrew(bag: ResourceBag, steel: THREE.Material, socket: THREE.Material, seat: THREE.Vector3, axis: THREE.Vector3, r = 0.0026, h = 0.0018): THREE.Group {
+  const g = new THREE.Group();
+  g.add(mesh(bag.geo(new THREE.CylinderGeometry(r, r, h, 20)), steel, 0, h / 2, 0, false));
+  g.add(mesh(bag.geo(new THREE.CylinderGeometry(r * 0.48, r * 0.48, 0.0003, 6)), socket, 0, h + 0.00005, 0, false));
+  g.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), axis.clone().normalize());
+  g.position.copy(seat);
+  return g;
 }
 
 // ------------------------------------------------------------------ materials
@@ -283,25 +391,186 @@ interface MotionJoint {
   axis: THREE.Vector3;
 }
 
+// ------------------------------------------------------------------ Seeed reCamera 2002w
+
+export interface ReCameraOptions {
+  /** Uniform scale (1 = real 40 x 40 x 36.5 mm unit). */
+  scale?: number;
+  /** Draw the 'reCamera' silkscreen on the top plate. */
+  label?: boolean;
+}
+
+/**
+ * Seeed reCamera 2002w in its own frame: optical axis +X (lens at +X), top plate +Z,
+ * body centred on the origin (x in [-0.01825, 0.01825], y/z in [-0.02, 0.02]).
+ * Every geometry / material / texture is registered in `bag`.
+ */
+export function buildReCameraUnit(bag: ResourceBag, opts: ReCameraOptions = {}): THREE.Group {
+  const root = new THREE.Group();
+  root.name = 'recamera_2002w';
+  const u = new THREE.Group();
+  u.scale.setScalar(opts.scale ?? 1);
+  root.add(u);
+
+  const alu = bag.mat(std(0xa9b1ba, 0.86, 0.26));
+  const flute = bag.mat(std(0x2a2f36, 0.7, 0.42));
+  const rear = bag.mat(std(0x1a1d22, 0.18, 0.72));
+  const port = bag.mat(std(0x050608, 0.4, 0.5));
+  const face = bag.mat(new THREE.MeshPhysicalMaterial({ color: 0x07080b, metalness: 0.3, roughness: 0.18, clearcoat: 1, clearcoatRoughness: 0.05 }));
+  const barrel = bag.mat(std(0x15171b, 0.72, 0.3, { side: THREE.DoubleSide }));
+  const glass = bag.mat(
+    new THREE.MeshPhysicalMaterial({ color: 0x241c52, metalness: 0.15, roughness: 0.08, clearcoat: 1, clearcoatRoughness: 0.02, side: THREE.DoubleSide })
+  );
+  const led = (hex: number, k: number) => bag.mat(std(hex, 0, 0.4, { emissive: new THREE.Color(hex), emissiveIntensity: k }));
+
+  // matte B3 CAN/PoE rear cover, CNC aluminium middle body, glossy obsidian faceplate
+  u.add(mesh(bag.geo(rbox(0.0095, 0.0392, 0.0392, 0.0035, 3)), rear, -0.0135, 0, 0));
+  u.add(mesh(bag.geo(rbox(0.0012, 0.009, 0.0035, 0.0005)), port, -0.0183, 0, -0.008, false));
+  u.add(mesh(bag.geo(rbox(0.0012, 0.006, 0.0035, 0.0005)), port, -0.0183, 0.011, -0.008, false));
+  u.add(mesh(bag.geo(rbox(0.022, 0.04, 0.04, 0.003, 3)), alu, -0.0005, 0, 0));
+  u.add(mesh(bag.geo(rbox(0.0078, 0.04, 0.04, 0.003, 3)), face, 0.0143, 0, 0));
+  // cooling flutes on both side walls
+  const fluteGeo = bag.geo(box(0.0011, 0.0004, 0.03));
+  for (let k = 0; k < 5; k++) {
+    for (const y of [0.0201, -0.0201]) u.add(mesh(fluteGeo, flute, -0.009 + k * 0.0035, y, 0, false));
+  }
+  // stepped M12 wide-angle lens barrel + multi-coated convex optic
+  u.add(
+    mesh(
+      bag.geo(latheX([[0.0001, 0.0182], [0.0085, 0.0182], [0.0085, 0.0232], [0.0074, 0.0236], [0.0074, 0.0266], [0.006, 0.0266], [0.006, 0.0258]], 40)),
+      barrel
+    )
+  );
+  u.add(mesh(bag.geo(torusX(0.0085, 0.0004, 40)), flute, 0.0207, 0, 0, false));
+  u.add(mesh(bag.geo(latheX([[0.006, 0.0258], [0.0058, 0.0263], [0.0045, 0.0268], [0.0025, 0.0271], [0.0001, 0.0272]], 40)), glass, 0, 0, 0, false));
+  // 4 white SMD fill LEDs on the bezel corners, 3 status LEDs (power / eMMC / IO)
+  const fillGeo = bag.geo(box(0.0008, 0.0035, 0.0025));
+  const fill = led(0xffffff, 1.2);
+  for (const y of [0.0135, -0.0135]) for (const z of [0.0135, -0.0135]) u.add(mesh(fillGeo, fill, 0.0183, y, z, false));
+  const statGeo = bag.geo(box(0.0006, 0.0018, 0.0012));
+  [0x22c55e, 0x38bdf8, 0xf59e0b].forEach((hex, i) => u.add(mesh(statGeo, led(hex, 1.8), 0.0183, 0.008 + i * 0.0035, -0.0165, false)));
+
+  if (opts.label !== false) {
+    const tex = bag.tex(
+      canvasTexture(512, 160, (c, w, h) => {
+        c.clearRect(0, 0, w, h);
+        c.fillStyle = '#1b2027';
+        c.font = '700 92px "Inter", "Helvetica Neue", Arial, sans-serif';
+        c.textBaseline = 'middle';
+        c.textAlign = 'left';
+        c.fillText('reCamera', 64, h / 2 + 4);
+        c.fillStyle = '#92c81c';
+        c.beginPath();
+        c.arc(34, h / 2, 16, 0, Math.PI * 2);
+        c.fill();
+      })
+    );
+    const labelMat = bag.mat(
+      new THREE.MeshStandardMaterial({ map: tex, transparent: true, alphaTest: 0.05, metalness: 0.2, roughness: 0.5, polygonOffset: true, polygonOffsetFactor: -2 })
+    );
+    // text runs along Y on the top plate, read from the rear of the camera
+    const lg = bag.geo(new THREE.PlaneGeometry(0.034, 0.0095));
+    lg.rotateZ(Math.PI / 2);
+    u.add(mesh(lg, labelMat, 0.0035, 0, 0.02006, false));
+  }
+  return root;
+}
+
+/**
+ * Seeed reCamera 2002w from the real CAD (tools.bin `recamera_2002w`): S101 front cover, glass-4040 cover glass,
+ * ribbed aluminium core cooler, B3_CAN rear cover. Same canonical frame as buildReCameraUnit (optical axis +X,
+ * mic-grille plate +Z, centred on the origin). Only flush optical / silkscreen details are added on top.
+ */
+export function buildAuthenticReCameraUnit(tools: ToolAssets, bag: ResourceBag, opts: ReCameraOptions = {}): THREE.Group {
+  const root = new THREE.Group();
+  root.name = 'recamera_2002w';
+  const u = new THREE.Group();
+  u.scale.setScalar(opts.scale ?? 1);
+  root.add(u);
+
+  const cover = bag.mat(std(0x13171d, 0.15, 0.62));
+  const glass = bag.mat(new THREE.MeshPhysicalMaterial({ color: 0x141028, metalness: 0.2, roughness: 0.06, clearcoat: 1, clearcoatRoughness: 0.04 }));
+  const cooler = bag.mat(std(0xb6bfc9, 0.86, 0.24));
+  const rear = bag.mat(std(0x1a1e25, 0.18, 0.68));
+  addParts(u, tools, [
+    ['recamera_front_cover', cover],
+    ['recamera_front_glass', glass],
+    ['recamera_core_cooler', cooler],
+    ['recamera_rear_b3_can', rear],
+  ]);
+
+  // M12 lens in the S101 sensor cutout (x 0.0172 .. 0.0245): dark anodized bezel ring + multi-coated optic
+  const bezel = bag.mat(std(0x16191e, 0.7, 0.32, { side: THREE.DoubleSide }));
+  const optic = bag.mat(
+    new THREE.MeshPhysicalMaterial({ color: 0x241c52, metalness: 0.15, roughness: 0.05, clearcoat: 1, clearcoatRoughness: 0.02, iridescence: 0.6, side: THREE.DoubleSide })
+  );
+  u.add(mesh(bag.geo(latheX([[0.006, 0.0172], [0.0078, 0.0172], [0.0078, 0.0228], [0.0072, 0.0233], [0.0072, 0.024], [0.0058, 0.024], [0.0058, 0.0236]], 40)), bezel, 0, 0, 0, false));
+  u.add(mesh(bag.geo(torusX(0.0075, 0.0003, 40)), bag.mat(std(0x2f353d, 0.8, 0.3)), 0.0231, 0, 0, false));
+  u.add(mesh(bag.geo(latheX([[0.0058, 0.0236], [0.0052, 0.0241], [0.0035, 0.0244], [0.0001, 0.0245]], 40)), optic, 0, 0, 0, false));
+
+  // 4 white fill-LED dies in the bezel corner cutouts + 3 status LEDs, flush on the cover glass (x 0.01805)
+  const led = (hex: number, k: number) => bag.mat(std(hex, 0, 0.4, { emissive: new THREE.Color(hex), emissiveIntensity: k }));
+  const fillGeo = bag.geo(box(0.0003, 0.003, 0.0022));
+  const fill = led(0xffffff, 1.2);
+  for (const y of [0.0135, -0.0135]) for (const z of [0.0135, -0.0135]) u.add(mesh(fillGeo, fill, 0.0182, y, z, false));
+  const statGeo = bag.geo(box(0.0003, 0.0016, 0.001));
+  [0x22c55e, 0x38bdf8, 0xf59e0b].forEach((hex, i) => u.add(mesh(statGeo, led(hex, 1.8), 0.0182, 0.008 + i * 0.0035, -0.0165, false)));
+
+  if (opts.label !== false) {
+    const tex = bag.tex(
+      canvasTexture(512, 144, (c, w, h) => {
+        c.clearRect(0, 0, w, h);
+        c.fillStyle = '#2a3038';
+        c.font = '700 84px "Inter", "Helvetica Neue", Arial, sans-serif';
+        c.textBaseline = 'middle';
+        c.textAlign = 'left';
+        c.fillText('reCamera', 70, h / 2 + 4);
+        c.fillStyle = '#92c81c';
+        c.beginPath();
+        c.arc(36, h / 2, 15, 0, Math.PI * 2);
+        c.fill();
+      })
+    );
+    const labelMat = bag.mat(
+      new THREE.MeshStandardMaterial({ map: tex, transparent: true, alphaTest: 0.05, metalness: 0.3, roughness: 0.5, polygonOffset: true, polygonOffsetFactor: -2 })
+    );
+    // silkscreen on the +Z face of the core cooler, x in [-0.0018, 0.0058] (inside [-0.006, 0.010]), text along Y
+    const lg = bag.geo(new THREE.PlaneGeometry(0.027, 0.0076));
+    lg.rotateZ(Math.PI / 2);
+    u.add(mesh(lg, labelMat, 0.002, 0, 0.02008, false));
+  }
+  return root;
+}
+
+type ToolKind = 'default' | 'wide_cup_gripper' | 'suction' | 'screwdriver';
+
 export class B601RobotVisual {
   /** Robot root in MuJoCo world coordinates (add under the Z-up root group). */
   readonly object = new THREE.Group();
   private readonly links = new Map<string, THREE.Object3D>();
   private readonly linkMeshes = new Map<string, THREE.Object3D>();
+  private readonly fingerBladeMeshes: THREE.Object3D[] = [];
   private readonly motion = new Map<string, MotionJoint>();
   private readonly bag = new ResourceBag();
-  private toolId: ToolId = 'default';
-  private readonly tools = new Map<string, THREE.Group>();
-  private wideJaws: THREE.Object3D[] = [];
+  private readonly toolAssets: ToolAssets;
+  private kind: ToolKind = 'default';
+  /** Tool kind -> groups (attached to end_link and/or the finger motion links). */
+  private readonly tools = new Map<ToolKind, THREE.Object3D[]>();
   private suctionLed: THREE.MeshStandardMaterial | null = null;
+  private suctionTubes: Array<{ mesh: THREE.Mesh; side: 1 | -1 }> = [];
+  private tubeFinger = Number.NaN;
   private driverLed: THREE.MeshStandardMaterial | null = null;
   private driverBit: THREE.Object3D | null = null;
+  private driverCarriage: THREE.Object3D | null = null;
   private spindleRpm = 0;
+  private torqueReached = false;
   private bitAngle = 0;
+  private finger = 0;
 
   constructor(assets: B601Assets) {
     this.object.name = 'b601dm_visual';
-    const { urdf, partsByLink } = assets;
+    const { urdf, partsByLink, tools } = assets;
+    this.toolAssets = tools;
     for (const link of urdf.links.values()) {
       const g = new THREE.Group();
       g.name = link.name;
@@ -318,6 +587,7 @@ export class B601RobotVisual {
           m.receiveShadow = true;
           m.name = part.part;
           vis.add(m);
+          if (/_finger_black$/.test(part.part)) this.fingerBladeMeshes.push(m);
         }
         g.add(vis);
         this.linkMeshes.set(link.name, vis);
@@ -341,6 +611,8 @@ export class B601RobotVisual {
         this.motion.set(j.name, { joint: j, obj: mo, axis: new THREE.Vector3(...j.axis).normalize() });
       }
     }
+    const end = this.links.get('end_link');
+    if (end) end.add(this.buildWristReCamera());
     this.setPositions(B601_READY_POSE);
     this.setTool('default');
   }
@@ -366,201 +638,273 @@ export class B601RobotVisual {
     for (let i = 0; i < 5; i++) this.setJoint(`joint${i + 1}`, p[i] ?? 0);
     this.setJoint('joint6', (p[5] ?? Math.PI / 2) - Math.PI / 2);
     const g = p[6] ?? 0;
-    const finger = THREE.MathUtils.clamp(-g * JAW_M_PER_RAD, 0, FINGER_MAX_M);
-    this.setJoint('left_finger_joint', finger);
-    this.setJoint('right_finger_joint', finger);
-    const wide = THREE.MathUtils.clamp(-g * JAW_M_PER_RAD, 0, WIDE_JAW_MAX_M);
-    if (this.wideJaws.length === 2) {
-      this.wideJaws[0].position.y = wide;
-      this.wideJaws[1].position.y = -wide;
-    }
+    // every rail-mounted tool (default blades, 0° cup-ring jaws, suction fingers) rides the same two carriages
+    this.finger = THREE.MathUtils.clamp(-g * JAW_M_PER_RAD, 0, FINGER_MAX_M);
+    this.setJoint('left_finger_joint', this.finger);
+    this.setJoint('right_finger_joint', this.finger);
+    if (this.kind === 'suction') this.updateSuctionTubes();
   }
 
   applySnapshot(snap: SimSnapshot): void {
     this.setPositions(snap.positions || []);
     const io = snap.io || {};
     this.spindleRpm = Number(io['spindle_rpm'] ?? 0) || 0;
+    this.torqueReached = io['torque_reached'] === true || io['torque_reached'] === 1;
     if (this.suctionLed) {
       const on = io['vacuum'] === true || io['vacuum'] === 1;
       const engaged = io['vacuum_engaged'] === true || io['vacuum_engaged'] === 1;
       setGlow(this.suctionLed, on ? (engaged ? 0x34d399 : 0x22d3ee) : null, 2.6);
     }
     if (this.driverLed) {
-      const torque = io['torque_reached'] === true || io['torque_reached'] === 1;
-      setGlow(this.driverLed, this.spindleRpm > 0 ? 0x4ade80 : torque ? 0xf59e0b : null, 2.4);
+      setGlow(this.driverLed, this.spindleRpm > 0 ? 0x4ade80 : this.torqueReached ? 0xf59e0b : null, 2.4);
     }
   }
 
-  /** Per-frame animation (bit rotation). */
+  /** Per-frame animation (bit rotation, floating-carriage compression). */
   animate(dtS: number): void {
-    if (this.driverBit && this.spindleRpm !== 0 && this.toolId === 'screwdriver') {
+    if (this.kind !== 'screwdriver') return;
+    if (this.driverBit && this.spindleRpm !== 0) {
       this.bitAngle = (this.bitAngle + ((this.spindleRpm * 2 * Math.PI) / 60) * dtS) % (Math.PI * 2);
       this.driverBit.rotation.x = this.bitAngle;
+    }
+    if (this.driverCarriage) {
+      const target = this.spindleRpm > 0 || this.torqueReached ? -DRIVER_COMPRESS_M : 0;
+      const k = 1 - Math.exp(-Math.max(0, dtS) * 18);
+      this.driverCarriage.position.x += (target - this.driverCarriage.position.x) * k;
+      if (this.driverBit) this.driverBit.position.x = this.toolAssets.poses.screwdriver_bit_origin_end_link[0] + this.driverCarriage.position.x;
     }
   }
 
   setTool(toolId: ToolId): void {
-    this.toolId = toolId;
-    const kind = toolId === 'wide_cup_gripper' || toolId === 'suction' || toolId === 'screwdriver' ? toolId : 'default';
+    const kind: ToolKind = toolId === 'wide_cup_gripper' || toolId === 'suction' || toolId === 'screwdriver' ? toolId : 'default';
+    this.kind = kind;
+    // gripper_base rail + carriages stay mounted for every rail tool; the screwdriver replaces the whole gripper
     const housing = this.linkMeshes.get('end_link');
-    if (housing) housing.visible = kind === 'default' || kind === 'wide_cup_gripper';
+    if (housing) housing.visible = kind !== 'screwdriver';
     for (const f of FINGER_LINKS) {
       const vis = this.linkMeshes.get(f);
-      if (vis) vis.visible = kind === 'default';
+      if (vis) vis.visible = kind !== 'screwdriver';
     }
+    for (const m of this.fingerBladeMeshes) m.visible = kind === 'default';
     if (kind !== 'default' && !this.tools.has(kind)) {
-      const end = this.links.get('end_link');
-      if (end) {
-        const g = kind === 'wide_cup_gripper' ? this.buildWideCup() : kind === 'suction' ? this.buildSuction() : this.buildScrewdriver();
-        g.name = `tool_${kind}`;
-        end.add(g);
-        this.tools.set(kind, g);
-      }
+      const built = kind === 'wide_cup_gripper' ? this.buildWideCup() : kind === 'suction' ? this.buildSuction() : this.buildScrewdriver();
+      this.tools.set(kind, built);
     }
-    this.tools.forEach((g, k) => (g.visible = k === kind));
+    this.tools.forEach((objs, k) => objs.forEach((o) => (o.visible = k === kind)));
+    if (kind === 'suction') {
+      this.tubeFinger = Number.NaN;
+      this.updateSuctionTubes();
+    }
+  }
+
+  /** Attaches `obj` to a URDF link frame and names it; returns obj. */
+  private attach(link: string, obj: THREE.Object3D, name: string): THREE.Object3D {
+    obj.name = name;
+    this.links.get(link)?.add(obj);
+    return obj;
   }
 
   // ---------------------------------------------------------------- end-effectors (end_link frame: -X toward link6)
 
-  private buildWideCup(): THREE.Group {
+  /**
+   * Permanent wrist reCamera on end_link (visible for every tool): CAD v8 cradle (38° nose-down, J7 clamp) with its
+   * removable top pressure bar, the CAD reCamera at poses.b601_cam_in_end_link, braided cable to the link6 clip.
+   */
+  private buildWristReCamera(): THREE.Group {
     const b = this.bag;
+    const t = this.toolAssets;
     const g = new THREE.Group();
-    const anod = b.mat(std(0x8a929c, 0.72, 0.28));
-    const dark = b.mat(std(0x1d2127, 0.65, 0.3));
-    const silicone = b.mat(
-      new THREE.MeshPhysicalMaterial({ color: 0x0f9f8a, metalness: 0, roughness: 0.62, sheen: 0.4, sheenColor: new THREE.Color(0x5eead4) })
-    );
-    // Concave pad cross-section in the tool YZ plane, extruded along X (x in [-0.032, 0]).
-    const shape = new THREE.Shape();
-    const hz = 0.024;
-    const depth = 0.0045;
-    shape.moveTo(-hz, 0);
-    for (let i = 1; i <= 16; i++) {
-      const z = -hz + (2 * hz * i) / 16;
-      shape.lineTo(z, depth * (1 - (z / hz) ** 2));
+    g.name = 'wrist_recamera';
+    const pa12 = b.mat(std(0x1d222b, 0.16, 0.58));
+    const bar = b.mat(std(0x242933, 0.55, 0.34));
+    const green = b.mat(std(0x92c81c, 0.18, 0.34));
+    const steel = b.mat(std(0xd4d9df, 0.9, 0.2));
+    const socket = b.mat(std(0x0b0d10, 0.4, 0.6));
+    const braid = b.mat(std(0x0b0d10, 0.25, 0.78));
+    addParts(g, t, [
+      ['b601_recamera_mount_v8_body', pa12],
+      ['b601_recamera_mount_v8_top_bar', bar],
+    ]);
+
+    // top bar: tilted 38° (top face from (-0.0769, 0.0985) to (-0.0564, 0.0825) in x/z); outward normal n
+    const n = new THREE.Vector3(0.616, 0, 0.788);
+    // M3 socket caps in the two bar holes (CAD hole axes at x = -0.0636, z = 0.0862 mid-plane, y = +0.0242 / -0.0233)
+    for (const y of [0.0242, -0.0233]) {
+      const seat = new THREE.Vector3(-0.0636, y, 0.0862).addScaledVector(n, 0.0017);
+      g.add(capScrew(b, steel, socket, seat, n));
     }
-    shape.lineTo(hz, 0.0135);
-    shape.lineTo(-hz, 0.0135);
-    shape.closePath();
-    const padGeo = new THREE.ExtrudeGeometry(shape, { depth: 0.032, bevelEnabled: true, bevelSize: 0.0012, bevelThickness: 0.0012, bevelSegments: 2, curveSegments: 4 });
-    // shape (sx, sy, sz) -> tool (x = sz - 0.032, y = sy, z = -sx)
-    padGeo.applyMatrix4(new THREE.Matrix4().set(0, 0, 1, -0.032, 0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 0, 1));
-    b.geo(padGeo);
-    const ribGeo = b.geo(box(0.03, 0.0012, 0.0016));
-    const backGeo = b.geo(rbox(0.03, 0.004, 0.05, 0.0012));
-    const bracketGeo = b.geo(rbox(0.026, 0.008, 0.036, 0.002));
-    const carriageGeo = b.geo(rbox(0.03, 0.02, 0.044, 0.003));
-    const boltGeo = b.geo(cylX(0.0022, 0.0022, 0.002, 6));
-    for (const side of [1, -1]) {
-      const jaw = new THREE.Group();
-      const inner = new THREE.Group();
-      if (side < 0) inner.rotation.x = Math.PI; // proper rotation mirrors y and z
-      inner.add(mesh(padGeo, silicone));
-      for (let k = -2; k <= 2; k++) {
-        const z = k * 0.009;
-        const rib = mesh(ribGeo, silicone, -0.016, depth * (1 - (z / hz) ** 2) - 0.0004, z);
-        inner.add(rib);
-      }
-      inner.add(mesh(backGeo, anod, -0.016, 0.0155, 0));
-      inner.add(mesh(bracketGeo, anod, -0.044, 0.016, 0));
-      inner.add(mesh(carriageGeo, anod, -0.065, 0.016, 0));
-      for (const z of [-0.012, 0.012]) inner.add(mesh(boltGeo, dark, -0.0505, 0.016, z, false));
-      jaw.add(inner);
-      g.add(jaw);
-      this.wideJaws.push(jaw);
-    }
+    // Seeed-green chamfer stripe along the front edge of the bar
+    const stripe = mesh(b.geo(box(0.0012, 0.05, 0.0003)), green, 0, 0.0005, 0, false);
+    stripe.position.set(-0.0596, 0.0005, 0.0849).addScaledVector(n, 0.00016);
+    stripe.rotation.y = (38 * Math.PI) / 180;
+    g.add(stripe);
+
+    const cam = buildAuthenticReCameraUnit(t, b);
+    applyPose(cam, t.poses.b601_cam_in_end_link);
+    g.add(cam);
+
+    // braided USB-C/CAN cable: B3_CAN rear port (camera-local (-0.0183, 0, -0.006)) out through the cradle back plate,
+    // then down to the link6 cable clip at x = -0.148 (stays at y = 0: clear of sd_body on -Y_end and of the palm)
+    cam.updateMatrix();
+    const out = new THREE.Vector3(-1, 0, 0).applyQuaternion(cam.quaternion);
+    const p0 = new THREE.Vector3(-0.0183, 0, -0.006).applyMatrix4(cam.matrix);
+    const p1 = p0.clone().addScaledVector(out, 0.008);
+    const cable = new THREE.CatmullRomCurve3([
+      p0,
+      p1,
+      p1.clone().addScaledVector(out, 0.012).add(new THREE.Vector3(-0.004, 0, -0.004)),
+      new THREE.Vector3(-0.1445, 0, 0.066),
+      new THREE.Vector3(-0.1478, 0, 0.044),
+      new THREE.Vector3(-0.148, 0, 0.03),
+    ]);
+    g.add(mesh(b.geo(new THREE.TubeGeometry(cable, 56, 0.0021, 10, false)), braid, 0, 0, 0, false));
+    const grommet = mesh(b.geo(torusX(0.0026, 0.0008, 16)), socket, 0, 0, 0, false);
+    grommet.position.copy(p0).addScaledVector(out, 0.0034);
+    grommet.quaternion.copy(cam.quaternion);
+    g.add(grommet);
+    g.add(mesh(b.geo(new THREE.CylinderGeometry(0.0032, 0.0032, 0.005, 16)), braid, -0.148, 0, 0.031));
     return g;
   }
 
-  private buildSuction(): THREE.Group {
+  /**
+   * 0° coaxial Cup Ring fingers (B601_Cup_Ring_Finger_L/R): CNC aluminium jaw + silicone liner bolted onto each rail
+   * carriage (finger link frames). Closed (q_finger = 0) the flat crush-stop lands meet at y = 0 -> Ø47.2 mm bore;
+   * the carriages' own travel opens the ring, so no extra jaw offset is applied.
+   */
+  private buildWideCup(): THREE.Object3D[] {
     const b = this.bag;
-    const g = new THREE.Group();
-    const anod = b.mat(std(0x39424e, 0.72, 0.3));
-    const black = b.mat(std(0x14171b, 0.65, 0.32));
-    const chrome = b.mat(std(0xe5e9ee, 0.95, 0.08));
-    const brass = b.mat(std(0xc8a24a, 0.9, 0.25));
-    const nitrile = b.mat(std(0x1d4ed8, 0.0, 0.58));
-    const hose = b.mat(
-      new THREE.MeshPhysicalMaterial({ color: 0x67e8f9, metalness: 0, roughness: 0.2, transmission: 0.0, transparent: true, opacity: 0.62, clearcoat: 0.6 })
-    );
+    const t = this.toolAssets;
+    const alu = b.mat(std(0xbcc4cd, 0.82, 0.26));
+    const liner = b.mat(std(0x17393b, 0.02, 0.62));
+    const steel = b.mat(std(0xd0d5db, 0.9, 0.22));
+    const socket = b.mat(std(0x0b0d10, 0.4, 0.6));
+    const out: THREE.Object3D[] = [];
+    for (const [link, s, side] of [
+      ['left_finger', 'L', 1],
+      ['right_finger', 'R', -1],
+    ] as const) {
+      const g = new THREE.Group();
+      addParts(g, t, [
+        [`cup_ring_jaw_${s}`, alu],
+        [`cup_ring_liner_${s}`, liner],
+      ]);
+      // 2x M3 socket caps seated in the flange counterbores (floor x = -0.058, y = ±0.0183, z = ±0.009), axis +X
+      for (const z of [0.009, -0.009]) g.add(capScrew(b, steel, socket, new THREE.Vector3(-0.058, side * 0.0183, z), new THREE.Vector3(1, 0, 0), 0.0026, 0.0028));
+      out.push(this.attach(link, g, `tool_wide_cup_${s === 'L' ? 'left' : 'right'}`));
+    }
+    return out;
+  }
+
+  /**
+   * Dual suction fingers on the B601 rail carriages (finger link frames) + vacuum manifold / solenoid under the
+   * gripper base (end_link, z < -0.0345, clear of the wrist reCamera on +Z) with PU air lines to each moving stem.
+   */
+  private buildSuction(): THREE.Object3D[] {
+    const b = this.bag;
+    const t = this.toolAssets;
+    const pa12 = b.mat(std(0x1c2433, 0.14, 0.6));
+    const brass = b.mat(std(0xc9a14a, 0.88, 0.32));
+    const bellows = b.mat(new THREE.MeshPhysicalMaterial({ color: 0x1d74d8, metalness: 0, roughness: 0.5, sheen: 0.4, sheenColor: new THREE.Color(0x67e8f9) }));
+    const anod = b.mat(std(0x2b323c, 0.72, 0.32));
+    const coil = b.mat(std(0x111418, 0.3, 0.5));
+    const out: THREE.Object3D[] = [];
+    const elbowGeo = b.geo(new THREE.CylinderGeometry(0.0021, 0.0021, 0.006, 12));
+    for (const [link, s] of [
+      ['left_finger', 'L'],
+      ['right_finger', 'R'],
+    ] as const) {
+      const g = new THREE.Group();
+      addParts(g, t, [
+        [`suction_finger_${link === 'left_finger' ? 'left' : 'right'}`, pa12],
+        [`suction_hardware_brass_${s}`, brass],
+        [`suction_bellows_${s}`, bellows],
+      ]);
+      // brass barb elbow on the -Z side of the stem (stem axis y = ±0.018, z = 0)
+      const elbow = mesh(elbowGeo, brass, -0.03, s === 'L' ? 0.018 : -0.018, -0.0115, false);
+      elbow.rotation.x = Math.PI / 2;
+      g.add(elbow);
+      out.push(this.attach(link, g, `tool_suction_${s === 'L' ? 'left' : 'right'}`));
+    }
+    // manifold block x [-0.100, -0.076], y ±0.016, z [-0.0475, -0.0345] under the gripper base + solenoid coil
+    const m = new THREE.Group();
+    m.add(mesh(b.geo(rbox(0.024, 0.032, 0.013, 0.002)), anod, -0.088, 0, -0.041));
+    m.add(mesh(b.geo(rbox(0.014, 0.018, 0.007, 0.0015)), coil, -0.091, 0, -0.051));
+    const barbGeo = b.geo(cylX(0.0021, 0.0021, 0.004, 12));
+    for (const y of [0.01, -0.01]) m.add(mesh(barbGeo, brass, -0.074, y, -0.044, false));
     this.suctionLed = b.mat(std(0x0b1220, 0.1, 0.35, { emissive: new THREE.Color(0x22d3ee), emissiveIntensity: 0.05 }));
-    // link6 flange adapter
-    g.add(mesh(b.geo(cylX(0.031, 0.031, 0.01, 32)), black, -0.15, 0, 0));
-    // manifold block
-    g.add(mesh(b.geo(rbox(0.082, 0.062, 0.062, 0.006, 3)), anod, -0.104, 0, 0));
-    const portGeo = b.geo(cylX(0.004, 0.004, 0.003, 12));
-    for (const y of [-0.018, 0.018]) for (const z of [-0.018, 0.018]) g.add(mesh(portGeo, black, -0.0625, y, z, false));
-    // brass fitting on +Z and coiled translucent air line running back to the flange
-    const fit = new THREE.Group();
-    fit.add(mesh(b.geo(new THREE.CylinderGeometry(0.0055, 0.0055, 0.006, 6).rotateX(Math.PI / 2)), brass, 0, 0, 0.034));
-    fit.add(mesh(b.geo(new THREE.CylinderGeometry(0.0035, 0.0035, 0.01, 16).rotateX(Math.PI / 2)), brass, 0, 0, 0.041));
-    fit.position.set(-0.085, 0, 0);
-    g.add(fit);
-    const pts: THREE.Vector3[] = [];
-    const turns = 5;
-    for (let i = 0; i <= 160; i++) {
-      const t = i / 160;
-      const a = t * turns * Math.PI * 2;
-      pts.push(new THREE.Vector3(-0.088 - t * 0.058, Math.sin(a) * 0.008, 0.052 + Math.cos(a) * 0.008));
+    m.add(mesh(b.geo(box(0.0006, 0.005, 0.0026)), this.suctionLed, -0.0757, 0, -0.0385, false));
+    out.push(this.attach('end_link', m, 'tool_suction_manifold'));
+    // translucent PU air lines (end_link frame), re-shaped as the carriages slide
+    const hose = b.mat(new THREE.MeshPhysicalMaterial({ color: 0x9ae6f5, metalness: 0, roughness: 0.18, transparent: true, opacity: 0.6, clearcoat: 0.6 }));
+    this.suctionTubes = [];
+    for (const side of [1, -1] as const) {
+      const tube = new THREE.Mesh(new THREE.BufferGeometry(), hose);
+      tube.castShadow = false;
+      m.add(tube);
+      this.suctionTubes.push({ mesh: tube, side });
     }
-    const curve = new THREE.CatmullRomCurve3([new THREE.Vector3(-0.085, 0, 0.046), ...pts]);
-    g.add(mesh(b.geo(new THREE.TubeGeometry(curve, 220, 0.0022, 8, false)), hose, 0, 0, 0, false));
-    // chrome telescoping stem
-    g.add(mesh(b.geo(cylX(0.012, 0.012, 0.026, 28)), chrome, -0.05, 0, 0));
-    g.add(mesh(b.geo(torusX(0.0122, 0.0012, 28)), black, -0.037, 0, 0, false));
-    g.add(mesh(b.geo(cylX(0.0085, 0.0085, 0.022, 28)), chrome, -0.026, 0, 0));
-    // LED ring on the manifold face
-    g.add(mesh(b.geo(torusX(0.019, 0.0022, 40)), this.suctionLed, -0.0628, 0, 0, false));
-    // multi-ribbed bellows cup x in [-0.016, 0]
-    const prof: Array<[number, number]> = [[0.0001, -0.016], [0.0082, -0.016]];
-    const ribs = 3;
-    for (let i = 0; i < ribs; i++) {
-      const x0 = -0.016 + (i * 0.011) / ribs;
-      prof.push([0.0125, x0 + 0.0018], [0.0088, x0 + 0.0036]);
-    }
-    prof.push([0.0115, -0.0045], [0.0158, -0.0012], [0.0162, 0], [0.0148, 0], [0.0098, -0.0028], [0.0001, -0.003]);
-    g.add(mesh(b.geo(latheX(prof, 40)), nitrile, 0, 0, 0));
-    return g;
+    return out;
   }
 
-  private buildScrewdriver(): THREE.Group {
-    const b = this.bag;
-    const g = new THREE.Group();
-    const gun = b.mat(std(0x3a3f47, 0.8, 0.32));
-    const black = b.mat(std(0x121418, 0.6, 0.35));
-    const chrome = b.mat(std(0xe8ecf0, 0.96, 0.07));
-    const s2 = b.mat(std(0x9aa3ad, 0.9, 0.22));
-    this.driverLed = b.mat(std(0x0b0f14, 0.1, 0.3, { emissive: new THREE.Color(0x4ade80), emissiveIntensity: 0.05 }));
-    g.add(mesh(b.geo(cylX(0.031, 0.031, 0.01, 32)), black, -0.15, 0, 0));
-    // gunmetal motor body x in [-0.145, -0.075] with cooling flutes
-    g.add(mesh(b.geo(cylX(0.022, 0.022, 0.07, 40)), gun, -0.11, 0, 0));
-    const finGeo = b.geo(cylX(0.0238, 0.0238, 0.0022, 40));
-    for (let i = 0; i < 7; i++) g.add(mesh(finGeo, black, -0.14 + i * 0.0075, 0, 0, false));
-    const slotGeo = b.geo(box(0.03, 0.003, 0.0015));
-    for (let k = 0; k < 10; k++) {
-      const a = (k / 10) * Math.PI * 2;
-      const s = mesh(slotGeo, black, -0.094, Math.cos(a) * 0.0219, Math.sin(a) * 0.0219, false);
-      s.rotation.x = a;
-      g.add(s);
+  /** Rebuilds the two air lines from the manifold barbs to the finger elbows when the finger travel changed. */
+  private updateSuctionTubes(): void {
+    if (!this.suctionTubes.length || Math.abs(this.finger - this.tubeFinger) < 0.0004) return;
+    this.tubeFinger = this.finger;
+    for (const { mesh: tube, side } of this.suctionTubes) {
+      // finger joints are pure ±Y translations of the rail carriages in end_link
+      const y = side * (0.018 + this.finger);
+      const start = new THREE.Vector3(-0.072, side * 0.01, -0.044);
+      const end = new THREE.Vector3(-0.03, y, -0.0145);
+      const curve = new THREE.CatmullRomCurve3([
+        start,
+        new THREE.Vector3(-0.064, side * 0.012, -0.047),
+        new THREE.Vector3(-0.05, (side * 0.012 + y) / 2, -0.04),
+        new THREE.Vector3(-0.034, y, -0.026),
+        end,
+      ]);
+      tube.geometry.dispose();
+      tube.geometry = new THREE.TubeGeometry(curve, 28, 0.0017, 8, false);
     }
-    // torque LED collar
-    g.add(mesh(b.geo(cylX(0.0226, 0.0226, 0.004, 40)), this.driverLed, -0.073, 0, 0, false));
-    // nose cone, chrome collet
-    g.add(mesh(b.geo(latheX([[0.0001, -0.071], [0.022, -0.071], [0.018, -0.064], [0.011, -0.06], [0.0001, -0.06]], 40)), gun, 0, 0, 0));
-    g.add(mesh(b.geo(cylX(0.0085, 0.0095, 0.016, 32)), chrome, -0.052, 0, 0));
-    g.add(mesh(b.geo(torusX(0.009, 0.0012, 24)), chrome, -0.047, 0, 0, false));
-    // S2 hex bit x in [-0.044, 0] rotating about the tool axis
+  }
+
+  /**
+   * Fixed-mount screwdriver (replaces the gripper): CF-PETG stator with MGN7 rail / springs / switch, floating
+   * SD-CA300L carriage that compresses 3 mm toward -X_end while driving, PH1 bit spinning about +X at spindleRpm.
+   */
+  private buildScrewdriver(): THREE.Object3D[] {
+    const b = this.bag;
+    const t = this.toolAssets;
+    const fixed = new THREE.Group();
+    addParts(fixed, t, [
+      ['sd_body', b.mat(std(0x1a1e24, 0.12, 0.66))],
+      ['sd_rail', b.mat(std(0xdfe4ea, 0.92, 0.14))],
+      ['sd_springs', b.mat(std(0xa9b2bc, 0.85, 0.3))],
+      ['sd_switch', b.mat(std(0x111418, 0.3, 0.5))],
+    ]);
+    // status LED on the switch housing top face (sd_switch z max 0.0304)
+    this.driverLed = b.mat(std(0x0b0f14, 0.1, 0.3, { emissive: new THREE.Color(0x4ade80), emissiveIntensity: 0.05 }));
+    fixed.add(mesh(b.geo(box(0.004, 0.0028, 0.0005)), this.driverLed, -0.0574, -0.0144, 0.0306, false));
+
+    const carriage = new THREE.Group();
+    addParts(carriage, t, [
+      ['sd_carriage_clamp', b.mat(std(0x262b33, 0.25, 0.55))],
+      ['sd_driver_housing', b.mat(std(0x3b4048, 0.78, 0.34))],
+      ['sd_guide_holder', b.mat(std(0x2a2f37, 0.6, 0.4))],
+      ['sd_guide_sleeve', b.mat(std(0xc3c9d0, 0.88, 0.3))],
+    ]);
+    this.driverCarriage = carriage;
+
     const bit = new THREE.Group();
-    bit.add(mesh(b.geo(cylX(0.003, 0.003, 0.038, 6)), s2, -0.025, 0, 0));
-    bit.add(mesh(b.geo(latheX([[0.003, -0.006], [0.0012, -0.0006], [0.0001, 0]], 6)), s2, 0, 0, 0));
-    g.add(bit);
+    addParts(bit, t, [['sd_ph1_bit', b.mat(std(0x9aa3ad, 0.9, 0.22))]]);
+    bit.position.set(...t.poses.screwdriver_bit_origin_end_link);
     this.driverBit = bit;
-    return g;
+    return [this.attach('end_link', fixed, 'tool_screwdriver_fixed'), this.attach('end_link', carriage, 'tool_screwdriver_carriage'), this.attach('end_link', bit, 'tool_screwdriver_bit')];
   }
 
   dispose(): void {
     this.object.removeFromParent();
-    // Shared arm geometry stays cached at module level; only per-instance resources are freed.
+    this.suctionTubes.forEach((s) => s.mesh.geometry.dispose());
+    // Shared arm / tool geometry stays cached at module level; only per-instance resources are freed.
     this.bag.dispose();
   }
 }

@@ -5,7 +5,20 @@
  */
 
 import * as THREE from 'three';
-import type { GeomMeta, SimSnapshot } from '../adapters/types.ts';
+import type {
+  FailureVisualSpec,
+  GeomMeta,
+  JobRunConfig,
+  LevelControls,
+  LoadoutSlotId,
+  SandboxWorkflowSpec,
+  SimSnapshot,
+  VisionPipelineSpec,
+  VisionPresetId,
+} from '../adapters/types.ts';
+import { DIVIDER_WALL_TOP_M, computeDynamicClearance, resolveVisionPipeline } from '../engine/levels.ts';
+import { getLang, pick } from '../i18n/index.ts';
+import { buildAuthenticReCameraUnit, buildReCameraUnit, type ToolAssets } from './RobotVisual.ts';
 import {
   ResourceBag,
   box,
@@ -19,6 +32,10 @@ import {
   std,
   torusZ,
 } from './three/resources.ts';
+
+/** Scan cone latch after the last io.recamera_scan, and the fade-out tail inside it (seconds, wall clock). */
+const SCAN_HOLD_S = 1.5;
+const SCAN_FADE_S = 0.4;
 
 export type SceneKind = 'coffee' | 'pcb' | 'screw' | 'so101' | 'none';
 
@@ -68,6 +85,63 @@ function translation(x: number, y: number, z: number): THREE.Matrix4 {
   return new THREE.Matrix4().makeTranslation(x, y, z);
 }
 
+/** Failure IO flag: 1 / true / any positive number. */
+function ioFlag(io: Record<string, boolean | number>, k: string): boolean {
+  const v = io[k];
+  return v === true || (typeof v === 'number' && v > 0);
+}
+
+function ioNum(io: Record<string, boolean | number>, k: string): number | null {
+  const v = io[k];
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
+}
+
+const easeOutCubic = (k: number): number => 1 - Math.pow(1 - Math.min(1, Math.max(0, k)), 3);
+
+/** Paper cup geometry (cup geom frame = cylinder centre). */
+const CUP_HZ = 0.035;
+const CUP_RB = 0.019;
+const CUP_RT = 0.025;
+const CUP_TIP_RAD = THREE.MathUtils.degToRad(72);
+
+/** Crush weight over the normalized cup height u (0 bottom .. 1 rim): flat base, peak in the upper band, 0.85 at the rim. */
+function crushWeight(u: number): number {
+  const k = Math.min(1, Math.max(0, (u - 0.08) / 0.55));
+  const s = k * k * (3 - 2 * k);
+  return s * (1 - 0.15 * Math.min(1, Math.max(0, (u - 0.75) / 0.25)));
+}
+
+interface Droplet {
+  mesh: THREE.Mesh;
+  vel: THREE.Vector3;
+  p0: THREE.Vector3;
+  settled: boolean;
+}
+
+interface Spark {
+  mesh: THREE.Mesh;
+  vel: THREE.Vector3;
+  p0: THREE.Vector3;
+}
+
+export interface ParamPreviewState {
+  openSlot: LoadoutSlotId | null;
+  sceneId: string;
+  config: JobRunConfig;
+  controls: LevelControls;
+  running: boolean;
+  isSandbox?: boolean;
+  visionPreset?: VisionPresetId;
+  visionPipeline?: VisionPipelineSpec;
+  sandboxWorkflow?: SandboxWorkflowSpec;
+}
+
+export interface WristCameraPose {
+  pos: [number, number, number];
+  dir: [number, number, number];
+  up: [number, number, number];
+}
+
 export class SceneVisuals {
   /** Decorative environment (studio + workstation): hidden during policy_cam capture. */
   readonly root = new THREE.Group();
@@ -104,11 +178,126 @@ export class SceneVisuals {
     active: boolean;
   }> = [];
   private lastSimT = -1;
+  /** reCamera scan cone + detection reticle (under root, so hidden from policy_cam captures). */
+  private readonly scanFx = new THREE.Group();
+  private readonly scanCone = new THREE.Group();
+  private readonly reticle = new THREE.Group();
+  private readonly reticleSpin = new THREE.Group();
+  private scanBeamMat: THREE.MeshBasicMaterial | null = null;
+  private scanRibMat: THREE.LineBasicMaterial | null = null;
+  /** Wall-clock seconds the scan cone stays up after the last io.recamera_scan (render-only; no sim effect). */
+  private scanHoldTimer = 0;
+  private reticleMats: THREE.MeshBasicMaterial[] = [];
+  private reticleLockRing: THREE.Mesh | null = null;
+  private reticleLockMat: THREE.MeshBasicMaterial | null = null;
+  private servoTrackingActive = false;
+  private readonly reticleTarget = new THREE.Vector3();
+  private reticleFresh = true;
+  /** Decoded tools.bin (null until loaded); the SO-101 wrist camera upgrades from the procedural fallback when it lands. */
+  private toolAssets: ToolAssets | null = null;
+  private so101Wrist: THREE.Group | null = null;
+  private lastTcp: THREE.Vector3 | null = null;
+  private wristCamPoseGetter: (() => WristCameraPose | null) | null = null;
+
+  // ---- failure visualization (all under root -> hidden from policy_cam captures)
+  private readonly failFx = new THREE.Group();
+  private metasByName = new Map<string, GeomMeta>();
+  private lastGeomPos: Float32Array | null = null;
+  private activeTargetGeom: string | undefined;
+  private activeObstacleGeom: string | undefined;
+  /** Per-scene deformable cup handles (rebuilt with the props). */
+  private cupTiltPivot: THREE.Group | null = null;
+  private cupDeform: Array<{ geo: THREE.BufferGeometry; base: Float32Array; baseN: Float32Array }> = [];
+  private cupRim: THREE.Mesh | null = null;
+  private cupLiquid: Array<{ obj: THREE.Object3D; z: number }> = [];
+  private cupCrush = 0;
+  private cupCrushTarget = 0;
+  private cupTilt = 0;
+  private cupTiltTarget = 0;
+  private readonly cupWorld = new THREE.Vector3(0.27, -0.1, 0.035);
+  /** Height of the cup bottom above the worktop: a tipped cup is lowered by this so it rests on the mat. */
+  private cupRestDrop = 0;
+  private obstacleMats: Array<{
+    name: string;
+    geomId: number;
+    fallbackPos: [number, number, number];
+    mat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial;
+    baseColor: number;
+    baseEmissive: number;
+    baseIntensity: number;
+  }> = [];
+  private binLiners = new Map<string, { mat: THREE.MeshStandardMaterial; baseHex: number }>();
+  private alarmBinGeom = 'outfeed_mat';
+  /** Pickup mat footprint (cx, cy, hx, hy, topZ) so the puddle sits above it instead of z-fighting. */
+  private pickupRect: [number, number, number, number, number] | null = null;
+  // splash + puddle
+  private readonly splash = new THREE.Group();
+  private droplets: Droplet[] = [];
+  private spillT = -1;
+  private readonly puddle = new THREE.Group();
+  private puddleT = -1;
+  private puddleMat: THREE.MeshPhysicalMaterial | null = null;
+  private foamMat: THREE.MeshPhysicalMaterial | null = null;
+  private dropFluidMat: THREE.MeshPhysicalMaterial | null = null;
+  private dropFoamMat: THREE.MeshPhysicalMaterial | null = null;
+  // vacuum leak vortex
+  private readonly vortex = new THREE.Group();
+  private readonly vortexSpin = new THREE.Group();
+  private vortexRings: THREE.Mesh[] = [];
+  private vortexStreaks: THREE.Mesh[] = [];
+  private vortexMats: THREE.MeshBasicMaterial[] = [];
+  // collision burst
+  private readonly crash = new THREE.Group();
+  private sparks: Spark[] = [];
+  private sparkMat: THREE.MeshBasicMaterial | null = null;
+  private shockRings: THREE.Mesh[] = [];
+  private crashKey = '';
+  private crashPos: [number, number, number] | null = null;
+  private crashT = -1;
+  // blind miss ghost + aruco bracket
+  private readonly ghost = new THREE.Group();
+  private ghostCup: THREE.Mesh | null = null;
+  private ghostBox: THREE.Mesh | null = null;
+  private ghostLine: THREE.Line | null = null;
+  private ghostEnd: THREE.Mesh | null = null;
+  private ghostMats: THREE.Material[] = [];
+  private readonly aruco = new THREE.Group();
+  private arucoMat: THREE.MeshBasicMaterial | null = null;
+  // tool mismatch / ION / static pulses
+  private readonly toolMismatch = new THREE.Group();
+  private toolMismatchMat: THREE.MeshBasicMaterial | null = null;
+  private toolMismatchBaseScale = 1;
+  private passAlarm = false;
+  private readonly ionHalo = new THREE.Group();
+  private ionSprites: THREE.Sprite[] = [];
+  private ionRingMat: THREE.MeshBasicMaterial | null = null;
+  private readonly staticPulse = new THREE.Group();
+  private staticRings: THREE.Mesh[] = [];
+  private staticGlow: THREE.Sprite | null = null;
+  private staticT = 0;
+  // mid-run COLLISION_HOLD torque-shield pulse
+  private readonly holdShield = new THREE.Group();
+  private holdRings: THREE.Mesh[] = [];
+  private holdBadge: THREE.Sprite | null = null;
+  private holdBadgeTex: THREE.CanvasTexture | null = null;
+  private holdBadgeLang = '';
+  private holdT = 0;
+
+  // ---- live spatial parameter previews (under root -> hidden from policy_cam captures)
+  private readonly paramFx = new THREE.Group();
+  private paramBag = new ResourceBag();
+  private paramPreview: ParamPreviewState | null = null;
+  private paramPreviewKey = '';
+  private paramPreviewLang = '';
 
   constructor() {
     this.root.name = 'scene_visuals';
-    this.root.add(this.studio, this.workstation, this.props);
+    this.paramFx.name = 'param_fx';
+    this.paramFx.visible = false;
+    this.root.add(this.studio, this.workstation, this.props, this.scanFx, this.failFx, this.paramFx);
     this.buildStudio();
+    this.buildScanFx();
+    this.buildFailureFx();
   }
 
   get sceneKind(): SceneKind {
@@ -451,6 +640,126 @@ export class SceneVisuals {
     this.studio.add(floor);
   }
 
+  // ---------------------------------------------------------------- reCamera scan FX
+
+  /**
+   * Unit cone with its apex at the origin opening along local -Y (base circle radius 1 at y = -1),
+   * scaled/oriented per snapshot; plus a table reticle (rings + ticks) in the XY plane.
+   */
+  private buildScanFx(): void {
+    const b = this.shared;
+    this.scanFx.name = 'recamera_scan_fx';
+    const fx = (opacity: number, color: number) =>
+      b.mat(new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthWrite: false, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, toneMapped: false }));
+
+    const coneGeo = b.geo(new THREE.ConeGeometry(1, 1, 40, 1, true));
+    coneGeo.translate(0, -0.5, 0); // ConeGeometry apex is at +h/2: move it to the origin, base to y = -1
+    this.scanBeamMat = fx(0.12, 0x22d3ee);
+    const beam = new THREE.Mesh(coneGeo, this.scanBeamMat);
+    beam.renderOrder = 20;
+    // ribs: 8 rays apex -> rim + rim circle
+    const pts: number[] = [];
+    const n = 8;
+    for (let i = 0; i < n; i++) {
+      const a = (i / n) * Math.PI * 2;
+      pts.push(0, 0, 0, Math.cos(a), -1, Math.sin(a));
+    }
+    const seg = 48;
+    for (let i = 0; i < seg; i++) {
+      const a0 = (i / seg) * Math.PI * 2;
+      const a1 = ((i + 1) / seg) * Math.PI * 2;
+      pts.push(Math.cos(a0), -1, Math.sin(a0), Math.cos(a1), -1, Math.sin(a1));
+    }
+    const ribGeo = b.geo(new THREE.BufferGeometry());
+    ribGeo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+    this.scanRibMat = b.mat(new THREE.LineBasicMaterial({ color: 0x67e8f9, transparent: true, opacity: 0.6, depthWrite: false, toneMapped: false }));
+    const ribs = new THREE.LineSegments(ribGeo, this.scanRibMat);
+    ribs.renderOrder = 21;
+    this.scanCone.add(beam, ribs);
+    this.scanCone.visible = false;
+
+    const cyan = fx(0.85, 0x38bdf8);
+    const emerald = fx(0.9, 0x38bdf8);
+    const soft = fx(0.18, 0x38bdf8);
+    this.reticleMats = [cyan, emerald, soft];
+    const ring = (r0: number, r1: number, mat: THREE.Material, segs = 56) => {
+      const m = new THREE.Mesh(b.geo(new THREE.RingGeometry(r0, r1, segs)), mat);
+      m.renderOrder = 22;
+      return m;
+    };
+    this.reticle.add(ring(0, 0.036, soft, 48), ring(0.033, 0.036, cyan), ring(0.012, 0.0145, emerald, 40));
+    this.reticleLockMat = fx(0.92, 0x34d399);
+    this.reticleLockRing = new THREE.Mesh(b.geo(new THREE.RingGeometry(0.020, 0.0235, 48)), this.reticleLockMat);
+    this.reticleLockRing.renderOrder = 23;
+    this.reticleLockRing.visible = false;
+    this.reticle.add(this.reticleLockRing);
+    // broken outer arc + tick crosshairs spin slowly
+    for (let i = 0; i < 4; i++) {
+      const arc = new THREE.Mesh(b.geo(new THREE.RingGeometry(0.042, 0.0445, 16, 1, i * (Math.PI / 2) + 0.25, Math.PI / 2 - 0.5)), cyan);
+      arc.renderOrder = 22;
+      this.reticleSpin.add(arc);
+      const tick = new THREE.Mesh(b.geo(new THREE.PlaneGeometry(0.014, 0.0018)), emerald);
+      const a = i * (Math.PI / 2);
+      tick.position.set(Math.cos(a) * 0.024, Math.sin(a) * 0.024, 0);
+      tick.rotation.z = a;
+      tick.renderOrder = 22;
+      this.reticleSpin.add(tick);
+    }
+    this.reticle.add(this.reticleSpin);
+    this.reticle.visible = false;
+    this.scanFx.add(this.scanCone, this.reticle);
+  }
+
+  private updateScanFx(snap: SimSnapshot, io: Record<string, boolean | number>): void {
+    const tracking = io['servo_tracking'] === true || io['servo_tracking'] === 1;
+    this.servoTrackingActive = tracking;
+    if (this.scanBeamMat) {
+      this.scanBeamMat.color.setHex(tracking ? 0x10b981 : 0x38bdf8);
+    }
+    if (this.scanRibMat) {
+      this.scanRibMat.color.setHex(tracking ? 0x34d399 : 0x38bdf8);
+    }
+    const [outerMat, innerMat, softMat] = this.reticleMats;
+    if (outerMat) outerMat.color.setHex(tracking ? 0x10b981 : 0x38bdf8);
+    if (innerMat) innerMat.color.setHex(tracking ? 0x34d399 : 0x38bdf8);
+    if (softMat) softMat.color.setHex(tracking ? 0x10b981 : 0x38bdf8);
+    if (this.reticleLockRing) this.reticleLockRing.visible = tracking;
+
+    const dx = io['detected_x'];
+    const dy = io['detected_y'];
+    const detected = typeof dx === 'number' && typeof dy === 'number';
+    if (detected) {
+      this.reticleTarget.set(dx, dy, 0.004);
+      if (!this.reticle.visible || this.reticleFresh) this.reticle.position.copy(this.reticleTarget);
+      this.reticleFresh = false;
+      this.reticle.visible = true;
+    } else {
+      this.reticle.visible = false;
+      this.reticleFresh = true;
+    }
+    if (io['recamera_scan'] === true && snap.tcp) {
+      const [x, y, z] = snap.tcp;
+      const apex = new THREE.Vector3(x - 0.03, y, Math.max(0.14, z + 0.05));
+      const target = new THREE.Vector3(Number(io['detected_x'] ?? 0.28), Number(io['detected_y'] ?? -0.05), 0.01);
+      const dir = target.clone().sub(apex);
+      const len = Math.max(0.02, dir.length());
+      dir.normalize();
+      this.scanCone.position.copy(apex);
+      this.scanCone.quaternion.setFromUnitVectors(new THREE.Vector3(0, -1, 0), dir);
+      const r = len * Math.tan(THREE.MathUtils.degToRad(24));
+      this.scanCone.scale.set(r, len, r);
+      this.scanCone.visible = true;
+      this.scanHoldTimer = SCAN_HOLD_S;
+    } else if (snap.simTimeS <= 1e-6) {
+      // reset / idle: drop any latched cone immediately
+      this.scanHoldTimer = 0;
+      this.scanCone.visible = false;
+      this.servoTrackingActive = false;
+      if (this.reticleLockRing) this.reticleLockRing.visible = false;
+    }
+    // otherwise keep the last pose; animate() counts the latch down and fades it out
+  }
+
   // ---------------------------------------------------------------- workstation
 
   private buildWorkstation(t: Table): void {
@@ -547,10 +856,12 @@ export class SceneVisuals {
 
   /** Rebuilds props for the scene; returns the geom ids whose raw MuJoCo mesh must be hidden. */
   rebuild(sceneId: string, metas: GeomMeta[]): Set<number> {
+    this.clearFailureFx();
     this.clearProps();
     this.kind = detectSceneKind(sceneId, metas);
     const byName = new Map<string, GeomMeta>();
     for (const m of metas) if (m.name && !byName.has(m.name)) byName.set(m.name, m);
+    this.metasByName = byName;
     const hidden = new Set<number>();
     const hide = (...names: string[]): void => {
       for (const n of names) {
@@ -576,7 +887,15 @@ export class SceneVisuals {
     else if (this.kind === 'pcb') this.buildPcb(ctx);
     else if (this.kind === 'screw') this.buildScrew(ctx);
     else if (this.kind === 'so101') this.buildSo101(ctx);
+    if (this.paramPreview) {
+      this.rebuildParamFx();
+      this.updateParamFxVisibility();
+    }
     return hidden;
+  }
+
+  hasDividerWall(): boolean {
+    return this.metasByName.has('divider_wall');
   }
 
   private anchor(obj: THREE.Object3D, meta: GeomMeta | undefined, offset: THREE.Matrix4 | null = null): void {
@@ -595,6 +914,7 @@ export class SceneVisuals {
     this.propBag.dispose();
     this.propBag = new ResourceBag();
     this.anchors = [];
+    this.so101Wrist = null;
     this.brewBar = null;
     this.stream = null;
     this.steam = [];
@@ -606,6 +926,27 @@ export class SceneVisuals {
     this.screws = [];
     this.brewOn = false;
     this.lastSimT = -1;
+    this.cupTiltPivot = null;
+    this.cupDeform = [];
+    this.cupRim = null;
+    this.cupLiquid = [];
+    this.cupCrush = 0;
+    this.cupCrushTarget = 0;
+    this.cupTilt = 0;
+    this.cupTiltTarget = 0;
+    this.metasByName.clear();
+    this.lastGeomPos = null;
+    this.obstacleMats = [];
+    this.binLiners.clear();
+    this.pickupRect = null;
+    this.clearParamFx();
+  }
+
+  private clearParamFx(): void {
+    this.paramFx.clear();
+    this.paramBag.dispose();
+    this.paramBag = new ResourceBag();
+    this.paramPreviewKey = '';
   }
 
   // ---------------------------------------------------------------- coffee kiosk
@@ -627,8 +968,18 @@ export class SceneVisuals {
       const p = column.pos ?? [0.41, 0.1, 0.12];
       this.machineOrigin.set(p[0], p[1], p[2] - 0.12);
       const m = new THREE.Group();
-      // housing (column envelope x +-0.04, y +-0.065, z 0..0.24)
-      m.add(mesh(b.geo(rbox(0.08, 0.124, 0.24, 0.008, 3)), obsidian, 0, 0, 0.12));
+      // housing (column envelope x +-0.04, y +-0.065, z 0..0.24) gets its own material so collision flash won't tint btn_post/handle
+      const colMat = b.mat(std(0x15181d, 0.35, 0.5, { emissive: new THREE.Color(0x000000), emissiveIntensity: 0 }));
+      this.obstacleMats.push({
+        name: 'espresso_column',
+        geomId: column.id,
+        fallbackPos: [p[0], p[1], p[2]],
+        mat: colMat,
+        baseColor: 0x15181d,
+        baseEmissive: 0x000000,
+        baseIntensity: 0,
+      });
+      m.add(mesh(b.geo(rbox(0.08, 0.124, 0.24, 0.008, 3)), colMat, 0, 0, 0.12));
       // beveled stainless side panels with vent louvers
       const panelGeo = b.geo(rbox(0.07, 0.004, 0.2, 0.0018, 2));
       const louverGeo = b.geo(rbox(0.04, 0.0016, 0.0035, 0.0007, 1));
@@ -744,22 +1095,60 @@ export class SceneVisuals {
       hide('cup', 'coffee_top');
       this.cupGeomId = cup.id;
       const g = new THREE.Group();
+      // deformable cup lives in a tilt pivot under the anchor (crush deforms vertices, tip rotates the pivot)
+      const pivot = new THREE.Group();
+      pivot.name = 'cup_tilt_pivot';
+      g.add(pivot);
+      this.cupTiltPivot = pivot;
       const paper = b.mat(std(0xf7f5f0, 0, 0.62, { side: THREE.DoubleSide }));
-      const hz = 0.035;
-      const rb = 0.019;
-      const rt = 0.025;
+      const hz = CUP_HZ;
+      const rb = CUP_RB;
+      const rt = CUP_RT;
       const r = (z: number): number => rb + ((z + hz) / (2 * hz)) * (rt - rb);
-      g.add(mesh(b.geo(latheZ([[0.0001, -hz], [rb, -hz], [rt, hz]], 40)), paper));
-      g.add(mesh(b.geo(latheZ([[rt - 0.0012, hz - 0.0005], [rb - 0.0012, -hz + 0.002], [0.0001, -hz + 0.002]], 40)), paper, 0, 0, 0, false));
-      g.add(mesh(b.geo(torusZ(rt, 0.0014, 40)), paper, 0, 0, hz, false));
+      const RINGS = 12;
+      const RADIAL = 48;
+      const outer: Array<[number, number]> = [[0.0001, -hz]];
+      for (let i = 0; i < RINGS; i++) {
+        const z = -hz + (i / (RINGS - 1)) * 2 * hz;
+        outer.push([r(z), z]);
+      }
+      const inner: Array<[number, number]> = [];
+      for (let i = RINGS - 1; i >= 0; i--) {
+        const z = -hz + 0.002 + (i / (RINGS - 1)) * (2 * hz - 0.0025);
+        inner.push([r(z) - 0.0012, z]);
+      }
+      inner.push([0.0001, -hz + 0.002]);
       const sleeve = b.mat(std(0xffffff, 0, 0.8, { map: this.sleeveTexture(), bumpMap: this.ribTexture(), bumpScale: 0.6 }));
       const z0 = -0.016;
       const z1 = 0.018;
-      g.add(mesh(b.geo(cylZ(r(z1) + 0.0012, r(z0) + 0.0012, z1 - z0, 48, true)), sleeve, 0, 0, (z0 + z1) / 2, false));
+      const sleeveGeo = new THREE.CylinderGeometry(r(z1) + 0.0012, r(z0) + 0.0012, z1 - z0, RADIAL, 10, true);
+      sleeveGeo.rotateX(Math.PI / 2);
+      sleeveGeo.translate(0, 0, (z0 + z1) / 2);
+      const parts: Array<[THREE.BufferGeometry, THREE.Material, boolean]> = [
+        [b.geo(latheZ(outer, RADIAL)), paper, true],
+        [b.geo(latheZ(inner, RADIAL)), paper, false],
+        [b.geo(sleeveGeo), sleeve, false],
+      ];
+      for (const [geo, m, shadow] of parts) {
+        pivot.add(mesh(geo, m, 0, 0, 0, shadow));
+        const pos = geo.getAttribute('position') as THREE.BufferAttribute;
+        if (!geo.getAttribute('normal')) geo.computeVertexNormals();
+        const nrm = geo.getAttribute('normal') as THREE.BufferAttribute;
+        pos.setUsage(THREE.DynamicDrawUsage);
+        nrm.setUsage(THREE.DynamicDrawUsage);
+        this.cupDeform.push({ geo, base: Float32Array.from(pos.array as Float32Array), baseN: Float32Array.from(nrm.array as Float32Array) });
+      }
+      this.cupRim = mesh(b.geo(torusZ(rt, 0.0014, RADIAL)), paper, 0, 0, hz, false);
+      pivot.add(this.cupRim);
       const coffee = b.mat(std(0x2b1408, 0, 0.25));
-      g.add(mesh(b.geo(new THREE.CircleGeometry(rt - 0.0016, 40)), coffee, 0, 0, hz - 0.004, false));
+      const disc = mesh(b.geo(new THREE.CircleGeometry(rt - 0.0016, 40)), coffee, 0, 0, hz - 0.004, false);
       const crema = b.mat(std(0xc08a4e, 0, 0.4));
-      g.add(mesh(b.geo(new THREE.RingGeometry(0.008, 0.0215, 40)), crema, 0, 0, hz - 0.0038, false));
+      const cremaRing = mesh(b.geo(new THREE.RingGeometry(0.008, 0.0215, 40)), crema, 0, 0, hz - 0.0038, false);
+      pivot.add(disc, cremaRing);
+      this.cupLiquid = [
+        { obj: disc, z: hz - 0.004 },
+        { obj: cremaRing, z: hz - 0.0038 },
+      ];
       this.anchor(g, cup);
     }
 
@@ -769,12 +1158,16 @@ export class SceneVisuals {
       hide('pickup_mat');
       const sx = (pmat.size[0] || 0.065) * 2;
       const sy = (pmat.size[1] || 0.065) * 2;
+      const pp = pmat.pos ?? [0.25, -0.16, 0.001];
+      this.pickupRect = [pp[0], pp[1], sx / 2, sy / 2, pp[2] + 0.0005 + 0.0015];
       const g = new THREE.Group();
       const sil = b.mat(std(0x1e2733, 0, 0.75, { bumpMap: this.ribTexture(), bumpScale: 0.5 }));
       g.add(mesh(b.geo(rbox(sx, sy, 0.003, 0.0012)), sil, 0, 0, 0.0005));
       this.targetRing = b.mat(new THREE.MeshBasicMaterial({ color: 0x22d3ee, transparent: true, opacity: 0.85, toneMapped: false, side: THREE.DoubleSide }));
-      g.add(mesh(b.geo(new THREE.RingGeometry(0.03, 0.034, 48)), this.targetRing, 0, 0, 0.0022, false));
-      g.add(mesh(b.geo(new THREE.RingGeometry(0.046, 0.0475, 48)), this.targetRing, 0, 0, 0.0022, false));
+      // target rings centred where the served upright cup lands (world ~(0.274, -0.145)); outer edge stays
+      // inside the ±0.065 mat with ~3 mm margin (0.024 + 0.038 = 0.062 <= 0.065)
+      g.add(mesh(b.geo(new THREE.RingGeometry(0.028, 0.0315, 48)), this.targetRing, 0.024, 0.015, 0.0022, false));
+      g.add(mesh(b.geo(new THREE.RingGeometry(0.0365, 0.038, 48)), this.targetRing, 0.024, 0.015, 0.0022, false));
       this.anchor(g, pmat);
     }
 
@@ -799,6 +1192,187 @@ export class SceneVisuals {
       g.add(mesh(b.geo(lathe), b.mat(std(0xa0522d, 0.9, 0.3))));
       g.add(mesh(b.geo(new THREE.CircleGeometry(R * 0.98, 40)), b.mat(std(0xd8dde3, 0.95, 0.2)), 0, 0, hh + 0.0002, false));
       this.anchor(g, pod);
+    }
+
+    this.buildSharedCellObstacles(ctx);
+  }
+
+  /** Builds shared CAD obstacle props (`divider_wall`, `aoi_column`, `shuttle_housing`, `shuttle_arm`) for any cell. */
+  private buildSharedCellObstacles(ctx: { byName: Map<string, GeomMeta>; hide: (...n: string[]) => void }): void {
+    const { byName, hide } = ctx;
+    const wall = byName.get('divider_wall');
+    const aoiCol = byName.get('aoi_column');
+    const aoiHead = byName.get('aoi_scanner_head');
+    const shuttleHousing = byName.get('shuttle_housing');
+    const shuttleArm = byName.get('shuttle_arm');
+    if (!wall && !aoiCol && !shuttleHousing && !shuttleArm) return;
+
+    const b = this.propBag;
+    const alu = b.mat(std(0xbfc6ce, 0.86, 0.24, { map: this.brushedTexture() }));
+    const anodDark = b.mat(std(0x2c333d, 0.72, 0.3));
+
+    if (wall) {
+      hide('divider_wall');
+      const [hx, hy, hz] = [wall.size[0] || 0.075, wall.size[1] || 0.005, wall.size[2] || 0.025];
+      const g = new THREE.Group();
+      const railH = 0.008;
+      const stanH = Math.max(0.004, hz * 2 - railH);
+      const paneH = Math.max(0.002, hz * 2 - railH - 0.005);
+      g.add(mesh(b.geo(rbox(hx * 2, hy * 2, railH, 0.0015)), alu, 0, 0, -hz + railH / 2));
+      const stanGeo = b.geo(rbox(0.008, hy * 2, stanH, 0.0012));
+      for (const x of [-hx + 0.004, 0, hx - 0.004]) g.add(mesh(stanGeo, anodDark, x, 0, railH / 2));
+      const pc = b.mat(new THREE.MeshPhysicalMaterial({ color: 0x9fd4ff, roughness: 0.08, transparent: true, opacity: 0.32, clearcoat: 1, depthWrite: false, emissive: new THREE.Color(0x000000), emissiveIntensity: 0 }));
+      const wp = wall.pos ?? [0, 0, 0];
+      this.obstacleMats.push({
+        name: 'divider_wall',
+        geomId: wall.id,
+        fallbackPos: [wp[0], wp[1], wp[2]],
+        mat: pc,
+        baseColor: 0x9fd4ff,
+        baseEmissive: 0x000000,
+        baseIntensity: 0,
+      });
+      g.add(mesh(b.geo(box(Math.max(0.004, hx * 2 - 0.016), hy * 1.2, paneH)), pc, 0, 0, railH / 2 - 0.0025, false));
+      const stripe = b.mat(std(0xffffff, 0.1, 0.5, { map: this.stripeTexture() }));
+      g.add(mesh(b.geo(box(hx * 2, hy * 2 + 0.0004, 0.005)), stripe, 0, 0, hz - 0.0025, false));
+      this.anchor(g, wall);
+    }
+
+    if (aoiCol) {
+      hide('aoi_column', 'aoi_scanner_head');
+      const [hx, hy, hz] = [aoiCol.size[0] || 0.022, aoiCol.size[1] || 0.015, aoiCol.size[2] || 0.075];
+      const cp = aoiCol.pos ?? [0.266, -0.065, 0.075];
+      const g = new THREE.Group();
+      // Brushed metal base plate + hazard collar
+      g.add(mesh(b.geo(rbox(hx * 2.35, hy * 2.4, 0.006, 0.0015)), alu, 0, 0, -hz + 0.003));
+      const hazard = b.mat(std(0xffffff, 0.12, 0.48, { map: this.stripeTexture() }));
+      g.add(mesh(b.geo(box(hx * 2.08, hy * 2.08, 0.012)), hazard, 0, 0, -hz + 0.006, false));
+      const mastMat = b.mat(
+        std(0x28303c, 0.72, 0.3, { emissive: new THREE.Color(0x000000), emissiveIntensity: 0 })
+      );
+      this.obstacleMats.push({
+        name: 'aoi_column',
+        geomId: aoiCol.id,
+        fallbackPos: [cp[0], cp[1], cp[2]],
+        mat: mastMat,
+        baseColor: 0x28303c,
+        baseEmissive: 0x000000,
+        baseIntensity: 0,
+      });
+      g.add(mesh(b.geo(rbox(hx * 1.85, hy * 1.85, hz * 2 - 0.014, 0.002)), mastMat, 0, 0, 0.005));
+      g.add(mesh(b.geo(box(0.003, hy * 1.95, hz * 1.85)), alu, hx * 0.92, 0, 0.004, false));
+      g.add(mesh(b.geo(box(0.003, hy * 1.95, hz * 1.85)), alu, -hx * 0.92, 0, 0.004, false));
+
+      const hp = aoiHead?.pos ?? [cp[0] - 0.008, cp[1], cp[2] + hz - 0.004];
+      const [hhx, hhy, hhz] = [
+        aoiHead?.size[0] || 0.026,
+        aoiHead?.size[1] || 0.018,
+        aoiHead?.size[2] || 0.009,
+      ];
+      const headGroup = new THREE.Group();
+      headGroup.position.set(hp[0] - cp[0], hp[1] - cp[1], hp[2] - cp[2]);
+      headGroup.rotation.y = -0.22;
+      headGroup.add(mesh(b.geo(rbox(hhx * 2, hhy * 2, hhz * 2, 0.0025)), alu, 0, 0, 0));
+      headGroup.add(mesh(b.geo(rbox(hhx * 1.6, hhy * 1.75, 0.004, 0.001)), anodDark, 0, 0, hhz + 0.001, false));
+      const lensMat = b.mat(
+        new THREE.MeshPhysicalMaterial({
+          color: 0x0ea5e9,
+          roughness: 0.08,
+          metalness: 0.1,
+          clearcoat: 1,
+          emissive: new THREE.Color(0x0284c7),
+          emissiveIntensity: 0.45,
+        })
+      );
+      headGroup.add(mesh(b.geo(rbox(0.014, hhy * 1.15, 0.003, 0.0008)), lensMat, -hhx * 0.45, 0, -hhz - 0.0005, false));
+      const fanGeo = b.geo(new THREE.BufferGeometry());
+      fanGeo.setAttribute(
+        'position',
+        new THREE.Float32BufferAttribute(
+          [
+            -hhx * 0.45, 0, -hhz - 0.001,
+            -0.055, -0.042, -0.105,
+            -0.055, 0.042, -0.105,
+          ],
+          3
+        )
+      );
+      const fan = new THREE.Mesh(
+        fanGeo,
+        b.mat(
+          new THREE.MeshBasicMaterial({
+            color: 0xef4444,
+            transparent: true,
+            opacity: 0.24,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+            toneMapped: false,
+          })
+        )
+      );
+      fan.renderOrder = 16;
+      headGroup.add(fan);
+      g.add(headGroup);
+      this.anchor(g, aoiCol);
+    }
+
+    if (shuttleHousing) {
+      hide('shuttle_housing');
+      const [hx, hy, hz] = [
+        shuttleHousing.size[0] || 0.022,
+        shuttleHousing.size[1] || 0.02,
+        shuttleHousing.size[2] || 0.052,
+      ];
+      const g = new THREE.Group();
+      g.add(mesh(b.geo(rbox(hx * 2, hy * 2, hz * 2 - 0.006, 0.0025)), anodDark, 0, 0, -0.002));
+      g.add(mesh(b.geo(rbox(hx * 2.1, hy * 2.1, 0.007, 0.0015)), alu, 0, 0, hz - 0.0035));
+      g.add(mesh(b.geo(rbox(hx * 2.3, hy * 2.3, 0.005, 0.0012)), alu, 0, 0, -hz + 0.0025));
+      const fittingBlue = b.mat(std(0x0284c7, 0.25, 0.35));
+      const brass = b.mat(std(0xd4a548, 0.9, 0.24));
+      for (const yOff of [-0.008, 0.008]) {
+        g.add(mesh(b.geo(cylX(0.0035, 0.0035, 0.006, 14)), brass, -hx - 0.003, yOff, hz * 0.45, false));
+        g.add(mesh(b.geo(cylX(0.004, 0.004, 0.005, 14)), fittingBlue, -hx - 0.0075, yOff, hz * 0.45, false));
+      }
+      const statusLed = b.mat(
+        std(0x10b981, 0.2, 0.3, { emissive: new THREE.Color(0x10b981), emissiveIntensity: 1.4 })
+      );
+      g.add(mesh(b.geo(new THREE.SphereGeometry(0.0028, 12, 10)), statusLed, -hx * 0.45, 0, hz + 0.001, false));
+      this.anchor(g, shuttleHousing);
+    }
+
+    if (shuttleArm) {
+      hide('shuttle_arm');
+      const [hx, hy, hz] = [
+        shuttleArm.size[0] || 0.018,
+        shuttleArm.size[1] || 0.014,
+        shuttleArm.size[2] || 0.012,
+      ];
+      const sp = shuttleArm.pos ?? [0.14, -0.025, 0.102];
+      const g = new THREE.Group();
+      g.add(mesh(b.geo(rbox(hx * 1.85, hy * 1.9, hz * 1.85, 0.002)), alu, -0.0015, 0, 0));
+      const chrome = b.mat(std(0xe2e8f0, 0.95, 0.14));
+      const rodGeo = b.geo(cylX(0.0025, 0.0025, 0.048, 12));
+      for (const yOff of [-hy * 0.65, hy * 0.65]) {
+        g.add(mesh(rodGeo, chrome, -0.022, yOff, 0, false));
+      }
+      const bumperMat = b.mat(
+        std(0xf59e0b, 0.18, 0.45, {
+          map: this.stripeTexture(),
+          emissive: new THREE.Color(0x000000),
+          emissiveIntensity: 0,
+        })
+      );
+      this.obstacleMats.push({
+        name: 'shuttle_arm',
+        geomId: shuttleArm.id,
+        fallbackPos: [sp[0], sp[1], sp[2]],
+        mat: bumperMat,
+        baseColor: 0xf59e0b,
+        baseEmissive: 0x000000,
+        baseIntensity: 0,
+      });
+      g.add(mesh(b.geo(rbox(0.006, hy * 2.02, hz * 2.02, 0.0012)), bumperMat, hx - 0.0025, 0, 0));
+      this.anchor(g, shuttleArm);
     }
   }
 
@@ -828,22 +1402,6 @@ export class SceneVisuals {
       this.anchor(g, pcb);
     }
 
-    const wall = byName.get('divider_wall');
-    if (wall) {
-      hide('divider_wall');
-      const [hx, hy, hz] = [wall.size[0], wall.size[1], wall.size[2]];
-      const g = new THREE.Group();
-      const railH = 0.008;
-      g.add(mesh(b.geo(rbox(hx * 2, hy * 2, railH, 0.0015)), alu, 0, 0, -hz + railH / 2));
-      const stanGeo = b.geo(rbox(0.008, hy * 2, hz * 2 - railH, 0.0012));
-      for (const x of [-hx + 0.004, 0, hx - 0.004]) g.add(mesh(stanGeo, anodDark, x, 0, railH / 2));
-      const pc = b.mat(new THREE.MeshPhysicalMaterial({ color: 0x9fd4ff, roughness: 0.08, transparent: true, opacity: 0.32, clearcoat: 1, depthWrite: false }));
-      g.add(mesh(b.geo(box(hx * 2 - 0.016, hy * 1.2, hz * 2 - railH - 0.005)), pc, 0, 0, railH / 2 - 0.0025, false));
-      const stripe = b.mat(std(0xffffff, 0.1, 0.5, { map: this.stripeTexture() }));
-      g.add(mesh(b.geo(box(hx * 2, hy * 2 + 0.0004, 0.005)), stripe, 0, 0, hz - 0.0025, false));
-      this.anchor(g, wall);
-    }
-
     const fbase = byName.get('fixture_base');
     if (fbase) {
       const led = byName.get('test_pass_led') || byName.get('fixture_led');
@@ -852,7 +1410,17 @@ export class SceneVisuals {
       const [hx, hy, hz] = [fbase.size[0], fbase.size[1], fbase.size[2]];
       const bp = fbase.pos ?? [0, 0, 0];
       const g = new THREE.Group();
-      g.add(mesh(b.geo(rbox(hx * 2, hy * 2, hz * 2, 0.003, 3)), anodDark, 0, 0, 0));
+      const fbaseMat = b.mat(std(0x2c333d, 0.72, 0.3, { emissive: new THREE.Color(0x000000), emissiveIntensity: 0 }));
+      this.obstacleMats.push({
+        name: 'fixture_base',
+        geomId: fbase.id,
+        fallbackPos: [bp[0], bp[1], bp[2]],
+        mat: fbaseMat,
+        baseColor: 0x2c333d,
+        baseEmissive: 0x000000,
+        baseIntensity: 0,
+      });
+      g.add(mesh(b.geo(rbox(hx * 2, hy * 2, hz * 2, 0.003, 3)), fbaseMat, 0, 0, 0));
       g.add(mesh(b.geo(box(hx * 2 - 0.012, hy * 2 - 0.012, 0.0008)), alu, 0, 0, hz + 0.0003, false));
       if (pad) {
         const pp = pad.pos ?? bp;
@@ -882,6 +1450,8 @@ export class SceneVisuals {
       hide('infeed_tray');
       this.anchor(this.ribbedTray(tray, esdBlack, alu), tray);
     }
+
+    this.buildSharedCellObstacles(ctx);
     this.styleGenericBins(ctx, esdBlack);
   }
 
@@ -902,15 +1472,18 @@ export class SceneVisuals {
   private styleGenericBins(ctx: { byName: Map<string, GeomMeta>; hide: (...n: string[]) => void }, esd: THREE.Material): void {
     const b = this.propBag;
     const wallMat = b.mat(std(0x2d3540, 0.3, 0.45));
-    const greenLiner = b.mat(std(0x15803d, 0.05, 0.62, { bumpMap: this.ribTexture(), bumpScale: 0.6 }));
     const redLiner = b.mat(std(0xb91c1c, 0.05, 0.62, { bumpMap: this.ribTexture(), bumpScale: 0.6 }));
     const alu = b.mat(std(0xbfc6ce, 0.86, 0.24, { map: this.brushedTexture() }));
     for (const [name, meta] of ctx.byName) {
       let mat: THREE.Material | null = null;
       if (/^(outfeed|ng|bin)_(bottom|floor)$/.test(name)) mat = esd;
       else if (/_wall_[nsew]$/.test(name)) mat = wallMat;
-      else if (/^(outfeed|bin)_mat$/.test(name)) mat = greenLiner;
-      else if (name === 'ng_mat') mat = redLiner;
+      else if ((name === 'outfeed_mat' || name === 'bin_mat') && meta.type === 6) {
+        // Each PASS/target bin liner gets its own material so contamination alarms can flash it alone
+        const linerMat = b.mat(std(0x15803d, 0.05, 0.62, { bumpMap: this.ribTexture(), bumpScale: 0.6, emissive: new THREE.Color(0x000000), emissiveIntensity: 0 }));
+        this.binLiners.set(name, { mat: linerMat, baseHex: 0x15803d });
+        mat = linerMat;
+      } else if (name === 'ng_mat') mat = redLiner;
       else if (name === 'bin_divider') mat = alu;
       if (!mat || meta.type !== 6) continue;
       ctx.hide(name);
@@ -991,10 +1564,21 @@ export class SceneVisuals {
         g.add(mesh(b.geo(rbox(hx * 2 + 0.002, f, hz * 2, 0.0015)), frame, 0, s * (hy - f / 2), 0));
         g.add(mesh(b.geo(rbox(hx * 2 + 0.002, hy * 2, f, 0.0015)), frame, 0, 0, s * (hz - f / 2)));
       }
-      const pane = b.mat(new THREE.MeshPhysicalMaterial({ color: 0xf97316, roughness: 0.12, transparent: true, opacity: 0.45, clearcoat: 1, depthWrite: false }));
+      const pane = b.mat(new THREE.MeshPhysicalMaterial({ color: 0xf97316, roughness: 0.12, transparent: true, opacity: 0.45, clearcoat: 1, depthWrite: false, emissive: new THREE.Color(0x000000), emissiveIntensity: 0 }));
+      const gp = guard.pos ?? [0, 0, 0];
+      this.obstacleMats.push({
+        name: 'screw_guard',
+        geomId: guard.id,
+        fallbackPos: [gp[0], gp[1], gp[2]],
+        mat: pane,
+        baseColor: 0xf97316,
+        baseEmissive: 0x000000,
+        baseIntensity: 0,
+      });
       g.add(mesh(b.geo(box(hx * 0.8, hy * 2 - 2 * f, hz * 2 - 2 * f)), pane, 0, 0, 0, false));
       this.anchor(g, guard);
     }
+    this.buildSharedCellObstacles(ctx);
   }
 
   // ---------------------------------------------------------------- SO-ARM101 sorting
@@ -1017,7 +1601,991 @@ export class SceneVisuals {
       g.add(mesh(b.geo(rbox(s, s, s, 0.0018, 3)), b.mat(std(0xe0482a, 0.62, 0.32))));
       this.anchor(g, cube);
     }
+    // wrist reCamera on the SO-ARM101 wrist roll follower (geom frame: +X arm left, +Y dorsal, +Z up)
+    const wrist = byName.get('wrist_roll_follower_so101_v1');
+    if (wrist) {
+      const g = new THREE.Group();
+      g.name = 'so101_wrist_recamera';
+      this.so101Wrist = g;
+      this.fillSo101Wrist();
+      this.anchor(g, wrist);
+    }
+    this.buildSharedCellObstacles(ctx);
     this.styleGenericBins(ctx, esd);
+  }
+
+  /** Tool CAD (tools.bin) loaded: swaps the SO-101 wrist camera from the procedural fallback to the CAD build. */
+  setToolAssets(tools: ToolAssets | null): void {
+    if (tools === this.toolAssets) return;
+    this.toolAssets = tools;
+    if (this.kind === 'so101' && this.so101Wrist) this.fillSo101Wrist();
+    this.refreshParamFx();
+  }
+
+  /** Supplies the live wrist reCamera 2002w pose in MuJoCo root space (e.g. from B601RobotVisual). */
+  setWristCameraPoseGetter(getter: (() => WristCameraPose | null) | null): void {
+    this.wristCamPoseGetter = getter;
+  }
+
+  /** Rebuilds spatial parameter previews if the robot visual or camera pose changed. */
+  refreshParamFx(): void {
+    if (!this.paramPreview) return;
+    this.rebuildParamFx();
+    this.updateParamFxVisibility();
+  }
+
+  /** (Re)fills the anchored SO-101 wrist group (wrist_roll_follower_so101_v1 geom frame). */
+  private fillSo101Wrist(): void {
+    const g = this.so101Wrist;
+    if (!g) return;
+    g.clear();
+    const b = this.propBag;
+    const tools = this.toolAssets;
+    const seatGeo = tools?.parts.get('so101_recamera_mount_seat');
+    if (tools && seatGeo) {
+      // CAD 34.9°-tilted one-piece seat (authored in the geom frame) + 1:1 CAD reCamera at its pose
+      const seat = new THREE.Mesh(seatGeo, b.mat(std(0x1d222a, 0.16, 0.58)));
+      seat.name = 'so101_recamera_mount_seat';
+      seat.castShadow = true;
+      seat.receiveShadow = true;
+      g.add(seat);
+      const cam = buildAuthenticReCameraUnit(tools, b);
+      const pose = tools.poses.so101_cam_in_wrist_geom;
+      cam.position.set(...pose.position);
+      cam.quaternion.set(...pose.quaternion).normalize();
+      g.add(cam);
+      return;
+    }
+    // procedural fallback until tools.bin is decoded
+    const bracket = b.mat(std(0x15181d, 0.35, 0.6));
+    g.add(mesh(b.geo(rbox(0.012, 0.018, 0.012, 0.0015)), bracket, 0.014, -0.017, 0.052));
+    g.add(mesh(b.geo(rbox(0.012, 0.003, 0.022, 0.001)), bracket, 0.014, -0.0255, 0.05));
+    const cam = buildReCameraUnit(b, { scale: 0.78 });
+    const d = new THREE.Vector3(0, 0.35, -0.94).normalize();
+    const up = new THREE.Vector3(0, -0.94, -0.35).normalize();
+    cam.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(d, new THREE.Vector3().crossVectors(up, d), up));
+    cam.position.set(0.014, -0.038, 0.056);
+    g.add(cam);
+  }
+
+  // ---------------------------------------------------------------- failure visualization
+
+  /** Builds the reusable failure FX pools once (shared bag; all under root -> excluded from policy_cam). */
+  private buildFailureFx(): void {
+    const b = this.shared;
+    this.failFx.name = 'failure_fx';
+    const add = (color: number, opacity: number, extra: THREE.MeshBasicMaterialParameters = {}) =>
+      b.mat(new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthWrite: false, toneMapped: false, side: THREE.DoubleSide, ...extra }));
+
+    // coffee splash droplets (ballistic, settle on the mat)
+    const dropGeo = b.geo(new THREE.SphereGeometry(0.0024, 10, 8));
+    const espresso = b.mat(new THREE.MeshPhysicalMaterial({ color: 0x2b1306, roughness: 0.1, clearcoat: 1 }));
+    const cremaDrop = b.mat(new THREE.MeshPhysicalMaterial({ color: 0xc08a4e, roughness: 0.3, clearcoat: 0.6 }));
+    this.dropFluidMat = espresso;
+    this.dropFoamMat = cremaDrop;
+    for (let i = 0; i < 28; i++) {
+      const m = new THREE.Mesh(dropGeo, i % 4 === 3 ? cremaDrop : espresso);
+      m.castShadow = false;
+      this.splash.add(m);
+      this.droplets.push({ mesh: m, vel: new THREE.Vector3(), p0: new THREE.Vector3(), settled: false });
+    }
+    this.splash.visible = false;
+
+    // glossy multi-lobed fluid puddle + foam rim + 4 splatter drops (XY plane, origin = puddle centre)
+    const lobed = (R: number, seed: number): THREE.Shape => {
+      const sh = new THREE.Shape();
+      const n = 72;
+      for (let i = 0; i <= n; i++) {
+        const a = (i / n) * Math.PI * 2;
+        const k = 1 + 0.17 * Math.sin(3 * a + seed) + 0.09 * Math.sin(5 * a + seed * 1.7) + 0.05 * Math.cos(7 * a);
+        const x = Math.cos(a) * R * k * 1.15;
+        const y = Math.sin(a) * R * k * 0.92;
+        if (i === 0) sh.moveTo(x, y);
+        else sh.lineTo(x, y);
+      }
+      return sh;
+    };
+    const puddleMat = b.mat(new THREE.MeshPhysicalMaterial({ color: 0x241006, roughness: 0.08, clearcoat: 1.0, clearcoatRoughness: 0.04, metalness: 0 }));
+    const foamMat = b.mat(new THREE.MeshPhysicalMaterial({ color: 0xc08a4e, roughness: 0.45, clearcoat: 0.4 }));
+    this.puddleMat = puddleMat;
+    this.foamMat = foamMat;
+    const foam = new THREE.Mesh(b.geo(new THREE.ShapeGeometry(lobed(0.044, 0.6), 1)), foamMat);
+    foam.position.z = -0.0003;
+    const pool = new THREE.Mesh(b.geo(new THREE.ShapeGeometry(lobed(0.041, 0.6), 1)), puddleMat);
+    this.puddle.add(foam, pool);
+    for (const [x, y, r] of [[0.062, 0.018, 0.0055], [-0.046, 0.04, 0.004], [0.018, -0.054, 0.0048], [-0.058, -0.024, 0.0035]]) {
+      const d = new THREE.Mesh(b.geo(new THREE.CircleGeometry(r, 18)), puddleMat);
+      d.position.set(x, y, 0);
+      this.puddle.add(d);
+    }
+    this.puddle.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (m.isMesh) {
+        m.receiveShadow = true;
+        m.castShadow = false;
+      }
+    });
+    this.puddle.visible = false;
+
+    // vacuum air-leak vortex: 3 concentric rings + 8 inward radial streaks
+    const cyan = add(0x67e8f9, 0.8, { blending: THREE.AdditiveBlending });
+    const white = add(0xf0fdff, 0.7, { blending: THREE.AdditiveBlending });
+    this.vortexMats = [cyan, white];
+    for (let i = 0; i < 3; i++) {
+      const ring = new THREE.Mesh(b.geo(new THREE.RingGeometry(0.92, 1, 48)), i === 1 ? white : cyan);
+      ring.renderOrder = 22;
+      this.vortex.add(ring);
+      this.vortexRings.push(ring);
+    }
+    const streakGeo = b.geo(new THREE.PlaneGeometry(0.012, 0.0014));
+    for (let i = 0; i < 8; i++) {
+      const s = new THREE.Mesh(streakGeo, white);
+      s.rotation.z = (i / 8) * Math.PI * 2;
+      s.renderOrder = 22;
+      this.vortexSpin.add(s);
+      this.vortexStreaks.push(s);
+    }
+    this.vortex.add(this.vortexSpin);
+    this.vortex.visible = false;
+
+    // collision: 18 spark streaks + 2 crimson shockwave rings
+    this.sparkMat = add(0xffb020, 1, { blending: THREE.AdditiveBlending });
+    const sparkGeo = b.geo(new THREE.BoxGeometry(0.0011, 0.0011, 0.013));
+    for (let i = 0; i < 18; i++) {
+      const m = new THREE.Mesh(sparkGeo, i % 3 === 0 ? add(0xfff1a8, 1, { blending: THREE.AdditiveBlending }) : this.sparkMat);
+      m.renderOrder = 22;
+      this.crash.add(m);
+      this.sparks.push({ mesh: m, vel: new THREE.Vector3(), p0: new THREE.Vector3() });
+    }
+    const shockGeo = b.geo(new THREE.RingGeometry(0.86, 1, 56));
+    for (let i = 0; i < 2; i++) {
+      const ring = new THREE.Mesh(shockGeo, add(0xdc2626, 0.8, { blending: THREE.AdditiveBlending }));
+      ring.renderOrder = 22;
+      if (i === 1) ring.rotation.x = Math.PI / 2; // vertical (divider plane XZ)
+      this.crash.add(ring);
+      this.shockRings.push(ring);
+    }
+    this.crash.visible = false;
+
+    // blind-miss ghost silhouettes + amber delta vector
+    const ghostMat = add(0x22d3ee, 0.5, { wireframe: true });
+    const ghostCup = new THREE.CylinderGeometry(CUP_RT, CUP_RB, CUP_HZ * 2, 20, 4, true);
+    ghostCup.rotateX(Math.PI / 2);
+    this.ghostCup = new THREE.Mesh(b.geo(ghostCup), ghostMat);
+    this.ghostBox = new THREE.Mesh(b.geo(new THREE.BoxGeometry(1, 1, 1, 4, 4, 2)), ghostMat);
+    const lineGeo = b.geo(new THREE.BufferGeometry());
+    lineGeo.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 0, 0.01, 0, 0], 3));
+    const lineMat = b.mat(new THREE.LineDashedMaterial({ color: 0xfbbf24, dashSize: 0.006, gapSize: 0.004, transparent: true, opacity: 0.95, depthWrite: false, toneMapped: false }));
+    this.ghostLine = new THREE.Line(lineGeo, lineMat);
+    this.ghostLine.renderOrder = 22;
+    const endMat = add(0xfbbf24, 0.9);
+    this.ghostEnd = new THREE.Mesh(b.geo(new THREE.RingGeometry(0.0035, 0.0055, 24)), endMat);
+    this.ghostEnd.renderOrder = 22;
+    this.ghostMats = [ghostMat, lineMat, endMat];
+    for (const o of [this.ghostCup, this.ghostBox, this.ghostEnd]) o.renderOrder = 21;
+    this.ghost.add(this.ghostCup, this.ghostBox, this.ghostLine, this.ghostEnd);
+    this.ghost.visible = false;
+
+    // ArUco missing-tag corner bracket (4 L corners, unit half-size 1 -> scaled per scene)
+    this.arucoMat = add(0xef4444, 0.9);
+    const barGeo = b.geo(new THREE.PlaneGeometry(0.4, 0.07));
+    for (const [sx, sy] of [[1, 1], [-1, 1], [-1, -1], [1, -1]]) {
+      const h = new THREE.Mesh(barGeo, this.arucoMat);
+      h.position.set(sx * 0.8, sy * 1, 0);
+      const v = new THREE.Mesh(barGeo, this.arucoMat);
+      v.rotation.z = Math.PI / 2;
+      v.position.set(sx * 1, sy * 0.8, 0);
+      h.renderOrder = v.renderOrder = 22;
+      this.aruco.add(h, v);
+    }
+    this.aruco.visible = false;
+
+    // PCB wrong tool: crimson ring + cross tick at the board
+    this.toolMismatchMat = add(0xef4444, 0.9);
+    const tmRing = new THREE.Mesh(b.geo(new THREE.RingGeometry(0.034, 0.038, 48)), this.toolMismatchMat);
+    const tick = b.geo(new THREE.PlaneGeometry(0.05, 0.0026));
+    const t1 = new THREE.Mesh(tick, this.toolMismatchMat);
+    t1.rotation.z = Math.PI / 4;
+    const t2 = new THREE.Mesh(tick, this.toolMismatchMat);
+    t2.rotation.z = -Math.PI / 4;
+    for (const m of [tmRing, t1, t2]) m.renderOrder = 22;
+    this.toolMismatch.add(tmRing, t1, t2);
+    this.toolMismatch.position.set(0.23, -0.14, 0.012);
+    this.toolMismatch.visible = false;
+
+    // ION OOM: red warning halo around the wrist reCamera
+    const glow = this.glowTexture();
+    for (let i = 0; i < 2; i++) {
+      const sm = b.mat(new THREE.SpriteMaterial({ map: glow, color: i === 0 ? 0xef4444 : 0xfca5a5, transparent: true, opacity: 0.8, depthWrite: false, depthTest: false, blending: THREE.AdditiveBlending, toneMapped: false }));
+      const sp = new THREE.Sprite(sm);
+      sp.renderOrder = 23;
+      this.ionHalo.add(sp);
+      this.ionSprites.push(sp);
+    }
+    this.ionRingMat = add(0xef4444, 0.85, { blending: THREE.AdditiveBlending });
+    const ionRing = new THREE.Mesh(b.geo(new THREE.TorusGeometry(0.034, 0.0016, 8, 48)), this.ionRingMat);
+    ionRing.renderOrder = 23;
+    this.ionHalo.add(ionRing);
+    this.ionHalo.visible = false;
+
+    // generic static pulse (pre-snapshot failures: mask_unsupported, keepout_intercepted, ...)
+    const pulseGeo = b.geo(new THREE.RingGeometry(0.88, 1, 48));
+    for (let i = 0; i < 3; i++) {
+      const ring = new THREE.Mesh(pulseGeo, add(0xef4444, 0.8, { blending: THREE.AdditiveBlending }));
+      ring.renderOrder = 22;
+      this.staticPulse.add(ring);
+      this.staticRings.push(ring);
+    }
+    this.staticGlow = new THREE.Sprite(
+      b.mat(new THREE.SpriteMaterial({ map: glow, color: 0xf87171, transparent: true, opacity: 0.7, depthWrite: false, depthTest: false, blending: THREE.AdditiveBlending, toneMapped: false }))
+    );
+    this.staticGlow.renderOrder = 23;
+    this.staticPulse.add(this.staticGlow);
+    this.staticPulse.visible = false;
+
+    // mid-run COLLISION_HOLD torque-shield pulse
+    const holdRingGeo = b.geo(new THREE.RingGeometry(0.84, 1, 48));
+    for (let i = 0; i < 2; i++) {
+      const ring = new THREE.Mesh(
+        holdRingGeo,
+        add(i === 0 ? 0xf59e0b : 0xfbbf24, 0.9, { blending: THREE.AdditiveBlending })
+      );
+      ring.renderOrder = 23;
+      this.holdShield.add(ring);
+      this.holdRings.push(ring);
+    }
+    const holdTex = this.makeHoldBadgeTexture();
+    const holdBadge = new THREE.Sprite(
+      b.mat(
+        new THREE.SpriteMaterial({
+          map: holdTex,
+          transparent: true,
+          depthTest: false,
+          depthWrite: false,
+          toneMapped: false,
+        })
+      )
+    );
+    holdBadge.position.set(0, 0, 0.055);
+    holdBadge.scale.set(0.185, 0.032, 1);
+    holdBadge.renderOrder = 30;
+    this.holdBadge = holdBadge;
+    this.holdShield.add(holdBadge);
+    this.holdShield.position.set(0.192, -0.038, 0.105);
+    this.holdShield.visible = false;
+
+    this.failFx.add(
+      this.splash,
+      this.puddle,
+      this.vortex,
+      this.crash,
+      this.ghost,
+      this.aruco,
+      this.toolMismatch,
+      this.ionHalo,
+      this.staticPulse,
+      this.holdShield
+    );
+  }
+
+  private makeHoldBadgeTexture(): THREE.CanvasTexture {
+    const lang = getLang();
+    const label = pick('⏸ 力矩驻留 · 等待滑台缩回', '⏸ COLLISION_HOLD · 0.6s Wait');
+    const tex = canvasTexture(480, 84, (c, w, h) => {
+      c.clearRect(0, 0, w, h);
+      const pad = 5;
+      c.beginPath();
+      c.roundRect(pad, pad, w - pad * 2, h - pad * 2, 18);
+      c.fillStyle = 'rgba(28, 19, 8, 0.92)';
+      c.fill();
+      c.lineWidth = 3;
+      c.strokeStyle = '#f59e0b';
+      c.stroke();
+      c.fillStyle = '#fef3c7';
+      c.textAlign = 'center';
+      c.textBaseline = 'middle';
+      const maxW = w - pad * 2 - 28;
+      let fontPx = 22;
+      c.font = `700 ${fontPx}px system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif`;
+      while (fontPx > 16 && c.measureText(label).width > maxW) {
+        fontPx -= 1;
+        c.font = `700 ${fontPx}px system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif`;
+      }
+      c.fillText(label, w / 2, h / 2 + 1);
+    });
+    this.holdBadgeTex?.dispose();
+    this.holdBadgeTex = tex;
+    this.holdBadgeLang = lang;
+    return tex;
+  }
+
+  /** Applies io-driven failure state from one snapshot (latches bursts on rising edges). */
+  private updateFailureFx(snap: SimSnapshot, io: Record<string, boolean | number>): void {
+    if (snap.simTimeS <= 1e-6) {
+      this.clearFailureFx();
+      return;
+    }
+    const gp = snap.geomPos;
+    const ci = this.cupGeomId;
+    if (ci >= 0 && gp && ci * 3 + 2 < gp.length) {
+      this.cupWorld.set(gp[ci * 3], gp[ci * 3 + 1], gp[ci * 3 + 2]);
+      this.cupRestDrop = Math.max(0, this.cupWorld.z - CUP_HZ);
+      if (this.cupTilt > 0) this.applyCupTilt(this.cupTilt);
+    }
+
+    // paper cup crush / tip
+    this.cupCrushTarget = Math.min(1, Math.max(0, Number(io['cup_crush'] ?? 0) || 0));
+    this.cupTiltTarget = ioFlag(io, 'cup_tipped') ? 1 : 0;
+    if (ioFlag(io, 'cup_spilled') && this.spillT < 0) {
+      const sx = ioNum(io, 'spill_x');
+      const sy = ioNum(io, 'spill_y');
+      const sz = ioNum(io, 'spill_z');
+      const sHex = ioNum(io, 'spill_hex');
+      const origin: [number, number, number] | undefined =
+        sx !== null && sy !== null ? [sx, sy, sz ?? this.cupWorld.z] : undefined;
+      this.startSpill(origin, sHex ?? undefined);
+    }
+
+    // vacuum leak at the nozzle (clamped down onto the leaking surface)
+    if (ioFlag(io, 'suction_leak')) {
+      const tcp = snap.tcp;
+      let x = 0.27;
+      let y = -0.1;
+      let z = 0.072;
+      if (tcp && tcp.length === 3) {
+        [x, y, z] = tcp;
+        z = this.kind === 'coffee' ? Math.min(z, this.cupWorld.z + CUP_HZ + 0.004) : Math.min(z, 0.03);
+      } else {
+        const ax = ioNum(io, 'actual_x');
+        const ay = ioNum(io, 'actual_y');
+        if (ax !== null && ay !== null) {
+          x = ax;
+          y = ay;
+          z = this.kind === 'coffee' ? 0.072 : 0.02;
+        }
+      }
+      this.vortex.position.set(x, y, z);
+      this.vortex.visible = true;
+    } else {
+      this.vortex.visible = false;
+    }
+
+    // collision burst at crash_x/y/z (re-burst when the point changes)
+    const cx = ioNum(io, 'crash_x');
+    const cy = ioNum(io, 'crash_y');
+    const cz = ioNum(io, 'crash_z');
+    if (cx !== null && cy !== null && cz !== null) {
+      const key = `${cx.toFixed(4)},${cy.toFixed(4)},${cz.toFixed(4)}`;
+      if (key !== this.crashKey) {
+        this.crashKey = key;
+        this.startCrash(cx, cy, cz);
+      }
+    } else if (this.crashKey) {
+      this.crashKey = '';
+      this.crashPos = null;
+      this.crashT = -1;
+      this.crash.visible = false;
+      this.flashObstacle(0);
+    }
+
+    // blind miss ghost + offset vector, ArUco bracket
+    const nx = ioNum(io, 'nominal_x');
+    const ny = ioNum(io, 'nominal_y');
+    const ax = ioNum(io, 'actual_x');
+    const ay = ioNum(io, 'actual_y');
+    if (ioFlag(io, 'blind_miss') && nx !== null && ny !== null) {
+      this.showGhost(nx, ny, ax ?? nx, ay ?? ny, this.activeTargetGeom);
+    } else {
+      this.ghost.visible = false;
+    }
+    if (ioFlag(io, 'aruco_fail') && ax !== null && ay !== null) {
+      this.showAruco(ax, ay, this.activeTargetGeom);
+    } else {
+      this.aruco.visible = false;
+    }
+
+    if (ioFlag(io, 'pcb_tool_mismatch')) {
+      const tmx = ioNum(io, 'tool_mismatch_x') ?? 0.23;
+      const tmy = ioNum(io, 'tool_mismatch_y') ?? -0.14;
+      const tmz = ioNum(io, 'tool_mismatch_z') ?? 0.012;
+      this.showToolMismatch(tmx, tmy, tmz, this.activeTargetGeom);
+    } else {
+      this.toolMismatch.visible = false;
+    }
+    const alarm = ioFlag(io, 'ng_mixed_in_pass');
+    if (!alarm && this.passAlarm) this.restoreBinLiners();
+    this.passAlarm = alarm;
+    if (ioFlag(io, 'ion_oom')) this.showIonHalo([0.16, 0.0, 0.34]);
+
+    const holdActive = Boolean(snap.guardStatus?.collision_hold) || ioFlag(io, 'collision_hold_active');
+    if (holdActive) {
+      if (!this.holdShield.visible) this.holdT = 0;
+      if (this.holdBadge && this.holdBadgeLang !== getLang()) {
+        const mat = this.holdBadge.material as THREE.SpriteMaterial;
+        mat.map = this.makeHoldBadgeTexture();
+        mat.needsUpdate = true;
+      }
+      const tcp = snap.tcp;
+      if (tcp && tcp.length === 3 && tcp.every(Number.isFinite)) {
+        this.holdShield.position.set(tcp[0], tcp[1], Math.max(0.06, tcp[2]));
+      } else {
+        this.holdShield.position.set(0.192, -0.038, 0.105);
+      }
+      this.holdShield.visible = true;
+    } else {
+      this.holdShield.visible = false;
+    }
+
+    this.updateParamFxVisibility();
+  }
+
+  private startSpill(originMj?: [number, number, number], fluidHex?: number, foamHex?: number): void {
+    this.spillT = 0;
+    this.puddleT = 0;
+    const fHex = fluidHex ?? 0x241006;
+    const fmHex = foamHex ?? 0xc08a4e;
+    if (this.puddleMat) this.puddleMat.color.setHex(fHex);
+    if (this.dropFluidMat) this.dropFluidMat.color.setHex(fHex);
+    if (this.foamMat) this.foamMat.color.setHex(fmHex);
+    if (this.dropFoamMat) this.dropFoamMat.color.setHex(fmHex);
+
+    const ox = originMj?.[0] ?? this.cupWorld.x;
+    const oy = originMj?.[1] ?? this.cupWorld.y;
+    const oz = originMj?.[2] !== undefined ? Math.max(originMj[2], this.cupGeomId >= 0 ? this.cupWorld.z : originMj[2]) : this.cupWorld.z;
+    const rim = new THREE.Vector3(ox, oy, Math.max(0.03, oz + CUP_HZ));
+    this.cupRestDrop = Math.max(0, this.cupWorld.z - CUP_HZ);
+    for (let i = 0; i < this.droplets.length; i++) {
+      const d = this.droplets[i];
+      const a = (i / this.droplets.length) * Math.PI * 2 + Math.random() * 0.4;
+      const sp = 0.08 + Math.random() * 0.2;
+      // bias toward +X (the cup tips away from the robot)
+      d.vel.set(Math.cos(a) * sp + 0.08, Math.sin(a) * sp * 0.8, 0.3 + Math.random() * 0.5);
+      d.p0.set(rim.x + Math.cos(a) * CUP_RT * 0.7, rim.y + Math.sin(a) * CUP_RT * 0.5, rim.z);
+      d.settled = false;
+      d.mesh.position.copy(d.p0);
+      const s = 0.7 + Math.random() * 0.7;
+      d.mesh.scale.set(s, s, s);
+      d.mesh.visible = true;
+    }
+    this.splash.visible = true;
+    // puddle just above the ESD mat (or the pickup mat where it overlaps)
+    let z = 0.0018;
+    const pr = this.pickupRect;
+    if (pr && Math.abs(rim.x - pr[0]) < pr[2] + 0.05 && Math.abs(rim.y - pr[1]) < pr[3] + 0.05) z = Math.max(z, pr[4] + 0.0012);
+    this.puddle.position.set(rim.x, rim.y, z);
+    this.puddle.rotation.z = 0.35;
+    this.puddle.scale.setScalar(0.05);
+    this.puddle.visible = true;
+  }
+
+  private startCrash(x: number, y: number, z: number): void {
+    this.crashT = 0;
+    this.crashPos = [x, y, z];
+    this.crash.position.set(0, 0, 0);
+    for (const s of this.sparks) {
+      const a = Math.random() * Math.PI * 2;
+      const el = 0.25 + Math.random() * 1.1;
+      const sp = 0.45 + Math.random() * 0.75;
+      s.vel.set(Math.cos(a) * Math.cos(el) * sp, Math.sin(a) * Math.cos(el) * sp, Math.sin(el) * sp);
+      s.p0.set(x, y, z);
+      s.mesh.position.copy(s.p0);
+      s.mesh.visible = true;
+    }
+    for (const r of this.shockRings) r.position.set(x, y, z);
+    this.crash.visible = true;
+  }
+
+  private showGhost(nx: number, ny: number, ax: number, ay: number, targetGeom?: string): void {
+    const meta =
+      (targetGeom ? this.metasByName.get(targetGeom) : undefined) ??
+      this.metasByName.get('cup') ??
+      this.metasByName.get('pcb') ??
+      this.metasByName.get('cube') ??
+      this.metasByName.get('carrier_base');
+    const isCyl = meta ? meta.name === 'cup' || meta.type === 5 : this.kind === 'coffee';
+    if (isCyl) {
+      if (this.ghostCup) {
+        this.ghostCup.visible = true;
+        if (meta && meta.name !== 'cup') {
+          const rScale = (meta.size[0] || CUP_RT) / CUP_RT;
+          const hScale = (meta.size[1] || CUP_HZ) / CUP_HZ;
+          this.ghostCup.scale.set(rScale, rScale, hScale);
+        } else {
+          this.ghostCup.scale.set(1, 1, 1);
+        }
+        this.ghostCup.position.set(nx, ny, Math.max(0.035, meta?.size[1] || CUP_HZ));
+      }
+      if (this.ghostBox) this.ghostBox.visible = false;
+    } else {
+      if (this.ghostCup) this.ghostCup.visible = false;
+      if (this.ghostBox) {
+        const hx = meta?.size[0] || (this.kind === 'so101' ? 0.015 : 0.03);
+        const hy = meta?.size[1] || (this.kind === 'so101' ? 0.015 : 0.022);
+        const hz = meta?.size[2] || (this.kind === 'so101' ? 0.015 : 0.003);
+        this.ghostBox.visible = true;
+        this.ghostBox.scale.set(hx * 2, hy * 2, Math.max(0.004, hz * 2));
+        this.ghostBox.position.set(nx, ny, Math.max(0.012, hz + 0.003));
+      }
+    }
+    if (this.ghostLine) {
+      const pos = this.ghostLine.geometry.getAttribute('position') as THREE.BufferAttribute;
+      pos.setXYZ(0, nx, ny, 0.004);
+      pos.setXYZ(1, ax, ay, 0.004);
+      pos.needsUpdate = true;
+      this.ghostLine.geometry.computeBoundingSphere();
+      this.ghostLine.computeLineDistances();
+    }
+    this.ghostEnd?.position.set(ax, ay, 0.0042);
+    this.ghost.visible = true;
+  }
+
+  private showAruco(x: number, y: number, targetGeom?: string): void {
+    const meta =
+      (targetGeom ? this.metasByName.get(targetGeom) : undefined) ??
+      this.metasByName.get('cup') ??
+      this.metasByName.get('pcb') ??
+      this.metasByName.get('cube') ??
+      this.metasByName.get('carrier_base');
+    const isCup = meta ? meta.name === 'cup' : this.kind === 'coffee';
+    const half = isCup
+      ? 0.036
+      : Math.max(0.024, Math.min(0.065, Math.max(meta?.size[0] ?? 0.03, meta?.size[1] ?? 0.022) * 1.45));
+    const z = isCup
+      ? 0.074
+      : meta?.name === 'cube'
+        ? 0.035
+        : meta?.name === 'carrier_base'
+          ? 0.028
+          : 0.012;
+    this.aruco.position.set(x, y, z);
+    this.aruco.userData.half = half;
+    this.aruco.scale.set(half, half, 1);
+    this.aruco.visible = true;
+  }
+
+  private showToolMismatch(x: number, y: number, z: number, targetGeom?: string): void {
+    const tg = targetGeom ?? this.activeTargetGeom;
+    const meta = tg ? this.metasByName.get(tg) : undefined;
+    const base =
+      tg === 'screw1_head' || tg === 'screw2_head' || (meta && (meta.size[0] || 0) > 0 && (meta.size[0] || 0) < 0.015)
+        ? 0.55
+        : tg === 'cube'
+          ? 0.78
+          : 1.0;
+    this.toolMismatchBaseScale = base;
+    this.toolMismatch.position.set(x, y, z);
+    this.toolMismatch.scale.set(base, base, 1);
+    this.toolMismatch.visible = true;
+  }
+
+  private showIonHalo(p: [number, number, number]): void {
+    this.ionHalo.position.set(p[0], p[1], p[2]);
+    this.ionHalo.visible = true;
+  }
+
+  private showStaticPulse(p: [number, number, number]): void {
+    this.staticPulse.position.set(p[0], p[1], p[2]);
+    this.staticT = 0;
+    this.staticPulse.visible = true;
+  }
+
+  private flashObstacle(k: number, obstacleGeom?: string): void {
+    if (this.obstacleMats.length === 0) return;
+    if (k <= 0) {
+      for (const o of this.obstacleMats) {
+        o.mat.emissive.setHex(o.baseEmissive);
+        o.mat.emissiveIntensity = o.baseIntensity;
+      }
+      return;
+    }
+    let target = obstacleGeom ? this.obstacleMats.find((o) => o.name === obstacleGeom) : undefined;
+    if (!target && this.crashPos) {
+      let bestDist = 0.28;
+      const gp = this.lastGeomPos;
+      for (const o of this.obstacleMats) {
+        const p =
+          gp && o.geomId >= 0 && o.geomId * 3 + 2 < gp.length
+            ? [gp[o.geomId * 3], gp[o.geomId * 3 + 1], gp[o.geomId * 3 + 2]]
+            : o.fallbackPos;
+        const d = Math.hypot(p[0] - this.crashPos[0], p[1] - this.crashPos[1], p[2] - this.crashPos[2]);
+        if (d <= bestDist) {
+          bestDist = d;
+          target = o;
+        }
+      }
+    }
+    if (!target) {
+      target = this.obstacleMats.find((o) => o.name === 'divider_wall');
+    }
+    for (const o of this.obstacleMats) {
+      if (o === target) {
+        o.mat.emissive.setHex(0xdc2626);
+        o.mat.emissiveIntensity = k;
+      } else {
+        o.mat.emissive.setHex(o.baseEmissive);
+        o.mat.emissiveIntensity = o.baseIntensity;
+      }
+    }
+  }
+
+  private restoreBinLiners(): void {
+    for (const entry of this.binLiners.values()) {
+      entry.mat.color.setHex(entry.baseHex);
+      entry.mat.emissive.setHex(0x000000);
+      entry.mat.emissiveIntensity = 0;
+    }
+  }
+
+  private anyFailureFxVisible(): boolean {
+    return (
+      this.cupCrushTarget > 0 ||
+      this.cupTiltTarget > 0 ||
+      this.splash.visible ||
+      this.puddle.visible ||
+      this.vortex.visible ||
+      this.crash.visible ||
+      this.ghost.visible ||
+      this.aruco.visible ||
+      this.toolMismatch.visible ||
+      this.passAlarm ||
+      this.ionHalo.visible ||
+      this.holdShield.visible
+    );
+  }
+
+  /**
+   * Visual pulse for failures that may resolve before any snapshot carries failure io
+   * (ion_oom, mask_unsupported, keepout_intercepted, ...). io-driven effects already on screen are kept.
+   */
+  triggerStaticFailureFx(spec: FailureVisualSpec): void {
+    const f = spec.focusMj;
+    const params = spec.params;
+    this.activeTargetGeom = params?.targetGeom;
+    this.activeObstacleGeom = params?.obstacleGeom;
+    switch (spec.archetype) {
+      case 'resource_overflow':
+        this.showIonHalo(f);
+        break;
+      case 'perception_reject':
+        if (spec.kind === 'aruco_no_tag') {
+          this.showAruco(f[0], f[1], params?.targetGeom);
+        } else {
+          this.showStaticPulse(f);
+        }
+        break;
+      case 'pose_offset_miss':
+        if (params?.nominalMj && params?.actualMj) {
+          this.showGhost(
+            params.nominalMj[0],
+            params.nominalMj[1],
+            params.actualMj[0],
+            params.actualMj[1],
+            params.targetGeom
+          );
+        } else if (!params?.withVacuumLeak) {
+          this.showStaticPulse(f);
+        }
+        if (params?.withVacuumLeak) {
+          const vx = params.nominalMj?.[0] ?? f[0];
+          const vy = params.nominalMj?.[1] ?? f[1];
+          const vz = params.targetGeom === 'cup' ? 0.072 : 0.022;
+          this.vortex.position.set(vx, vy, vz);
+          this.vortex.visible = true;
+        }
+        break;
+      case 'vacuum_leak':
+        this.vortex.position.set(f[0], f[1], f[2]);
+        this.vortex.visible = true;
+        break;
+      case 'tool_mismatch':
+        if (spec.kind === 'pcb_wrong_tool' || spec.kind === 'screw_wrong_tool') {
+          this.showToolMismatch(f[0], f[1], f[2], params?.targetGeom);
+        } else if (params?.tipOver || params?.fluidHex !== undefined) {
+          if (params.tipOver) this.cupTiltTarget = 1;
+          if (this.spillT < 0) {
+            this.startSpill([f[0], f[1], Math.max(0.03, f[2])], params.fluidHex, params.foamHex);
+          }
+        } else {
+          this.showStaticPulse(f);
+        }
+        break;
+      case 'crush_spill':
+        this.cupCrushTarget = Math.max(this.cupCrushTarget, params?.crushFactor ?? 1);
+        if (params?.tipOver !== false) this.cupTiltTarget = 1;
+        if (this.spillT < 0) {
+          this.startSpill([f[0], f[1], Math.max(0.03, f[2])], params?.fluidHex, params?.foamHex);
+        }
+        break;
+      case 'bin_contamination':
+        this.alarmBinGeom = params?.binGeom ?? 'outfeed_mat';
+        this.passAlarm = true;
+        break;
+      case 'collision_impact':
+        if (this.crashT < 0) {
+          this.startCrash(f[0], f[1], f[2]);
+        }
+        break;
+      case 'keepout_violation':
+      case 'process_unmet':
+      case 'servo_overload':
+        this.showStaticPulse(f);
+        break;
+      default:
+        if (!this.anyFailureFxVisible()) this.showStaticPulse(f);
+    }
+    this.updateParamFxVisibility();
+  }
+
+  /** Resets every failure effect and the deformed cup immediately. */
+  clearFailureFx(): void {
+    this.activeTargetGeom = undefined;
+    this.activeObstacleGeom = undefined;
+    this.alarmBinGeom = 'outfeed_mat';
+    this.toolMismatchBaseScale = 1;
+    this.toolMismatch.scale.set(1, 1, 1);
+    this.cupCrushTarget = 0;
+    this.cupTiltTarget = 0;
+    this.cupRestDrop = 0;
+    if (this.cupCrush !== 0) this.applyCupCrush(0);
+    if (this.cupTilt !== 0) this.applyCupTilt(0);
+    this.spillT = -1;
+    this.puddleT = -1;
+    this.splash.visible = false;
+    this.puddle.visible = false;
+    this.vortex.visible = false;
+    this.crashKey = '';
+    this.crashPos = null;
+    this.crashT = -1;
+    this.crash.visible = false;
+    this.flashObstacle(0);
+    this.ghost.visible = false;
+    this.aruco.visible = false;
+    this.toolMismatch.visible = false;
+    this.passAlarm = false;
+    this.restoreBinLiners();
+    this.ionHalo.visible = false;
+    this.staticPulse.visible = false;
+    this.holdT = 0;
+    this.holdShield.visible = false;
+    this.updateParamFxVisibility();
+  }
+
+  /** Pinch along local Y, bulge along X, 4-lobe buckling creases; rim ovalizes, liquid follows the wall. */
+  private applyCupCrush(c: number): void {
+    this.cupCrush = c;
+    for (const d of this.cupDeform) {
+      const pos = d.geo.getAttribute('position') as THREE.BufferAttribute;
+      const nrm = d.geo.getAttribute('normal') as THREE.BufferAttribute;
+      const arr = pos.array as Float32Array;
+      if (c <= 1e-4) {
+        arr.set(d.base);
+        (nrm.array as Float32Array).set(d.baseN);
+        nrm.needsUpdate = true;
+      } else {
+        const base = d.base;
+        for (let i = 0; i < arr.length; i += 3) {
+          const x = base[i];
+          const y = base[i + 1];
+          const z = base[i + 2];
+          const w = crushWeight((z + CUP_HZ) / (2 * CUP_HZ));
+          let px = x * (1 + 0.28 * c * w);
+          let py = y * (1 - 0.54 * c * w);
+          const rad = Math.hypot(x, y);
+          if (rad > 1e-4) {
+            const dr = -0.0022 * c * Math.cos(4 * Math.atan2(y, x)) * w;
+            px += (x / rad) * dr;
+            py += (y / rad) * dr;
+          }
+          arr[i] = px;
+          arr[i + 1] = py;
+          arr[i + 2] = z;
+        }
+        d.geo.computeVertexNormals();
+      }
+      pos.needsUpdate = true;
+      d.geo.computeBoundingSphere();
+    }
+    if (this.cupRim) this.cupRim.scale.set(1 + 0.26 * c, 1 - 0.46 * c, 1);
+    const wl = crushWeight((CUP_HZ - 0.004 + CUP_HZ) / (2 * CUP_HZ));
+    for (const l of this.cupLiquid) {
+      l.obj.scale.set(1 + 0.28 * c * wl, 1 - 0.54 * c * wl, 1);
+      l.obj.position.z = l.z - 0.006 * c;
+    }
+  }
+
+  /** Tips the cup pivot about its bottom +X edge (k: 0 upright .. 1 on its side). */
+  private applyCupTilt(k: number): void {
+    this.cupTilt = k;
+    const p = this.cupTiltPivot;
+    if (!p) return;
+    const e = easeOutCubic(k);
+    const a = CUP_TIP_RAD * e;
+    const px = CUP_RB;
+    const pz = -CUP_HZ;
+    const ca = Math.cos(a);
+    const sa = Math.sin(a);
+    p.rotation.set(0, a, 0);
+    // the engine may still lift the cup in the jaws: lower the tipped visual onto the mat
+    p.position.set(px - (px * ca + pz * sa), 0, pz - (-px * sa + pz * ca) - (0.004 + this.cupRestDrop) * e);
+    // drain: the upright liquid surface empties as the cup goes over
+    const fill = Math.max(0, 1 - k * 2.5);
+    for (const l of this.cupLiquid) l.obj.visible = fill > 0.02;
+  }
+
+  private animateFailureFx(dtS: number, t: number): void {
+    // cup crush / tip tweens
+    if (Math.abs(this.cupCrushTarget - this.cupCrush) > 1e-4) {
+      const step = dtS * 3.2;
+      const d = this.cupCrushTarget - this.cupCrush;
+      this.applyCupCrush(Math.abs(d) <= step ? this.cupCrushTarget : this.cupCrush + Math.sign(d) * step);
+    }
+    if (Math.abs(this.cupTiltTarget - this.cupTilt) > 1e-4) {
+      const step = dtS * 1.8;
+      const d = this.cupTiltTarget - this.cupTilt;
+      this.applyCupTilt(Math.abs(d) <= step ? this.cupTiltTarget : this.cupTilt + Math.sign(d) * step);
+    }
+    if (this.cupCrush > 0 && this.cupTilt < 0.4) {
+      // slosh the liquid inside the squeezed wall
+      for (const l of this.cupLiquid) {
+        l.obj.rotation.x = this.cupCrush * (0.07 + 0.03 * Math.sin(t * 7));
+        l.obj.rotation.y = this.cupCrush * 0.04 * Math.sin(t * 5.3 + 1);
+      }
+    } else {
+      for (const l of this.cupLiquid) l.obj.rotation.set(0, 0, 0);
+    }
+
+    // splash droplets: z = z0 + vz t - 4.9 t^2, settle at z = 0.002
+    if (this.splash.visible && this.spillT >= 0) {
+      this.spillT += dtS;
+      const tt = this.spillT;
+      let airborne = 0;
+      for (const d of this.droplets) {
+        if (d.settled) continue;
+        const z = d.p0.z + d.vel.z * tt - 4.9 * tt * tt;
+        if (z <= 0.002 && tt > 0.05) {
+          d.settled = true;
+          d.mesh.position.set(d.p0.x + d.vel.x * tt, d.p0.y + d.vel.y * tt, Math.max(0.002, this.puddle.position.z + 0.0004));
+          d.mesh.scale.set(d.mesh.scale.x * 1.4, d.mesh.scale.y * 1.4, d.mesh.scale.z * 0.25);
+          continue;
+        }
+        airborne++;
+        d.mesh.position.set(d.p0.x + d.vel.x * tt, d.p0.y + d.vel.y * tt, z);
+      }
+      if (airborne === 0 && tt > 1.2) this.spillT = 1e6;
+    }
+    if (this.puddle.visible && this.puddleT >= 0) {
+      this.puddleT += dtS;
+      this.puddle.scale.setScalar(0.05 + 0.95 * easeOutCubic(this.puddleT / 0.55));
+    }
+
+    // vortex: 12 Hz inward pulse
+    if (this.vortex.visible) {
+      for (let i = 0; i < this.vortexRings.length; i++) {
+        const ph = (t * 12 / 4 + i / this.vortexRings.length) % 1;
+        const r = 0.034 * (1 - ph) + 0.006;
+        this.vortexRings[i].scale.set(r, r, 1);
+        (this.vortexRings[i].material as THREE.MeshBasicMaterial).opacity = 0.25 + 0.65 * ph;
+      }
+      const ph = (t * 12) % 1;
+      for (let i = 0; i < this.vortexStreaks.length; i++) {
+        const a = (i / this.vortexStreaks.length) * Math.PI * 2;
+        const rr = 0.006 + 0.03 * (1 - ((ph + i * 0.125) % 1));
+        this.vortexStreaks[i].position.set(Math.cos(a) * rr, Math.sin(a) * rr, 0.0005);
+      }
+      this.vortexSpin.rotation.z = -t * 2.4;
+      const [cyan, white] = this.vortexMats;
+      if (cyan && white) white.opacity = 0.45 + 0.35 * Math.abs(Math.sin(t * Math.PI * 12));
+    }
+
+    // collision: sparks (0.9 s ballistic) + looping shockwaves + divider flash
+    if (this.crash.visible && this.crashT >= 0) {
+      this.crashT += dtS;
+      const tt = this.crashT;
+      const life = 0.9;
+      const tmp = new THREE.Vector3();
+      for (const s of this.sparks) {
+        if (tt > life) {
+          s.mesh.visible = false;
+          continue;
+        }
+        const z = Math.max(0.002, s.p0.z + s.vel.z * tt - 4.9 * tt * tt);
+        s.mesh.position.set(s.p0.x + s.vel.x * tt, s.p0.y + s.vel.y * tt, z);
+        tmp.set(s.vel.x, s.vel.y, s.vel.z - 9.8 * tt).normalize();
+        s.mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), tmp);
+      }
+      if (this.sparkMat) this.sparkMat.opacity = Math.max(0, 1 - tt / life);
+      for (let i = 0; i < this.shockRings.length; i++) {
+        const ph = ((tt + i * 0.35) % 1.1) / 1.1;
+        const r = 0.008 + 0.075 * easeOutCubic(ph);
+        this.shockRings[i].scale.set(r, r, 1);
+        (this.shockRings[i].material as THREE.MeshBasicMaterial).opacity = 0.85 * (1 - ph);
+      }
+      this.flashObstacle(0.5 + 0.9 * Math.pow(Math.abs(Math.sin(t * 6)), 2), this.activeObstacleGeom);
+    }
+
+    if (this.ghost.visible) {
+      const k = 0.4 + 0.2 * Math.sin(t * 3);
+      const [ghostMat, lineMat, endMat] = this.ghostMats as THREE.MeshBasicMaterial[];
+      if (ghostMat) ghostMat.opacity = k;
+      if (lineMat) lineMat.opacity = 0.75 + 0.2 * Math.sin(t * 4);
+      if (endMat) endMat.opacity = 0.6 + 0.3 * Math.sin(t * 4 + 1);
+    }
+    if (this.aruco.visible && this.arucoMat) {
+      const half = (this.aruco.userData.half as number) ?? 0.04;
+      const k = half * (1 + 0.08 * Math.sin(t * 6));
+      this.aruco.scale.set(k, k, 1);
+      this.arucoMat.opacity = 0.55 + 0.4 * Math.abs(Math.sin(t * 4));
+    }
+    if (this.toolMismatch.visible && this.toolMismatchMat) {
+      const base = this.toolMismatchBaseScale;
+      const k = 1 + 0.1 * Math.sin(t * 6);
+      this.toolMismatch.scale.set(base * k, base * k, 1);
+      this.toolMismatchMat.opacity = 0.55 + 0.4 * Math.abs(Math.sin(t * 4));
+    }
+    if (this.passAlarm) {
+      const target =
+        this.binLiners.get(this.alarmBinGeom) ??
+        this.binLiners.get('outfeed_mat') ??
+        this.binLiners.values().next().value;
+      if (target) {
+        const k = Math.abs(Math.sin(t * 4));
+        target.mat.color.setHex(0x7f1d1d).lerp(new THREE.Color(0xdc2626), k);
+        target.mat.emissive.setHex(0xdc2626);
+        target.mat.emissiveIntensity = 0.35 + 0.9 * k;
+      }
+    }
+    if (this.ionHalo.visible) {
+      const k = Math.abs(Math.sin(t * 3.2));
+      this.ionSprites.forEach((s, i) => {
+        const sc = (i === 0 ? 0.11 : 0.06) * (1 + 0.25 * k);
+        s.scale.set(sc, sc, sc);
+        (s.material as THREE.SpriteMaterial).opacity = (i === 0 ? 0.45 : 0.7) * (0.55 + 0.45 * k);
+      });
+      if (this.ionRingMat) this.ionRingMat.opacity = 0.5 + 0.45 * k;
+      this.ionHalo.children[2]?.scale.setScalar(1 + 0.15 * k);
+    }
+    if (this.staticPulse.visible) {
+      this.staticT += dtS;
+      for (let i = 0; i < this.staticRings.length; i++) {
+        const ph = ((this.staticT * 0.9 + i / this.staticRings.length) % 1);
+        const r = 0.01 + 0.05 * ph;
+        this.staticRings[i].scale.set(r, r, 1);
+        (this.staticRings[i].material as THREE.MeshBasicMaterial).opacity = 0.85 * (1 - ph);
+      }
+      if (this.staticGlow) {
+        const k = 0.05 + 0.015 * Math.sin(this.staticT * 6);
+        this.staticGlow.scale.set(k, k, k);
+      }
+    }
+    if (this.holdShield.visible) {
+      this.holdT += dtS;
+      for (let i = 0; i < this.holdRings.length; i++) {
+        const ph = (this.holdT * 1.4 + i * 0.5) % 1;
+        const r = 0.016 + 0.044 * ph;
+        this.holdRings[i].scale.set(r, r, 1);
+        (this.holdRings[i].material as THREE.MeshBasicMaterial).opacity = 0.9 * (1 - ph);
+      }
+    }
   }
 
   // ---------------------------------------------------------------- per-snapshot sync
@@ -1025,6 +2593,11 @@ export class SceneVisuals {
   update(snap: SimSnapshot): void {
     const gp = snap.geomPos;
     const gm = snap.geomMat;
+    this.lastGeomPos = gp ?? null;
+    if (snap.tcp && snap.tcp.length === 3 && snap.tcp.every(Number.isFinite)) {
+      if (!this.lastTcp) this.lastTcp = new THREE.Vector3();
+      this.lastTcp.set(snap.tcp[0], snap.tcp[1], snap.tcp[2]);
+    }
     if (gp && gm) {
       for (const a of this.anchors) {
         const i = a.geomId;
@@ -1041,6 +2614,8 @@ export class SceneVisuals {
       }
     }
     const io = snap.io || {};
+    this.updateScanFx(snap, io);
+    this.updateFailureFx(snap, io);
     if (snap.simTimeS < this.lastSimT - 1e-6) this.screws.forEach((s) => (s.done = false));
     this.lastSimT = snap.simTimeS;
 
@@ -1089,6 +2664,10 @@ export class SceneVisuals {
         s.halo.opacity = hex === null ? 0.12 : 0.75;
       }
     }
+    if (this.paramPreview && !this.paramPreview.running) {
+      this.rebuildParamFx();
+      this.updateParamFxVisibility();
+    }
   }
 
   /** Light per-frame effects (steam, ring pulse). */
@@ -1096,6 +2675,29 @@ export class SceneVisuals {
     this.time += dtS;
     const t = this.time;
     if (this.targetRing) this.targetRing.opacity = 0.55 + 0.35 * Math.sin(t * 3);
+    if (this.scanCone.visible && this.scanBeamMat && this.scanRibMat) {
+      this.scanHoldTimer = Math.max(0, this.scanHoldTimer - dtS);
+      const fade = Math.min(1, this.scanHoldTimer / SCAN_FADE_S);
+      this.scanBeamMat.opacity = (0.22 + 0.04 * Math.sin(t * 6)) * fade;
+      this.scanRibMat.opacity = (0.75 + 0.1 * Math.sin(t * 6 + 1)) * fade;
+      if (this.scanHoldTimer <= 0) this.scanCone.visible = false;
+    }
+    if (this.reticle.visible) {
+      this.reticle.position.lerp(this.reticleTarget, Math.min(1, dtS * 10));
+      this.reticleSpin.rotation.z = t * 0.9;
+      const k = 1 + 0.06 * Math.sin(t * 4);
+      this.reticle.scale.set(k, k, 1);
+      const [cyan, emerald] = this.reticleMats;
+      if (cyan && emerald) {
+        cyan.opacity = 0.7 + 0.2 * Math.sin(t * 4);
+        emerald.opacity = 0.75 + 0.2 * Math.sin(t * 4 + 1.5);
+      }
+      if (this.reticleLockRing && this.reticleLockRing.visible && this.reticleLockMat) {
+        const lk = this.servoTrackingActive ? 0.88 + 0.22 * (0.5 + 0.5 * Math.sin(t * 7.5)) : 1;
+        this.reticleLockRing.scale.set(lk, lk, 1);
+        this.reticleLockMat.opacity = 0.65 + 0.3 * Math.abs(Math.sin(t * 7.5));
+      }
+    }
     if (this.steam.length) {
       const show = this.brewOn;
       for (let i = 0; i < this.steam.length; i++) {
@@ -1114,12 +2716,1335 @@ export class SceneVisuals {
       this.stream.scale.x = k;
       this.stream.scale.y = k;
     }
+    this.animateFailureFx(dtS, t);
+    if (this.paramPreview && this.paramPreviewLang !== getLang()) {
+      this.rebuildParamFx();
+    }
+    this.updateParamFxVisibility();
+  }
+
+  // ---------------------------------------------------------------- live spatial parameter previews
+
+  setParamPreview(state: ParamPreviewState | null): void {
+    this.paramPreview = state;
+    this.rebuildParamFx();
+    this.updateParamFxVisibility();
+  }
+
+  private updateParamFxVisibility(): void {
+    const state = this.paramPreview;
+    this.paramFx.visible = Boolean(
+      state &&
+        !state.running &&
+        !this.anyFailureFxVisible() &&
+        !this.staticPulse.visible &&
+        this.paramFx.children.length > 0
+    );
+  }
+
+  private getWristCameraPose(targetCenter: [number, number, number]): WristCameraPose {
+    const fromRobot = this.wristCamPoseGetter?.();
+    if (fromRobot) return fromRobot;
+    if (this.kind === 'so101' && this.so101Wrist) {
+      const cam = this.so101Wrist.getObjectByName('recamera_2002w');
+      if (cam) {
+        cam.updateMatrix();
+        const mat = this.so101Wrist.matrix.clone().multiply(cam.matrix);
+        const posVec = new THREE.Vector3(0.0245, 0, 0).applyMatrix4(mat);
+        const quat = new THREE.Quaternion().setFromRotationMatrix(mat);
+        const dirVec = new THREE.Vector3(1, 0, 0).applyQuaternion(quat).normalize();
+        const upVec = new THREE.Vector3(0, 0, 1).applyQuaternion(quat).normalize();
+        return {
+          pos: [posVec.x, posVec.y, posVec.z],
+          dir: [dirVec.x, dirVec.y, dirVec.z],
+          up: [upVec.x, upVec.y, upVec.z],
+        };
+      }
+    }
+    const tcp = this.lastTcp;
+    const pos: [number, number, number] = tcp
+      ? [tcp.x - 0.03, tcp.y, Math.max(0.14, tcp.z + 0.05)]
+      : [0.16, 0.0, 0.24];
+    const d = new THREE.Vector3(targetCenter[0] - pos[0], targetCenter[1] - pos[1], targetCenter[2] - pos[2]).normalize();
+    return {
+      pos,
+      dir: [d.x, d.y, d.z],
+      up: [0, 0, 1],
+    };
+  }
+
+  private getGeomPosOrFallback(name: string, fallback: [number, number, number]): [number, number, number] {
+    const meta = this.metasByName.get(name);
+    if (!meta) return fallback;
+    const gp = this.lastGeomPos;
+    if (gp && meta.id >= 0 && meta.id * 3 + 2 < gp.length) {
+      const x = gp[meta.id * 3];
+      const y = gp[meta.id * 3 + 1];
+      const z = gp[meta.id * 3 + 2];
+      if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+        return [x, y, z];
+      }
+    }
+    return meta.pos ? [meta.pos[0], meta.pos[1], meta.pos[2]] : fallback;
+  }
+
+  private getPrimaryTargetRegion(sceneId: string): {
+    target: [number, number, number];
+    nominal: [number, number, number];
+    halfX: number;
+    halfY: number;
+    topZ: number;
+  } {
+    if (this.kind === 'coffee' || sceneId.includes('coffee') || sceneId.includes('level1') || sceneId.includes('level2')) {
+      const p = this.getGeomPosOrFallback('cup', [0.27, -0.1, 0.035]);
+      const nom: [number, number, number] =
+        sceneId === 'level2_vision' ? [0.252, -0.118, 0.072] : [p[0], p[1], Math.max(0.072, p[2] + 0.037)];
+      return {
+        target: [p[0], p[1], p[2]],
+        nominal: nom,
+        halfX: 0.032,
+        halfY: 0.032,
+        topZ: Math.max(0.072, p[2] + 0.037),
+      };
+    }
+    if (this.kind === 'pcb' || sceneId.includes('pcb') || sceneId.includes('level3') || sceneId.includes('level4') || sceneId.includes('level5') || sceneId.includes('inspection')) {
+      const p = this.getGeomPosOrFallback('pcb', [0.23, -0.14, 0.012]);
+      const meta = this.metasByName.get('pcb');
+      const hx = meta?.size[0] || 0.03;
+      const hy = meta?.size[1] || 0.022;
+      const topZ = Math.max(0.018, p[2] + (meta?.size[2] || 0.003) + 0.004);
+      return {
+        target: [p[0], p[1], p[2]],
+        nominal: [p[0], p[1], topZ],
+        halfX: hx + 0.006,
+        halfY: hy + 0.006,
+        topZ,
+      };
+    }
+    if (this.kind === 'screw' || sceneId.includes('screw')) {
+      const p = this.getGeomPosOrFallback('carrier_base', [0.25, 0.0, 0.015]);
+      const topZ = Math.max(0.03, p[2] + 0.015);
+      return {
+        target: [p[0], p[1], p[2]],
+        nominal: [p[0], p[1], topZ],
+        halfX: 0.046,
+        halfY: 0.038,
+        topZ,
+      };
+    }
+    if (this.kind === 'so101' || sceneId.includes('so101')) {
+      const p = this.getGeomPosOrFallback('cube', [0.22, -0.068, 0.015]);
+      const topZ = Math.max(0.032, p[2] + 0.017);
+      return {
+        target: [p[0], p[1], p[2]],
+        nominal: [p[0], p[1], topZ],
+        halfX: 0.024,
+        halfY: 0.024,
+        topZ,
+      };
+    }
+    return {
+      target: [0.25, -0.08, 0.02],
+      nominal: [0.25, -0.08, 0.03],
+      halfX: 0.035,
+      halfY: 0.035,
+      topZ: 0.03,
+    };
+  }
+
+  private getMiddleStationSpot(sceneId: string): [number, number, number] {
+    if (this.kind === 'coffee' || sceneId.includes('coffee')) return [0.32, 0.088, 0.012];
+    if (this.kind === 'pcb' || sceneId.includes('pcb')) return [0.27, 0.01, 0.025];
+    if (this.kind === 'screw' || sceneId.includes('screw')) return [0.27, 0.025, 0.026];
+    if (this.kind === 'so101' || sceneId.includes('so101')) return [0.22, 0.01, 0.012];
+    return [0.27, 0.01, 0.02];
+  }
+
+  private makeParamBadgeTexture(title: string, tone: 'danger' | 'warn' | 'ok' | 'info'): THREE.CanvasTexture {
+    const palette = {
+      danger: { bg: 'rgba(28, 10, 14, 0.92)', border: '#ef4444', dot: '#f87171', text: '#fee2e2' },
+      warn: { bg: 'rgba(28, 19, 8, 0.92)', border: '#f59e0b', dot: '#fbbf24', text: '#fef3c7' },
+      ok: { bg: 'rgba(8, 28, 22, 0.92)', border: '#10b981', dot: '#34d399', text: '#d1fae5' },
+      info: { bg: 'rgba(10, 22, 34, 0.92)', border: '#22d3ee', dot: '#67e8f9', text: '#e0f2fe' },
+    }[tone];
+    return this.paramBag.tex(
+      canvasTexture(480, 84, (c, w, h) => {
+        c.clearRect(0, 0, w, h);
+        const pad = 5;
+        const rw = w - pad * 2;
+        const rh = h - pad * 2;
+        const r = 18;
+        c.beginPath();
+        c.moveTo(pad + r, pad);
+        c.arcTo(pad + rw, pad, pad + rw, pad + rh, r);
+        c.arcTo(pad + rw, pad + rh, pad, pad + rh, r);
+        c.arcTo(pad, pad + rh, pad, pad, r);
+        c.arcTo(pad, pad, pad + rw, pad, r);
+        c.closePath();
+        c.fillStyle = palette.bg;
+        c.fill();
+        c.lineWidth = 3;
+        c.strokeStyle = palette.border;
+        c.stroke();
+
+        // Status indicator dot on the left
+        c.fillStyle = palette.dot;
+        c.beginPath();
+        c.arc(pad + 26, h / 2, 7.5, 0, Math.PI * 2);
+        c.fill();
+
+        // Label text, auto-scaled to avoid clipping
+        c.fillStyle = palette.text;
+        c.textAlign = 'left';
+        c.textBaseline = 'middle';
+        const textX = pad + 44;
+        const maxW = w - textX - pad - 16;
+        let fontPx = 26;
+        c.font = `700 ${fontPx}px system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif`;
+        while (fontPx > 16 && c.measureText(title).width > maxW) {
+          fontPx -= 1;
+          c.font = `700 ${fontPx}px system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif`;
+        }
+        c.fillText(title, textX, h / 2 + 1);
+      })
+    );
+  }
+
+  private addParamSprite(
+    title: string,
+    tone: 'danger' | 'warn' | 'ok' | 'info',
+    pos: [number, number, number],
+    scale: [number, number]
+  ): void {
+    const tex = this.makeParamBadgeTexture(title, tone);
+    const mat = this.paramBag.mat(
+      new THREE.SpriteMaterial({
+        map: tex,
+        transparent: true,
+        depthTest: false,
+        depthWrite: false,
+        toneMapped: false,
+      })
+    );
+    const sp = new THREE.Sprite(mat);
+    sp.position.set(pos[0], pos[1], pos[2]);
+    sp.scale.set(scale[0], scale[1], 1);
+    sp.renderOrder = 30;
+    this.paramFx.add(sp);
+  }
+
+  private rebuildParamFx(): void {
+    const lang = getLang();
+    const state = this.paramPreview;
+    if (!state) {
+      this.paramPreviewLang = lang;
+      if (this.paramPreviewKey !== '') this.clearParamFx();
+      return;
+    }
+
+    const { controls, config, openSlot, sceneId } = state;
+    const isSandbox = Boolean(
+      state.isSandbox ??
+        (!/^level\d/i.test(sceneId) &&
+          (sceneId.startsWith('template_') || Boolean(state.sandboxWorkflow ?? config.sandboxWorkflow)))
+    );
+    const vp =
+      state.visionPipeline ??
+      resolveVisionPipeline({
+        ...config,
+        visionPreset: state.visionPreset ?? config.visionPreset,
+        visionPipeline: state.visionPipeline ?? config.visionPipeline,
+      });
+    const wf = state.sandboxWorkflow ?? config.sandboxWorkflow;
+
+    const showMotionSafety = openSlot === 'motion' || openSlot === 'safety';
+    const isVisionCampaign = sceneId === 'level2_vision' || sceneId === 'level5_policy';
+    const showVisualB =
+      openSlot === 'vision' ||
+      (isSandbox && (vp.detector !== 'none' || vp.depth || vp.onnxServo)) ||
+      (isVisionCampaign && openSlot === null);
+    const showSandboxWf =
+      isSandbox && (wf?.routeMode === 'isolate_all' || wf?.stationMode === 'skip_station');
+
+    if (!showMotionSafety && !showVisualB && !showSandboxWf) {
+      this.paramPreviewLang = lang;
+      if (this.paramPreviewKey !== '') this.clearParamFx();
+      return;
+    }
+
+    const viaZ = config.viaPointZ ?? 0.11;
+    const speedScale = config.speedScale ?? 0.35;
+    const linearSpeedMps = config.linearSpeedMps ?? 0.04;
+    const dwell = config.dwellS ?? 1.5;
+    const ngSorting = Boolean(config.ngSorting);
+    const keepoutActive = Boolean(config.keepoutActive);
+    const collisionGuard = config.collisionGuard !== false;
+
+    const region = showVisualB ? this.getPrimaryTargetRegion(sceneId) : null;
+    const camPose = showVisualB && region ? this.getWristCameraPose(region.target) : null;
+
+    const wallMetaForKey = this.metasByName.get('divider_wall');
+    const dividerTopMmForKey = wallMetaForKey
+      ? Math.round(((wallMetaForKey.pos?.[2] ?? 0) + (wallMetaForKey.size[2] ?? 0)) * 1000)
+      : isSandbox || sceneId.startsWith('template_')
+        ? 0
+        : Math.round(DIVIDER_WALL_TOP_M * 1000);
+
+    const key = [
+      lang,
+      openSlot ?? 'none',
+      sceneId,
+      isSandbox ? 'sb1' : 'sb0',
+      String(dividerTopMmForKey),
+      showMotionSafety && controls.viaPointZ ? viaZ.toFixed(4) : '-',
+      showMotionSafety && (controls.viaPointZ || controls.speedSliders)
+        ? `${speedScale.toFixed(2)}:${linearSpeedMps.toFixed(3)}`
+        : '-',
+      showMotionSafety && controls.dwellSlider ? dwell.toFixed(2) : '-',
+      showMotionSafety && controls.ngSorting ? (ngSorting ? '1' : '0') : '-',
+      showMotionSafety && controls.keepoutToggle ? (keepoutActive ? '1' : '0') : '-',
+      showMotionSafety && controls.collisionGuard ? (collisionGuard ? '1' : '0') : '-',
+      showVisualB ? `${vp.detector}:${vp.depth ? 1 : 0}:${vp.maskFocus ? 1 : 0}:${vp.onnxServo ? 1 : 0}` : '-',
+      camPose
+        ? `${camPose.pos.map((v) => v.toFixed(3)).join(',')};${region!.target.map((v) => v.toFixed(3)).join(',')}`
+        : '-',
+      showSandboxWf ? `${wf?.stationMode ?? '-'}:${wf?.routeMode ?? '-'}` : '-',
+    ].join('|');
+
+    if (key === this.paramPreviewKey) return;
+    this.clearParamFx();
+    this.paramPreviewKey = key;
+    this.paramPreviewLang = lang;
+
+    const b = this.paramBag;
+
+    // Visual B — 3D Wrist reCamera 2002w Frustum & Perception Overlay
+    if (showVisualB && region && camPose) {
+      const [tx, ty] = region.target;
+      const [nx, ny, nz] = region.nominal;
+      const overlayZ = region.topZ;
+      const isBlind = vp.detector === 'none' && !vp.depth && !vp.onnxServo;
+      const isAruco = vp.detector === 'aruco' && !vp.onnxServo;
+      const isDepthOnly = vp.detector === 'none' && vp.depth && !vp.onnxServo;
+      const isClosedLoop = vp.onnxServo;
+
+      const modeHex = isClosedLoop
+        ? 0x10b981
+        : isDepthOnly
+          ? 0x8b5cf6
+          : isAruco
+            ? 0xf59e0b
+            : isBlind
+              ? 0x94a3b8
+              : 0x22d3ee;
+      const ribHex = isBlind ? 0xef4444 : modeHex;
+      const tone: 'danger' | 'warn' | 'ok' | 'info' = isClosedLoop
+        ? 'ok'
+        : isAruco || isDepthOnly
+          ? 'warn'
+          : isBlind
+            ? 'danger'
+            : 'info';
+
+      const lensPos = new THREE.Vector3(camPose.pos[0], camPose.pos[1], camPose.pos[2]);
+      const aimTarget = new THREE.Vector3(isBlind ? nx : tx, isBlind ? ny : ty, overlayZ);
+      const rayDir = aimTarget.clone().sub(lensPos);
+      if (rayDir.lengthSq() < 1e-6) rayDir.set(camPose.dir[0], camPose.dir[1], camPose.dir[2]);
+      rayDir.normalize();
+
+      // 1. Wrist reCamera 2002w lens glow ring + callout sprite
+      const lensRing = new THREE.Mesh(
+        b.geo(new THREE.TorusGeometry(0.013, 0.0014, 10, 32)),
+        b.mat(
+          new THREE.MeshBasicMaterial({
+            color: modeHex,
+            transparent: true,
+            opacity: isBlind ? 0.65 : 0.95,
+            depthWrite: false,
+            toneMapped: false,
+          })
+        )
+      );
+      lensRing.position.copy(lensPos);
+      lensRing.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), rayDir);
+      lensRing.renderOrder = 25;
+      this.paramFx.add(lensRing);
+
+      const lensCore = new THREE.Mesh(
+        b.geo(new THREE.CircleGeometry(0.010, 24)),
+        b.mat(
+          new THREE.MeshBasicMaterial({
+            color: modeHex,
+            transparent: true,
+            opacity: isBlind ? 0.14 : 0.28,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+            blending: THREE.AdditiveBlending,
+            toneMapped: false,
+          })
+        )
+      );
+      lensCore.position.copy(lensPos);
+      lensCore.quaternion.copy(lensRing.quaternion);
+      lensCore.renderOrder = 24;
+      this.paramFx.add(lensCore);
+
+      this.addParamSprite(
+        pick('reCamera 2002w · SG2002 单目 RGB', 'reCamera 2002w · SG2002 Mono RGB'),
+        tone,
+        [lensPos.x, lensPos.y, lensPos.z + 0.052],
+        [0.16, 0.028]
+      );
+
+      // 2. 4-rib 3D optical FOV pyramid frustum projecting onto the primary workpiece region
+      const fovHalfX = Math.max(0.052, region.halfX * 1.85);
+      const fovHalfY = Math.max(0.045, region.halfY * 1.85);
+      const bx = isBlind ? nx : tx;
+      const by = isBlind ? ny : ty;
+      const bz = Math.max(0.006, overlayZ - 0.002);
+      const c0 = new THREE.Vector3(bx - fovHalfX, by - fovHalfY, bz);
+      const c1 = new THREE.Vector3(bx + fovHalfX, by - fovHalfY, bz);
+      const c2 = new THREE.Vector3(bx + fovHalfX, by + fovHalfY, bz);
+      const c3 = new THREE.Vector3(bx - fovHalfX, by + fovHalfY, bz);
+
+      const ribPos = new Float32Array([
+        lensPos.x, lensPos.y, lensPos.z, c0.x, c0.y, c0.z,
+        lensPos.x, lensPos.y, lensPos.z, c1.x, c1.y, c1.z,
+        lensPos.x, lensPos.y, lensPos.z, c2.x, c2.y, c2.z,
+        lensPos.x, lensPos.y, lensPos.z, c3.x, c3.y, c3.z,
+        c0.x, c0.y, c0.z, c1.x, c1.y, c1.z,
+        c1.x, c1.y, c1.z, c2.x, c2.y, c2.z,
+        c2.x, c2.y, c2.z, c3.x, c3.y, c3.z,
+        c3.x, c3.y, c3.z, c0.x, c0.y, c0.z,
+      ]);
+      const ribGeo = b.geo(new THREE.BufferGeometry());
+      ribGeo.setAttribute('position', new THREE.BufferAttribute(ribPos, 3));
+      const ribMat = b.mat(
+        new THREE.LineBasicMaterial({
+          color: ribHex,
+          transparent: true,
+          opacity: isBlind ? 0.36 : 0.72,
+          depthWrite: false,
+          toneMapped: false,
+        })
+      );
+      const frustumRibs = new THREE.LineSegments(ribGeo, ribMat);
+      frustumRibs.renderOrder = 20;
+      this.paramFx.add(frustumRibs);
+
+      const sideVerts = new Float32Array([
+        lensPos.x, lensPos.y, lensPos.z, c0.x, c0.y, c0.z, c1.x, c1.y, c1.z,
+        lensPos.x, lensPos.y, lensPos.z, c1.x, c1.y, c1.z, c2.x, c2.y, c2.z,
+        lensPos.x, lensPos.y, lensPos.z, c2.x, c2.y, c2.z, c3.x, c3.y, c3.z,
+        lensPos.x, lensPos.y, lensPos.z, c3.x, c3.y, c3.z, c0.x, c0.y, c0.z,
+      ]);
+      const sideGeo = b.geo(new THREE.BufferGeometry());
+      sideGeo.setAttribute('position', new THREE.BufferAttribute(sideVerts, 3));
+      const sideMat = b.mat(
+        new THREE.MeshBasicMaterial({
+          color: modeHex,
+          transparent: true,
+          opacity: isBlind ? 0.035 : 0.075,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+          toneMapped: false,
+        })
+      );
+      const frustumSides = new THREE.Mesh(sideGeo, sideMat);
+      frustumSides.renderOrder = 18;
+      this.paramFx.add(frustumSides);
+
+      // 3. 5 perception overlays driven by resolveVisionPipeline(state)
+      if (isBlind) {
+        // Dashed "×" reticle + dim circle at nominal pose
+        const r = Math.min(region.halfX, region.halfY) * 0.85;
+        const xGeo = b.geo(new THREE.BufferGeometry());
+        xGeo.setAttribute(
+          'position',
+          new THREE.Float32BufferAttribute(
+            [
+              nx - r, ny - r, nz, nx + r, ny + r, nz,
+              nx - r, ny + r, nz, nx + r, ny - r, nz,
+            ],
+            3
+          )
+        );
+        const xMat = b.mat(
+          new THREE.LineDashedMaterial({
+            color: 0xef4444,
+            dashSize: 0.006,
+            gapSize: 0.004,
+            transparent: true,
+            opacity: 0.72,
+            depthWrite: false,
+            toneMapped: false,
+          })
+        );
+        const xLines = new THREE.LineSegments(xGeo, xMat);
+        xLines.computeLineDistances();
+        xLines.renderOrder = 22;
+        this.paramFx.add(xLines);
+
+        const segs = 32;
+        const ringPts: number[] = [];
+        for (let i = 0; i <= segs; i++) {
+          const a = (i / segs) * Math.PI * 2;
+          ringPts.push(nx + Math.cos(a) * r * 1.15, ny + Math.sin(a) * r * 1.15, nz);
+        }
+        const cGeo = b.geo(new THREE.BufferGeometry());
+        cGeo.setAttribute('position', new THREE.Float32BufferAttribute(ringPts, 3));
+        const cLine = new THREE.Line(
+          cGeo,
+          b.mat(
+            new THREE.LineDashedMaterial({
+              color: 0x94a3b8,
+              dashSize: 0.006,
+              gapSize: 0.005,
+              transparent: true,
+              opacity: 0.6,
+              depthWrite: false,
+              toneMapped: false,
+            })
+          )
+        );
+        cLine.computeLineDistances();
+        cLine.renderOrder = 21;
+        this.paramFx.add(cLine);
+      } else if (isAruco) {
+        // 4 amber corner L-brackets searching for missing ArUco marker
+        const half = Math.max(0.026, Math.max(region.halfX, region.halfY) * 1.15);
+        const arm = half * 0.42;
+        const pts: number[] = [];
+        for (const [sx, sy] of [
+          [1, 1],
+          [-1, 1],
+          [-1, -1],
+          [1, -1],
+        ]) {
+          const cx = tx + sx * half;
+          const cy = ty + sy * half;
+          pts.push(cx, cy, overlayZ, cx - sx * arm, cy, overlayZ);
+          pts.push(cx, cy, overlayZ, cx, cy - sy * arm, overlayZ);
+        }
+        const brGeo = b.geo(new THREE.BufferGeometry());
+        brGeo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+        const br = new THREE.LineSegments(
+          brGeo,
+          b.mat(
+            new THREE.LineBasicMaterial({
+              color: 0xf59e0b,
+              transparent: true,
+              opacity: 0.95,
+              depthWrite: false,
+              toneMapped: false,
+            })
+          )
+        );
+        br.renderOrder = 23;
+        this.paramFx.add(br);
+      } else if (isDepthOnly) {
+        // 6x6 wireframe Z-relief depth grid over workpiece + compact warning sprite
+        const cells = 6;
+        const gx = Math.max(0.042, region.halfX * 1.45);
+        const gy = Math.max(0.042, region.halfY * 1.45);
+        const zBase = Math.max(0.008, region.target[2]);
+        const relief = (u: number, v: number): number => {
+          const r2 = u * u + v * v;
+          return zBase + 0.004 + 0.022 * Math.exp(-r2 * 2.4);
+        };
+        const pts: number[] = [];
+        for (let ix = 0; ix <= cells; ix++) {
+          const u = (ix / cells) * 2 - 1;
+          for (let iy = 0; iy <= cells; iy++) {
+            const v = (iy / cells) * 2 - 1;
+            const px = tx + u * gx;
+            const py = ty + v * gy;
+            const pz = relief(u, v);
+            if (ix < cells) {
+              const u2 = ((ix + 1) / cells) * 2 - 1;
+              pts.push(px, py, pz, tx + u2 * gx, py, relief(u2, v));
+            }
+            if (iy < cells) {
+              const v2 = ((iy + 1) / cells) * 2 - 1;
+              pts.push(px, py, pz, px, ty + v2 * gy, relief(u, v2));
+            }
+          }
+        }
+        const gridGeo = b.geo(new THREE.BufferGeometry());
+        gridGeo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+        const gridLines = new THREE.LineSegments(
+          gridGeo,
+          b.mat(
+            new THREE.LineBasicMaterial({
+              color: 0xa78bfa,
+              transparent: true,
+              opacity: 0.92,
+              depthWrite: false,
+              toneMapped: false,
+            })
+          )
+        );
+        gridLines.renderOrder = 23;
+        this.paramFx.add(gridLines);
+
+        this.addParamSprite(
+          pick('仅 Z 起伏 · 无语义', 'Z Relief · No Semantics'),
+          'warn',
+          [tx, ty, overlayZ + 0.046],
+          [0.145, 0.026]
+        );
+      } else if (isClosedLoop) {
+        // Bright emerald double concentric tracking rings around target pose
+        const ringMat = b.mat(
+          new THREE.MeshBasicMaterial({
+            color: 0x10b981,
+            transparent: true,
+            opacity: 0.92,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+            toneMapped: false,
+          })
+        );
+        const innerMat = b.mat(
+          new THREE.MeshBasicMaterial({
+            color: 0x34d399,
+            transparent: true,
+            opacity: 0.95,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+            toneMapped: false,
+          })
+        );
+        const rInner = Math.max(0.018, Math.min(region.halfX, region.halfY) * 0.65);
+        const rOuter = rInner + 0.015;
+        const m1 = new THREE.Mesh(b.geo(new THREE.RingGeometry(rInner, rInner + 0.0038, 48)), innerMat);
+        m1.position.set(tx, ty, overlayZ);
+        m1.renderOrder = 23;
+        const m2 = new THREE.Mesh(b.geo(new THREE.RingGeometry(rOuter, rOuter + 0.0042, 48)), ringMat);
+        m2.position.set(tx, ty, overlayZ + 0.0004);
+        m2.renderOrder = 23;
+        this.paramFx.add(m1, m2);
+
+        // 4 tracking cross ticks
+        const tickPts: number[] = [];
+        for (let i = 0; i < 4; i++) {
+          const a = (i * Math.PI) / 2;
+          tickPts.push(
+            tx + Math.cos(a) * (rInner - 0.004),
+            ty + Math.sin(a) * (rInner - 0.004),
+            overlayZ + 0.0005,
+            tx + Math.cos(a) * (rOuter + 0.007),
+            ty + Math.sin(a) * (rOuter + 0.007),
+            overlayZ + 0.0005
+          );
+        }
+        const tGeo = b.geo(new THREE.BufferGeometry());
+        tGeo.setAttribute('position', new THREE.Float32BufferAttribute(tickPts, 3));
+        const ticks = new THREE.LineSegments(
+          tGeo,
+          b.mat(
+            new THREE.LineBasicMaterial({
+              color: 0x34d399,
+              transparent: true,
+              opacity: 0.95,
+              depthWrite: false,
+              toneMapped: false,
+            })
+          )
+        );
+        ticks.renderOrder = 23;
+        this.paramFx.add(ticks);
+      } else {
+        // yolo_detect / yolo_obb / yolo_segment: cyan 2D bounding box (+ Z-depth ticks + mask contour)
+        const hx = region.halfX * 1.12;
+        const hy = region.halfY * 1.12;
+        const rotZ = vp.detector === 'yolo_obb' ? THREE.MathUtils.degToRad(22) : 0;
+        const cos = Math.cos(rotZ);
+        const sin = Math.sin(rotZ);
+        const rotPt = (lx: number, ly: number, z: number): [number, number, number] => [
+          tx + lx * cos - ly * sin,
+          ty + lx * sin + ly * cos,
+          z,
+        ];
+        const p0 = rotPt(-hx, -hy, overlayZ);
+        const p1 = rotPt(hx, -hy, overlayZ);
+        const p2 = rotPt(hx, hy, overlayZ);
+        const p3 = rotPt(-hx, hy, overlayZ);
+        const boxGeo = b.geo(new THREE.BufferGeometry());
+        boxGeo.setAttribute(
+          'position',
+          new THREE.Float32BufferAttribute([...p0, ...p1, ...p2, ...p3], 3)
+        );
+        const boxLoop = new THREE.LineLoop(
+          boxGeo,
+          b.mat(
+            new THREE.LineBasicMaterial({
+              color: 0x22d3ee,
+              transparent: true,
+              opacity: 0.96,
+              depthWrite: false,
+              toneMapped: false,
+            })
+          )
+        );
+        boxLoop.renderOrder = 23;
+        this.paramFx.add(boxLoop);
+
+        if (vp.depth) {
+          // Cyan Z-depth tick bars at the 4 corners
+          const zLo = Math.max(0.004, region.target[2] - 0.01);
+          const zHi = overlayZ + 0.018;
+          const depthPts: number[] = [];
+          for (const [lx, ly] of [
+            [-hx, -hy],
+            [hx, -hy],
+            [hx, hy],
+            [-hx, hy],
+          ]) {
+            const [wx, wy] = rotPt(lx, ly, overlayZ);
+            depthPts.push(wx, wy, zLo, wx, wy, zHi);
+            depthPts.push(wx - 0.005, wy, zHi, wx + 0.005, wy, zHi);
+          }
+          const dGeo = b.geo(new THREE.BufferGeometry());
+          dGeo.setAttribute('position', new THREE.Float32BufferAttribute(depthPts, 3));
+          const dBars = new THREE.LineSegments(
+            dGeo,
+            b.mat(
+              new THREE.LineBasicMaterial({
+                color: 0x67e8f9,
+                transparent: true,
+                opacity: 0.92,
+                depthWrite: false,
+                toneMapped: false,
+              })
+            )
+          );
+          dBars.renderOrder = 23;
+          this.paramFx.add(dBars);
+        }
+
+        if (vp.maskFocus) {
+          // Inner cyan instance mask contour
+          const segs = 14;
+          const maskPts: number[] = [];
+          for (let i = 0; i < segs; i++) {
+            const a = (i / segs) * Math.PI * 2;
+            const mod = 0.72 + 0.08 * Math.cos(a * 3);
+            const [mx, my, mz] = rotPt(Math.cos(a) * hx * mod, Math.sin(a) * hy * mod, overlayZ + 0.001);
+            maskPts.push(mx, my, mz);
+          }
+          const mGeo = b.geo(new THREE.BufferGeometry());
+          mGeo.setAttribute('position', new THREE.Float32BufferAttribute(maskPts, 3));
+          const mLoop = new THREE.LineLoop(
+            mGeo,
+            b.mat(
+              new THREE.LineBasicMaterial({
+                color: 0x67e8f9,
+                transparent: true,
+                opacity: 0.94,
+                depthWrite: false,
+                toneMapped: false,
+              })
+            )
+          );
+          mLoop.renderOrder = 24;
+          this.paramFx.add(mLoop);
+        }
+      }
+    }
+
+    // Visual D (Sandbox Workflow Table Preview) — Quarantine zone & skipped station indicator
+    if (showSandboxWf) {
+      if (wf?.routeMode === 'isolate_all') {
+        const qx = 0.16;
+        const qy = 0.14;
+        const qz = 0.005;
+        const qFill = new THREE.Mesh(
+          b.geo(new THREE.CircleGeometry(0.036, 40)),
+          b.mat(
+            new THREE.MeshBasicMaterial({
+              color: 0xf59e0b,
+              transparent: true,
+              opacity: 0.16,
+              side: THREE.DoubleSide,
+              depthWrite: false,
+              toneMapped: false,
+            })
+          )
+        );
+        qFill.position.set(qx, qy, qz);
+        qFill.renderOrder = 18;
+        this.paramFx.add(qFill);
+
+        const qOuter = new THREE.Mesh(
+          b.geo(new THREE.RingGeometry(0.033, 0.039, 48)),
+          b.mat(
+            new THREE.MeshBasicMaterial({
+              color: 0xf97316,
+              transparent: true,
+              opacity: 0.92,
+              side: THREE.DoubleSide,
+              depthWrite: false,
+              toneMapped: false,
+            })
+          )
+        );
+        qOuter.position.set(qx, qy, qz + 0.0005);
+        qOuter.renderOrder = 19;
+        this.paramFx.add(qOuter);
+
+        const qInner = new THREE.Mesh(
+          b.geo(new THREE.RingGeometry(0.017, 0.020, 36)),
+          b.mat(
+            new THREE.MeshBasicMaterial({
+              color: 0xfbbf24,
+              transparent: true,
+              opacity: 0.88,
+              side: THREE.DoubleSide,
+              depthWrite: false,
+              toneMapped: false,
+            })
+          )
+        );
+        qInner.position.set(qx, qy, qz + 0.0008);
+        qInner.renderOrder = 19;
+        this.paramFx.add(qInner);
+
+        this.addParamSprite(pick('NG 隔离区', 'Quarantine'), 'warn', [qx, qy, 0.068], [0.115, 0.024]);
+      }
+
+      if (wf?.stationMode === 'skip_station') {
+        const [sx, sy, sz] = this.getMiddleStationSpot(sceneId);
+        const skipMat = b.mat(
+          new THREE.MeshBasicMaterial({
+            color: 0x94a3b8,
+            transparent: true,
+            opacity: 0.72,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+            toneMapped: false,
+          })
+        );
+        const skipRing = new THREE.Mesh(b.geo(new THREE.RingGeometry(0.022, 0.026, 36)), skipMat);
+        skipRing.position.set(sx, sy, sz);
+        skipRing.renderOrder = 19;
+        this.paramFx.add(skipRing);
+
+        const slash = new THREE.Mesh(b.geo(box(0.044, 0.0036, 0.0012)), skipMat);
+        slash.position.set(sx, sy, sz + 0.0005);
+        slash.rotation.z = Math.PI / 4;
+        slash.renderOrder = 20;
+        this.paramFx.add(slash);
+
+        this.addParamSprite(
+          pick('已跳过过站', 'Station Skipped'),
+          'warn',
+          [sx, sy, sz + 0.044],
+          [0.118, 0.023]
+        );
+      }
+    }
+
+    // Visual A — Divider Clearance Plane, Height Ruler & Coupled Dynamic Sag
+    if (openSlot === 'motion' && controls.viaPointZ && this.metasByName.has('divider_wall')) {
+      const wallMeta = this.metasByName.get('divider_wall');
+      const wp = wallMeta?.pos ?? [0.25, -0.065, 0.025];
+      const hx = wallMeta?.size[0] || 0.075;
+      const wallTopM = wallMeta
+        ? (wallMeta.pos ? wallMeta.pos[2] : 0.025) + (wallMeta.size[2] ?? 0)
+        : isSandbox || sceneId.startsWith('template_')
+          ? 0
+          : DIVIDER_WALL_TOP_M;
+      const dyn = computeDynamicClearance(viaZ, speedScale, linearSpeedMps, wallTopM);
+      const effZ = dyn.effectiveZ;
+      const warnThresholdMm = dyn.safeThresholdMm + 20;
+      const tone: 'danger' | 'warn' | 'ok' = !dyn.dynamicSafe
+        ? 'danger'
+        : dyn.effectiveMm < warnThresholdMm || dyn.cornerSagMm >= 4
+          ? 'warn'
+          : 'ok';
+      const hex = tone === 'danger' ? 0xef4444 : tone === 'warn' ? 0xf59e0b : 0x10b981;
+
+      const planeW = hx * 2 + 0.03;
+      const planeD = 0.09;
+      const plane = new THREE.Mesh(
+        b.geo(new THREE.PlaneGeometry(planeW, planeD)),
+        b.mat(
+          new THREE.MeshBasicMaterial({
+            color: hex,
+            transparent: true,
+            opacity: 0.22,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+            toneMapped: false,
+          })
+        )
+      );
+      plane.position.set(wp[0], wp[1], effZ);
+      plane.renderOrder = 18;
+      this.paramFx.add(plane);
+
+      const hw = planeW / 2;
+      const hd = planeD / 2;
+      const borderGeo = b.geo(new THREE.BufferGeometry());
+      borderGeo.setAttribute(
+        'position',
+        new THREE.Float32BufferAttribute(
+          [-hw, -hd, 0, hw, -hd, 0, hw, hd, 0, -hw, hd, 0],
+          3
+        )
+      );
+      const border = new THREE.LineLoop(
+        borderGeo,
+        b.mat(
+          new THREE.LineBasicMaterial({
+            color: hex,
+            transparent: true,
+            opacity: 0.92,
+            depthWrite: false,
+            toneMapped: false,
+          })
+        )
+      );
+      border.position.set(wp[0], wp[1], effZ);
+      border.renderOrder = 19;
+      this.paramFx.add(border);
+
+      if (dyn.cornerSagMm >= 3) {
+        const planBorderGeo = b.geo(new THREE.BufferGeometry());
+        planBorderGeo.setAttribute(
+          'position',
+          new THREE.Float32BufferAttribute(
+            [-hw, -hd, 0, hw, -hd, 0, hw, hd, 0, -hw, hd, 0, -hw, -hd, 0],
+            3
+          )
+        );
+        const planBorder = new THREE.Line(
+          planBorderGeo,
+          b.mat(
+            new THREE.LineDashedMaterial({
+              color: 0xe2e8f0,
+              dashSize: 0.008,
+              gapSize: 0.005,
+              transparent: true,
+              opacity: 0.65,
+              depthWrite: false,
+              toneMapped: false,
+            })
+          )
+        );
+        planBorder.computeLineDistances();
+        planBorder.position.set(wp[0], wp[1], viaZ);
+        planBorder.renderOrder = 18;
+        this.paramFx.add(planBorder);
+
+        const sagH = Math.max(0.002, viaZ - effZ);
+        const sagColor = !dyn.dynamicSafe ? 0xef4444 : 0xf59e0b;
+        const sagBar = new THREE.Mesh(
+          b.geo(box(0.0045, 0.0045, sagH)),
+          b.mat(
+            new THREE.MeshBasicMaterial({
+              color: sagColor,
+              transparent: true,
+              opacity: 0.92,
+              depthWrite: false,
+              toneMapped: false,
+            })
+          )
+        );
+        sagBar.position.set(wp[0], wp[1], (effZ + viaZ) / 2);
+        sagBar.renderOrder = 20;
+        this.paramFx.add(sagBar);
+      }
+
+      const rulerX = wp[0] + hx + 0.018;
+      const rulerH = Math.max(0.16, viaZ + 0.02, dyn.safeThresholdMm / 1000 + 0.02);
+      const ruler = new THREE.Mesh(
+        b.geo(box(0.0022, 0.0022, rulerH)),
+        b.mat(
+          new THREE.MeshBasicMaterial({
+            color: 0x94a3b8,
+            transparent: true,
+            opacity: 0.78,
+            depthWrite: false,
+            toneMapped: false,
+          })
+        )
+      );
+      ruler.position.set(rulerX, wp[1], rulerH / 2);
+      ruler.renderOrder = 18;
+      this.paramFx.add(ruler);
+
+      // Dynamic safety clearance tick + wall top tick + current effective Z tick
+      const safeTick = new THREE.Mesh(
+        b.geo(box(0.018, 0.003, 0.0024)),
+        b.mat(
+          new THREE.MeshBasicMaterial({
+            color: 0xf59e0b,
+            transparent: true,
+            opacity: 0.95,
+            depthWrite: false,
+            toneMapped: false,
+          })
+        )
+      );
+      safeTick.position.set(rulerX, wp[1], dyn.safeThresholdMm / 1000);
+      safeTick.visible = wallTopM > 0;
+      safeTick.renderOrder = 19;
+      this.paramFx.add(safeTick);
+
+      const wallTick = new THREE.Mesh(
+        b.geo(box(0.01, 0.0025, 0.002)),
+        b.mat(
+          new THREE.MeshBasicMaterial({
+            color: 0x64748b,
+            transparent: true,
+            opacity: 0.85,
+            depthWrite: false,
+            toneMapped: false,
+          })
+        )
+      );
+      wallTick.position.set(rulerX, wp[1], wallTopM);
+      wallTick.visible = wallTopM > 0;
+      wallTick.renderOrder = 18;
+      this.paramFx.add(wallTick);
+
+      const curTick = new THREE.Mesh(
+        b.geo(box(0.014, 0.0034, 0.0028)),
+        b.mat(
+          new THREE.MeshBasicMaterial({
+            color: hex,
+            transparent: true,
+            opacity: 0.95,
+            depthWrite: false,
+            toneMapped: false,
+          })
+        )
+      );
+      curTick.position.set(rulerX, wp[1], effZ);
+      curTick.renderOrder = 20;
+      this.paramFx.add(curTick);
+
+      if (dyn.cornerSagMm >= 3) {
+        this.addParamSprite(
+          pick(
+            `实测 ${dyn.effectiveMm}mm (=${dyn.viaMm}−${dyn.cornerSagMm}滞后)`,
+            `Eff ${dyn.effectiveMm}mm (${dyn.viaMm}−${dyn.cornerSagMm})`
+          ),
+          !dyn.dynamicSafe ? 'danger' : 'warn',
+          [wp[0] + hx + 0.075, wp[1], Math.max(0.055, effZ)],
+          [0.19, 0.033]
+        );
+      } else {
+        const mm = dyn.viaMm;
+        const label =
+          !dyn.dynamicSafe
+            ? pick(`${mm}mm · 撞隔板!`, `${mm}mm · Hits Wall!`)
+            : dyn.effectiveMm < warnThresholdMm
+              ? pick(`${mm}mm · 擦边风险`, `${mm}mm · Tight Margin`)
+              : pick(`${mm}mm · 安全越障`, `${mm}mm · Safe Clear`);
+        this.addParamSprite(label, tone, [wp[0] + hx + 0.07, wp[1], Math.max(0.04, effZ)], [0.13, 0.026]);
+      }
+
+      if (!dyn.dynamicSafe) {
+        const impactRing = new THREE.Mesh(
+          b.geo(new THREE.RingGeometry(0.022, 0.031, 48)),
+          b.mat(
+            new THREE.MeshBasicMaterial({
+              color: 0xef4444,
+              transparent: true,
+              opacity: 0.92,
+              side: THREE.DoubleSide,
+              depthWrite: false,
+              toneMapped: false,
+            })
+          )
+        );
+        impactRing.position.set(wp[0], wp[1], Math.max(0.03, effZ) + 0.0005);
+        impactRing.renderOrder = 20;
+        this.paramFx.add(impactRing);
+      }
+    }
+
+    // Visual C — 3D ICT Probe Dwell Timer Ring
+    if (openSlot === 'motion' && controls.dwellSlider && this.metasByName.has('fixture_base')) {
+      const pad = this.metasByName.get('fixture_pad') ?? this.metasByName.get('fixture_base')!;
+      const [fx, fy] = pad.pos ?? [0.27, 0.01, 0.022];
+      const ratio = Math.max(0.05, Math.min(1, dwell / 1.2));
+      const valid = dwell >= 1.2;
+      const tone: 'ok' | 'danger' = valid ? 'ok' : 'danger';
+      const hex = valid ? 0x10b981 : 0xef4444;
+
+      const bgRing = new THREE.Mesh(
+        b.geo(new THREE.RingGeometry(0.038, 0.044, 48)),
+        b.mat(
+          new THREE.MeshBasicMaterial({
+            color: 0x0f172a,
+            transparent: true,
+            opacity: 0.78,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+            toneMapped: false,
+          })
+        )
+      );
+      bgRing.position.set(fx, fy, 0.024);
+      bgRing.renderOrder = 18;
+      this.paramFx.add(bgRing);
+
+      const progRing = new THREE.Mesh(
+        b.geo(new THREE.RingGeometry(0.038, 0.044, 48, 1, Math.PI / 2, -ratio * Math.PI * 2)),
+        b.mat(
+          new THREE.MeshBasicMaterial({
+            color: hex,
+            transparent: true,
+            opacity: 0.95,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+            toneMapped: false,
+          })
+        )
+      );
+      progRing.position.set(fx, fy, 0.0245);
+      progRing.renderOrder = 19;
+      this.paramFx.add(progRing);
+
+      const label = valid
+        ? pick(`${dwell.toFixed(1)}s · 测通锁存 ✓`, `${dwell.toFixed(1)}s · Test OK ✓`)
+        : pick(`${dwell.toFixed(1)}s < 1.2s · 中断 ✕`, `${dwell.toFixed(1)}s < 1.2s · Abort ✕`);
+      this.addParamSprite(label, tone, [fx, fy, 0.078], [0.13, 0.026]);
+    }
+
+    // Visual D — 3D PASS / NG Dual-Bin Routing Arcs
+    if (
+      openSlot === 'safety' &&
+      controls.ngSorting &&
+      this.metasByName.has('ng_mat') &&
+      this.metasByName.has('outfeed_mat')
+    ) {
+      const fixPos = (this.metasByName.get('fixture_pad')?.pos ?? [0.27, 0.01, 0.022]) as [
+        number,
+        number,
+        number,
+      ];
+      const passPos = (this.metasByName.get('outfeed_mat')?.pos ?? [0.26, 0.14, 0.012]) as [
+        number,
+        number,
+        number,
+      ];
+      const ngPos = (this.metasByName.get('ng_mat')?.pos ?? [0.16, 0.14, 0.012]) as [
+        number,
+        number,
+        number,
+      ];
+
+      const addRouteArc = (
+        from: [number, number, number],
+        to: [number, number, number],
+        apexZ: number,
+        colorHex: number
+      ): void => {
+        const p0 = new THREE.Vector3(from[0], from[1], from[2]);
+        const p2 = new THREE.Vector3(to[0], to[1], to[2]);
+        const p1 = new THREE.Vector3((from[0] + to[0]) / 2, (from[1] + to[1]) / 2, apexZ);
+        const curve = new THREE.QuadraticBezierCurve3(p0, p1, p2);
+
+        const arcMat = b.mat(
+          new THREE.MeshBasicMaterial({
+            color: colorHex,
+            transparent: true,
+            opacity: 0.88,
+            depthWrite: false,
+            toneMapped: false,
+          })
+        );
+        const tube = new THREE.Mesh(b.geo(new THREE.TubeGeometry(curve, 24, 0.0022, 8, false)), arcMat);
+        tube.renderOrder = 19;
+        this.paramFx.add(tube);
+
+        const cone = new THREE.Mesh(b.geo(new THREE.ConeGeometry(0.0055, 0.013, 12)), arcMat);
+        const tangent = curve.getTangent(1).normalize();
+        cone.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), tangent);
+        cone.position.copy(p2);
+        cone.renderOrder = 20;
+        this.paramFx.add(cone);
+
+        const targetRing = new THREE.Mesh(
+          b.geo(new THREE.RingGeometry(0.016, 0.021, 32)),
+          b.mat(
+            new THREE.MeshBasicMaterial({
+              color: colorHex,
+              transparent: true,
+              opacity: 0.85,
+              side: THREE.DoubleSide,
+              depthWrite: false,
+              toneMapped: false,
+            })
+          )
+        );
+        targetRing.position.set(to[0], to[1], to[2] + 0.0005);
+        targetRing.renderOrder = 19;
+        this.paramFx.add(targetRing);
+      };
+
+      if (ngSorting) {
+        addRouteArc(fixPos, [passPos[0], passPos[1], 0.016], 0.095, 0x10b981);
+        this.addParamSprite(
+          pick('PASS → 绿仓', 'PASS Bin'),
+          'ok',
+          [passPos[0] + 0.02, passPos[1] + 0.015, 0.065],
+          [0.115, 0.023]
+        );
+
+        addRouteArc(fixPos, [ngPos[0], ngPos[1], 0.016], 0.085, 0xf43f5e);
+        this.addParamSprite(
+          pick('NG → 红仓隔离', 'NG Isolate'),
+          'danger',
+          [ngPos[0] - 0.02, ngPos[1] + 0.015, 0.065],
+          [0.12, 0.024]
+        );
+      } else {
+        addRouteArc(fixPos, [passPos[0], passPos[1], 0.016], 0.095, 0xf59e0b);
+        this.addParamSprite(
+          pick('⚠ 未分流：NG 混入绿仓!', '⚠ Unsorted: NG Mixed!'),
+          'warn',
+          [passPos[0], passPos[1], 0.072],
+          [0.145, 0.029]
+        );
+
+        const xMat = b.mat(
+          new THREE.MeshBasicMaterial({
+            color: 0xef4444,
+            transparent: true,
+            opacity: 0.65,
+            depthWrite: false,
+            toneMapped: false,
+          })
+        );
+        const barGeo = b.geo(box(0.036, 0.004, 0.002));
+        for (const angle of [Math.PI / 4, -Math.PI / 4]) {
+          const bar = new THREE.Mesh(barGeo, xMat);
+          bar.position.set(ngPos[0], ngPos[1], 0.014);
+          bar.rotation.z = angle;
+          bar.renderOrder = 19;
+          this.paramFx.add(bar);
+        }
+      }
+    }
+
+    // Visual E — Level 3 AOI Pillar Keep-out & Pneumatic Shuttle Collision-Guard Preview
+    if (openSlot === 'safety' && (this.metasByName.has('aoi_column') || this.metasByName.has('shuttle_arm'))) {
+      if (this.metasByName.has('aoi_column')) {
+        const aoiPos = this.getGeomPosOrFallback('aoi_column', [0.266, -0.065, 0.075]);
+        if (!keepoutActive) {
+          const pFrom = new THREE.Vector3(0.23, -0.14, 0.11);
+          const pTo = new THREE.Vector3(aoiPos[0], aoiPos[1], 0.11);
+          const arrowGeo = b.geo(new THREE.BufferGeometry().setFromPoints([pFrom, pTo]));
+          const arrowLine = new THREE.Line(
+            arrowGeo,
+            b.mat(
+              new THREE.LineDashedMaterial({
+                color: 0xef4444,
+                dashSize: 0.008,
+                gapSize: 0.005,
+                transparent: true,
+                opacity: 0.94,
+                depthWrite: false,
+                toneMapped: false,
+              })
+            )
+          );
+          arrowLine.computeLineDistances();
+          arrowLine.renderOrder = 21;
+          this.paramFx.add(arrowLine);
+
+          const dir = pTo.clone().sub(pFrom).normalize();
+          const head = new THREE.Mesh(
+            b.geo(new THREE.ConeGeometry(0.0065, 0.015, 12)),
+            b.mat(
+              new THREE.MeshBasicMaterial({
+                color: 0xef4444,
+                transparent: true,
+                opacity: 0.94,
+                depthWrite: false,
+                toneMapped: false,
+              })
+            )
+          );
+          head.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+          head.position.copy(pTo);
+          head.renderOrder = 22;
+          this.paramFx.add(head);
+
+          this.addParamSprite(
+            pick('直连必撞 150mm 立柱!', 'Direct Hits 150mm Pillar!'),
+            'danger',
+            [aoiPos[0] + 0.01, aoiPos[1], 0.198],
+            [0.195, 0.034]
+          );
+        } else {
+          const bypassRing = new THREE.Mesh(
+            b.geo(new THREE.RingGeometry(0.014, 0.019, 32)),
+            b.mat(
+              new THREE.MeshBasicMaterial({
+                color: 0x10b981,
+                transparent: true,
+                opacity: 0.9,
+                side: THREE.DoubleSide,
+                depthWrite: false,
+                toneMapped: false,
+              })
+            )
+          );
+          bypassRing.position.set(0.192, -0.055, Math.max(0.09, viaZ));
+          bypassRing.renderOrder = 20;
+          this.paramFx.add(bypassRing);
+
+          this.addParamSprite(
+            pick('围栏生效 · X=192mm 侧向绕行 ✓', 'Fence ON · Detour X=192mm ✓'),
+            'ok',
+            [aoiPos[0] + 0.01, aoiPos[1], 0.198],
+            [0.195, 0.034]
+          );
+        }
+      }
+
+      if (this.metasByName.has('shuttle_arm')) {
+        const boxColor = collisionGuard ? 0xf59e0b : 0xef4444;
+        const sweepBox = new THREE.Box3(
+          new THREE.Vector3(0.16, -0.039, 0.09),
+          new THREE.Vector3(0.21, -0.011, 0.114)
+        );
+        const sweepHelper = new THREE.Box3Helper(sweepBox, new THREE.Color(boxColor));
+        const hMat = sweepHelper.material as THREE.LineBasicMaterial;
+        hMat.transparent = true;
+        hMat.opacity = 0.85;
+        hMat.depthWrite = false;
+        this.paramFx.add(sweepHelper);
+        b.geo(sweepHelper.geometry);
+        b.mat(hMat);
+
+        this.addParamSprite(
+          collisionGuard
+            ? pick('滑台伸出 · 防撞急停等缩回 ✓', 'Shuttle · Pause & Auto-Resume ✓')
+            : pick('无防撞 · 硬顶滑台撞飞 PCB!', 'No Guard · Crash Drops PCB!'),
+          collisionGuard ? 'info' : 'danger',
+          [0.095, -0.092, 0.142],
+          [0.195, 0.034]
+        );
+      }
+    }
   }
 
   dispose(): void {
+    this.paramPreview = null;
     this.clearProps();
     this.wsBag.dispose();
     this.shared.dispose();
+    this.holdBadgeTex?.dispose();
+    this.holdBadgeTex = null;
+    this.holdBadge = null;
     this.textures = {};
     this.root.removeFromParent();
   }

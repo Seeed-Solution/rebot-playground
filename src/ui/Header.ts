@@ -63,7 +63,7 @@ export class Header {
     this.campaignBtn.setAttribute('aria-selected', String(this.mode === 'campaign'));
     this.sandboxBtn.setAttribute('aria-selected', String(this.mode === 'sandbox'));
     this.engineBadge.replaceChildren(el('span', { class: 'engine-dot', 'aria-hidden': 'true' }), this.isArmd ? t('engineArmd') : t('engineWasm'));
-    this.resetViewBtn.replaceChildren(el('span', { class: 'ico', 'aria-hidden': 'true' }, ['↺']), el('span', { class: 'pill-lbl' }, [t('resetView')]));
+    this.resetViewBtn.replaceChildren(el('span', { class: 'ico', 'aria-hidden': 'true' }, ['⌖']), el('span', { class: 'pill-lbl' }, [t('resetView')]));
     this.resetViewBtn.title = t('resetViewTitle');
     this.resetViewBtn.setAttribute('aria-label', t('resetViewTitle'));
     this.langBtn.textContent = t('langToggle');
