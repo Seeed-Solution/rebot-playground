@@ -5,6 +5,7 @@ import { strFromU8, unzipSync } from 'fflate';
 import { describe, expect, it } from 'vitest';
 
 import { ArmdLiveAdapter } from '../src/adapters/ArmdLiveAdapter.ts';
+import { PhysicsEngineWorker } from '../src/engine/physics.worker.ts';
 import { StaticWasmAdapter } from '../src/adapters/StaticWasmAdapter.ts';
 import type {
   EpisodeRunResult,
@@ -52,6 +53,8 @@ import {
   getScenePreviewSnapshot,
 } from '../src/engine/scenePreviews.ts';
 import {
+  CUSTOM_KEEPOUT_GEOM_PREFIX,
+  MAX_KEEPOUT_BOXES,
   blocksToJobConfigPatch,
   createSandboxBlock,
   defaultBlocksForTemplate,
@@ -903,7 +906,7 @@ describe('ArmdLiveAdapter Relative URLs & Lease Logic', () => {
           return {
             ok: true,
             status: 200,
-            json: async () => ({ epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }),
+            json: async () => ({ mode: 'sim', epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }),
           } as any;
         }
         return { ok: true, status: 200, json: async () => ({}) } as any;
@@ -1306,7 +1309,7 @@ describe('ArmdLiveAdapter Relative URLs & Lease Logic', () => {
           return {
             ok: true,
             status: 200,
-            json: async () => ({ epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }),
+            json: async () => ({ mode: 'sim', epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }),
           } as any;
         }
         return { ok: true, status: 200, json: async () => ({}) } as any;
@@ -1543,7 +1546,7 @@ describe('ArmdLiveAdapter Relative URLs & Lease Logic', () => {
           return {
             ok: true,
             status: 200,
-            json: async () => ({ epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }),
+            json: async () => ({ mode: 'sim', epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }),
           } as any;
         }
         return { ok: true, status: 200, json: async () => ({}) } as any;
@@ -1670,7 +1673,7 @@ describe('ArmdLiveAdapter Relative URLs & Lease Logic', () => {
           return {
             ok: true,
             status: 200,
-            json: async () => ({ epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }),
+            json: async () => ({ mode: 'sim', epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }),
           } as any;
         }
         return { ok: true, status: 200, json: async () => ({}) } as any;
@@ -3963,7 +3966,7 @@ describe('Sandbox workbench, bridge, spec & Python 3.8 exporter', () => {
 
   it('installs sandboxBridge (rebot-sandbox/v1), dispatches RPC methods, rejects invalid/unknown, and ignores non-protocol messages', async () => {
     const listeners = new Map<string, Array<(ev: unknown) => void>>();
-    const postedToHost: unknown[] = [];
+    const postedToHost: Array<{ msg: unknown; origin: string }> = [];
     const postedToReply: Array<{ msg: unknown; origin: string }> = [];
 
     let state: SandboxStateSnapshot = {
@@ -4027,8 +4030,14 @@ describe('Sandbox workbench, bridge, spec & Python 3.8 exporter', () => {
       },
     };
 
+    const replyParent = {
+      postMessage(msg: unknown, origin = '') {
+        postedToHost.push({ msg, origin });
+      },
+    };
     const mockWindow = {
-      parent: null as unknown,
+      parent: replyParent,
+      location: { origin: 'https://host.example', href: 'https://host.example/' },
       addEventListener(type: string, fn: (ev: unknown) => void) {
         const list = listeners.get(type) ?? [];
         list.push(fn);
@@ -4040,31 +4049,47 @@ describe('Sandbox workbench, bridge, spec & Python 3.8 exporter', () => {
         const idx = list.indexOf(fn);
         if (idx >= 0) list.splice(idx, 1);
       },
-      postMessage(msg: unknown) {
-        postedToHost.push(msg);
+      postMessage(msg: unknown, origin = '') {
+        postedToHost.push({ msg, origin });
       },
     } as unknown as Window & { __REBOT_SANDBOX__?: any };
 
     const { emitEvent, dispose } = installSandboxBridge(controller, mockWindow);
     expect(mockWindow.__REBOT_SANDBOX__?.protocol).toBe('rebot-sandbox/v1');
 
-    const sendRpc = async (data: unknown): Promise<SandboxBridgeResponse | undefined> => {
+    const rpcSource = {
+      postMessage(msg: unknown, origin: string) {
+        postedToReply.push({ msg, origin });
+      },
+    };
+    (mockWindow as any).opener = rpcSource;
+
+    const sendRpc = async (
+      data: unknown,
+      origin = 'https://host.example',
+      source: unknown = rpcSource
+    ): Promise<SandboxBridgeResponse | undefined> => {
       postedToReply.length = 0;
-      const ev = {
-        data,
-        origin: 'https://host.example',
-        source: {
-          postMessage(msg: unknown, origin: string) {
-            postedToReply.push({ msg, origin });
-          },
-        },
-      };
+      const ev = { data, origin, source };
       for (const fn of listeners.get('message') ?? []) {
         fn(ev);
       }
       await new Promise((r) => setTimeout(r, 0));
+      if (postedToReply[0]) {
+        expect(postedToReply[0].origin).toBe('https://host.example');
+      }
       return postedToReply[0]?.msg as SandboxBridgeResponse | undefined;
     };
+
+    // 0. Cross-origin and unauthorized-source messages are silently ignored
+    const countBeforeOrigin = controllerCallCount;
+    expect(
+      await sendRpc({ protocol: SANDBOX_BRIDGE_PROTOCOL, id: 'evil_1', method: 'getState' }, 'https://evil.example')
+    ).toBeUndefined();
+    expect(
+      await sendRpc({ protocol: SANDBOX_BRIDGE_PROTOCOL, id: 'evil_2', method: 'getState' }, 'https://host.example', {})
+    ).toBeUndefined();
+    expect(controllerCallCount).toBe(countBeforeOrigin);
 
     // 1. Messages without protocol === 'rebot-sandbox/v1' are ignored
     const countBeforeIgnored = controllerCallCount;
@@ -4135,6 +4160,7 @@ describe('Sandbox workbench, bridge, spec & Python 3.8 exporter', () => {
     expect(seenEvents).toHaveLength(1);
     expect(seenEvents[0].event).toBe('stateChanged');
     expect(postedToHost.length).toBeGreaterThanOrEqual(1);
+    expect(postedToHost.every((p) => p.origin === 'https://host.example')).toBe(true);
     unsub();
 
     dispose();
@@ -4246,8 +4272,15 @@ describe('Sandbox workbench, bridge, spec & Python 3.8 exporter', () => {
       }),
     };
 
+    const replySource = {
+      postMessage(msg: unknown, origin: string) {
+        postedToReply.push({ msg, origin });
+      },
+    };
     const mockWindow = {
       parent: null as unknown,
+      opener: replySource,
+      location: { origin: 'https://host.example', href: 'https://host.example/' },
       addEventListener(type: string, fn: (ev: unknown) => void) {
         const list = listeners.get(type) ?? [];
         list.push(fn);
@@ -4268,11 +4301,7 @@ describe('Sandbox workbench, bridge, spec & Python 3.8 exporter', () => {
       const ev = {
         data,
         origin: 'https://host.example',
-        source: {
-          postMessage(msg: unknown, origin: string) {
-            postedToReply.push({ msg, origin });
-          },
-        },
+        source: replySource,
       };
       for (const fn of listeners.get('message') ?? []) {
         fn(ev);
@@ -4490,5 +4519,303 @@ describe('Sandbox workbench, bridge, spec & Python 3.8 exporter', () => {
     const py = generateSandboxPythonScript('template_pcb', cfg);
     expect(py).toContain('"guard_timeout_s": 15.0');
     expect(py).toContain('time.sleep(5.00)\n    arm.feed()');
+  });
+
+  it('patchSceneWorldXmlAndKeepouts overrides template keepouts in XML/boxes and armd.wasm enforces imported keepouts', async () => {
+    const baseXml = '<mujoco><worldbody></worldbody></mujoco>';
+    const sceneSpec = {
+      ...defaultSandboxSceneForTemplate('template_pcb'),
+      dividerHeightMm: 110 as const,
+    };
+    const deviceDivider: KeepoutBoxSpec = {
+      name: 'divider_wall',
+      min: [0.2, -0.02, 0.0],
+      max: [0.3, 0.02, 0.11],
+      min_m: [0.2, -0.02, 0.0],
+      max_m: [0.3, 0.02, 0.11],
+    };
+    const customBlocker: KeepoutBoxSpec = {
+      name: 'imported_guard',
+      min: [0.1, -0.04, 0.25],
+      max: [0.45, 0.04, 0.45],
+      min_m: [0.1, -0.04, 0.25],
+      max_m: [0.45, 0.04, 0.45],
+    };
+
+    const patchedCustom = patchSceneWorldXmlAndKeepouts(baseXml, [], 'template_pcb', sceneSpec, [
+      deviceDivider,
+      customBlocker,
+    ]);
+    // Device divider_wall coordinates Y=[-0.02, 0.02] override template divider_wall Y=[-0.07, -0.06]
+    const divBox = patchedCustom.keepouts.find((b) => b.name === 'divider_wall')!;
+    expect(divBox.min).toEqual([0.2, -0.02, 0.0]);
+    expect(divBox.max).toEqual([0.3, 0.02, 0.11]);
+    expect(patchedCustom.xml).toContain('name="divider_wall" type="box" pos="0.25 0 0.055"');
+    expect(patchedCustom.xml).toContain(`name="${CUSTOM_KEEPOUT_GEOM_PREFIX}0_imported_guard" type="box" pos="0.275 0 0.35"`);
+
+    // Clearing customKeepouts restores template divider geometry
+    const patchedDefault = patchSceneWorldXmlAndKeepouts(baseXml, [], 'template_pcb', sceneSpec, []);
+    const tplDiv = patchedDefault.keepouts.find((b) => b.name === 'divider_wall')!;
+    expect(tplDiv.min[1]).toBeLessThan(-0.05);
+    expect(patchedDefault.xml).not.toContain('imported_guard');
+    expect(patchedDefault.xml).not.toContain(CUSTOM_KEEPOUT_GEOM_PREFIX);
+
+    // Preserves non-obstacle 'cup' geom, omits duplicate 'aoi_column', stays idempotent on re-patch, rejects >16 boxes
+    const cupXml = '<mujoco><worldbody><geom name="cup" type="cylinder" pos="0.2 0 0.03" size="0.03 0.03"/><body name="aoi_gantry" pos="0 0 0"><geom name="aoi_column" type="box" pos="0 0 0" size="0.01 0.01 0.01"/></body></worldbody></mujoco>';
+    const pcbWithAoi = { ...sceneSpec, aoiColumnEnabled: true };
+    const overridden = patchSceneWorldXmlAndKeepouts(cupXml, [], 'template_pcb', pcbWithAoi, [
+      { name: 'cup', min: [0.18, -0.04, 0], max: [0.24, 0.04, 0.08] },
+      { name: 'aoi_column', min: [0.24, -0.02, 0], max: [0.29, 0.02, 0.14] },
+    ]);
+    expect(overridden.xml).toContain('name="cup"');
+    expect(overridden.xml).toContain(`name="${CUSTOM_KEEPOUT_GEOM_PREFIX}0_cup"`);
+    expect(overridden.xml.match(/name="aoi_column"/g)).toBeNull();
+    expect(overridden.xml).toContain(`name="${CUSTOM_KEEPOUT_GEOM_PREFIX}1_aoi_column"`);
+    const repatched = patchSceneWorldXmlAndKeepouts(overridden.xml, [], 'template_pcb', pcbWithAoi, []);
+    expect(repatched.xml).not.toContain(CUSTOM_KEEPOUT_GEOM_PREFIX);
+    expect(repatched.xml).toContain('name="cup"');
+
+    const overflowCustom = Array.from({ length: MAX_KEEPOUT_BOXES + 1 }, (_, i) => ({
+      name: `extra_${i}`,
+      min: [0.1, -0.05, 0] as [number, number, number],
+      max: [0.2, 0.05, 0.1] as [number, number, number],
+    }));
+    expect(() =>
+      patchSceneWorldXmlAndKeepouts(baseXml, [], 'template_pcb', sceneSpec, overflowCustom)
+    ).toThrow(/exceeds maximum/);
+
+    // Live armd.wasm enforcement when built
+    const publicWasmPath = path.resolve(__dirname, '../public/wasm/armd_core.wasm');
+    const targetWasmPath =
+      '/home/harvest/project/rebot-armd-public/target/wasm32-unknown-unknown/release/armd.wasm';
+    const wasmPath = fs.existsSync(publicWasmPath)
+      ? publicWasmPath
+      : fs.existsSync(targetWasmPath)
+        ? targetWasmPath
+        : null;
+    if (!wasmPath) return;
+
+    const armd = await ArmdCoreWasm.loadFromBytes(fs.readFileSync(wasmPath));
+    await armd.initProfile('b601dm');
+    await armd.setKeepout([]);
+    const inspectQ = [0.0, -1.167, -1.565, 1.435, 0.0, Math.PI / 2];
+    const fk = await armd.fkPose(inspectQ);
+    expect(fk.ok && fk.xyz).toBeTruthy();
+    const goalXyz: [number, number, number] = [
+      fk.xyz![0] + 0.04,
+      fk.xyz![1],
+      fk.xyz![2],
+    ];
+    const clearPlan = await armd.planCartesian({
+      q0_motor: inspectQ,
+      goal: { xyz: goalXyz },
+      speed_mps: 0.04,
+      speed_scale: 0.5,
+    });
+    expect(clearPlan.ok).toBe(true);
+
+    // Install imported keepout across that exact goal point -> planner rejects with WORKSPACE_VIOLATION
+    await armd.setKeepout([
+      {
+        name: 'imported_path_blocker',
+        min: [goalXyz[0] - 0.05, goalXyz[1] - 0.05, goalXyz[2] - 0.05],
+        max: [goalXyz[0] + 0.05, goalXyz[1] + 0.05, goalXyz[2] + 0.05],
+      },
+    ]);
+    const blockedPlan = await armd.planCartesian({
+      q0_motor: inspectQ,
+      goal: { xyz: goalXyz },
+      speed_mps: 0.04,
+      speed_scale: 0.5,
+    });
+    expect(blockedPlan.ok).toBe(false);
+    expect(String(blockedPlan.error || blockedPlan.code || '')).toContain('WORKSPACE_VIOLATION');
+
+    // PhysicsEngineWorker rejects >16 keepout boxes synchronously via installKeepoutsOrThrow & preserves atomic handles on invalid XML
+    const worker = new PhysicsEngineWorker();
+    await worker.init('./public');
+    expect(() => (worker as any).installKeepoutsOrThrow(overflowCustom)).toThrow(/exceeds max limit/);
+
+    const pcbBundlePath = path.resolve(process.cwd(), 'public/bundles/template_pcb/bundle.json');
+    if (fs.existsSync(pcbBundlePath)) {
+      const pcbBundle = JSON.parse(fs.readFileSync(pcbBundlePath, 'utf8'));
+      pcbBundle.bundle_url = path.resolve(process.cwd(), 'public/bundles/template_pcb') + '/';
+      await worker.loadBundle(pcbBundle, 42);
+      await worker.ensureSandboxSceneComposed(
+        'template_pcb',
+        defaultSandboxSceneForTemplate('template_pcb'),
+        [
+          { name: 'fixture_A', min: [0.18, -0.05, 0], max: [0.24, 0.05, 0.09] },
+          { name: 'cup_pad_left', min: [0.16, 0.08, 0], max: [0.20, 0.12, 0.04] },
+        ]
+      );
+      const metasNow = worker.getGeomMetas();
+      const fixtureMeta = metasNow.find((g) => g.name === `${CUSTOM_KEEPOUT_GEOM_PREFIX}0_fixture_A`);
+      const padMeta = metasNow.find((g) => g.name === `${CUSTOM_KEEPOUT_GEOM_PREFIX}1_cup_pad_left`);
+      expect(fixtureMeta).toBeDefined();
+      expect(padMeta).toBeDefined();
+      expect((worker as any).obstacleGeoms.has(fixtureMeta!.id)).toBe(true);
+      expect((worker as any).obstacleGeoms.has(padMeta!.id)).toBe(true);
+      expect((worker as any).leftFingerGeoms.has(padMeta!.id)).toBe(false);
+      expect((worker as any).rightFingerGeoms.has(padMeta!.id)).toBe(false);
+      expect((worker as any).armToolGeoms.has(padMeta!.id)).toBe(false);
+
+      const prevModel = (worker as any).model;
+      const prevBundleRef = (worker as any).currentBundle;
+      const prevIoSnap = { ...(worker as any).io };
+      const prevKeepoutsSnap = JSON.parse(JSON.stringify((worker as any).baseKeepouts));
+      let policyReleaseCalls = 0;
+      const mockPolicySession = { release: async () => { policyReleaseCalls += 1; } };
+      (worker as any).policySession = mockPolicySession;
+
+      // 1. Failed loadBundle with broken XML leaves handles, metadata, IO, keepouts, and policySession intact
+      await expect(
+        worker.loadBundle({ ...pcbBundle, mjcf_xml: '<mujoco><broken' }, 42)
+      ).rejects.toThrow();
+      expect((worker as any).model).toBe(prevModel);
+      expect((worker as any).currentBundle).toBe(prevBundleRef);
+      expect((worker as any).io).toEqual(prevIoSnap);
+      expect((worker as any).baseKeepouts).toEqual(prevKeepoutsSnap);
+      expect(policyReleaseCalls).toBe(0);
+      expect((worker as any).policySession).toBe(mockPolicySession);
+
+      // 2. Failed loadBundle with valid XML but 17 manifest keepout boxes also preserves previous engine state atomically
+      const seventeenBoxes = Array.from({ length: 17 }, (_, i) => ({
+        name: `overflow_manifest_${i}`,
+        min: [0.18 + i * 0.005, -0.04, 0],
+        max: [0.19 + i * 0.005, 0.04, 0.05],
+      }));
+      await expect(
+        worker.loadBundle(
+          {
+            ...pcbBundle,
+            bundle_id: 'overflow_bundle',
+            scene_manifest: { ...(pcbBundle.scene_manifest || {}), keepout_boxes: seventeenBoxes },
+          },
+          42
+        )
+      ).rejects.toThrow(/exceeds max limit/);
+      expect((worker as any).model).toBe(prevModel);
+      expect((worker as any).currentBundle).toBe(prevBundleRef);
+      expect((worker as any).io).toEqual(prevIoSnap);
+      expect((worker as any).baseKeepouts).toEqual(prevKeepoutsSnap);
+      expect(policyReleaseCalls).toBe(0);
+      expect((worker as any).policySession).toBe(mockPolicySession);
+
+      // Existing worker can still run cleanly after failed atomic loadBundle attempts
+      (worker as any).policySession = null;
+      const runCfg = { ...getTemplate('template_pcb')!.initialConfig, toolId: 'suction' };
+      await worker.setConfig(runCfg);
+      const postFailCycle = await worker.runJobProgram(runCfg, undefined, true);
+      expect(postFailCycle).toBeDefined();
+    }
+  }, 20000);
+
+  it('StaticWasmAdapter serializes concurrent setConfig RPCs and generateSandboxPythonScript handles template_pcb+default vs custom_suction', async () => {
+    // 1. StaticWasmAdapter.setConfig serialization + failed queued setConfig preserves last accepted config (High #11)
+    const origWorker = (globalThis as any).Worker;
+    const rpcEvents: string[] = [];
+    const runConfigsSent: Array<string | undefined> = [];
+    class MockDelayedWorker {
+      onmessage: ((ev: { data: any }) => void) | null = null;
+      onerror: ((ev: any) => void) | null = null;
+      postMessage(msg: any) {
+        if (msg.type === 'init') {
+          setTimeout(() => this.onmessage?.({ data: { id: msg.id, ok: true, data: {} } }), 0);
+          return;
+        }
+        if (msg.type === 'setConfig') {
+          const tag = msg.payload?.config?.toolId;
+          rpcEvents.push(`start:${tag}`);
+          if (tag === 'reject_second') {
+            setTimeout(() => {
+              rpcEvents.push(`err:${tag}`);
+              this.onmessage?.({ data: { id: msg.id, ok: false, error: 'REJECTED_CFG' } });
+            }, 2);
+            return;
+          }
+          const delay = tag === 'first_slow' ? 25 : 2;
+          setTimeout(() => {
+            rpcEvents.push(`end:${tag}`);
+            this.onmessage?.({ data: { id: msg.id, ok: true, data: {} } });
+          }, delay);
+          return;
+        }
+        if (msg.type === 'runJobProgram') {
+          runConfigsSent.push(msg.payload?.config?.toolId);
+          setTimeout(
+            () =>
+              this.onmessage?.({
+                data: {
+                  id: msg.id,
+                  ok: true,
+                  data: {
+                    success: true,
+                    code: null,
+                    cycleTimeS: 1,
+                    simTimeS: 1,
+                    stagesCompleted: {},
+                    collisionOccurred: false,
+                    torqueHoldOccurred: false,
+                    finalIo: {},
+                  },
+                },
+              }),
+            0
+          );
+        }
+      }
+      terminate() {}
+    }
+    try {
+      (globalThis as any).Worker = MockDelayedWorker;
+      const wasmAdapter = new StaticWasmAdapter();
+      await wasmAdapter.init('./');
+      const baseCfg = { ...getTemplate('template_pcb')!.initialConfig };
+      const p1 = wasmAdapter.setConfig({ ...baseCfg, toolId: 'first_slow' });
+      const p2 = wasmAdapter.setConfig({ ...baseCfg, toolId: 'second_fast' });
+      await Promise.all([p1, p2]);
+      expect(rpcEvents).toEqual([
+        'start:first_slow',
+        'end:first_slow',
+        'start:second_fast',
+        'end:second_fast',
+      ]);
+
+      await wasmAdapter.setConfig({ ...baseCfg, toolId: 'accepted_cfg_a' });
+      await expect(
+        wasmAdapter.setConfig({ ...baseCfg, toolId: 'reject_second' })
+      ).rejects.toThrow(/REJECTED_CFG/);
+      await wasmAdapter.runCycle();
+      expect(runConfigsSent).toEqual(['accepted_cfg_a']);
+
+      expect(await wasmAdapter.destroy()).toBeUndefined();
+    } finally {
+      (globalThis as any).Worker = origWorker;
+    }
+
+    // 2. Python script export: template_pcb + default uses gripper without vacuum IO; custom suction emits vacuum IO
+    const pcbTpl = getTemplate('template_pcb')!;
+    const pyGrip = generateSandboxPythonScript('template_pcb', {
+      ...pcbTpl.initialConfig,
+      toolId: 'default',
+    });
+    expect(pyGrip).toContain('REQUIRED_HARDWARE_IO = []');
+    expect(pyGrip).toContain('arm.gripper_open');
+    expect(pyGrip).not.toContain('set_tool_io("vacuum"');
+
+    const pyVac = generateSandboxPythonScript('template_pcb', {
+      ...pcbTpl.initialConfig,
+      toolId: 'custom_vac_head',
+      requiredHardwareIo: ['vacuum_valve'],
+    });
+    expect(pyVac).toContain('REQUIRED_HARDWARE_IO = ["vacuum_valve"]');
+    expect(pyVac).toContain('set_tool_io("vacuum", True)');
+
+    const pySuction = generateSandboxPythonScript('template_pcb', {
+      ...pcbTpl.initialConfig,
+      toolId: 'suction',
+    });
+    expect(pySuction).toContain('REQUIRED_HARDWARE_IO = ["vacuum"]');
   });
 });

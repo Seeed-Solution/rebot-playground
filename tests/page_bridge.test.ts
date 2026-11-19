@@ -25,6 +25,7 @@ import {
 } from '../src/adapters/sandboxBridge.ts';
 import type { EpisodeRunResult, JobRunConfig } from '../src/adapters/types.ts';
 import { getTemplate } from '../src/engine/levels.ts';
+import { cloneCustomSandboxAsset, normalizeArmdHttpUrl } from '../src/engine/realArmDeploy.ts';
 import {
   defaultBlocksForTemplate,
   defaultSandboxSceneForTemplate,
@@ -83,6 +84,7 @@ function makeTestController(): SandboxBridgeController {
     config: { ...getTemplate('template_pcb')!.initialConfig },
     lastResult: null,
     capabilities: getTemplateSandboxCapabilities('template_pcb'),
+    customAsset: null,
   };
 
   const mockResult: EpisodeRunResult = {
@@ -113,6 +115,50 @@ function makeTestController(): SandboxBridgeController {
       };
       return { ok: true, state };
     },
+    importCustomAsset: async (params: unknown) => {
+      const rec = (typeof params === 'object' && params !== null && 'asset' in params
+        ? (params as { asset: any }).asset
+        : params) as any;
+      if (!rec || typeof rec.id !== 'string' || !rec.id) {
+        throw new Error('INVALID_ASSET');
+      }
+      state = { ...state, customAsset: rec };
+      return { ok: true, asset: rec, state };
+    },
+    clearCustomAsset: async () => {
+      state = { ...state, customAsset: null };
+      return { ok: true, state };
+    },
+    listArmdSandboxPacks: async () => ({
+      ok: true,
+      reachable: true,
+      mode: 'wasm',
+      activeScene: 'agent_cell',
+      activeTool: 'suction',
+      activePolicy: null,
+      wasmRuntimeReady: true,
+      scenes: [{ id: 'agent_cell', name: 'Agent Cell', builtin: false }],
+      tools: [{ id: 'suction', name: 'Vacuum Suction', builtin: true }],
+      policies: [],
+    }),
+    loadArmdSandboxScene: async (params?: unknown) => {
+      const sceneId =
+        typeof params === 'object' && params !== null && typeof (params as any).sceneId === 'string'
+          ? (params as any).sceneId
+          : 'agent_cell';
+      const loaded = {
+        format: 'rebot-sandbox-asset/v1' as const,
+        id: sceneId,
+        name: `Synced ${sceneId}`,
+        baseTemplateId: 'template_pcb' as const,
+        robot: 'b601dm' as const,
+        toolId: 'suction' as const,
+        source: 'armd' as const,
+        armdSceneId: sceneId,
+      };
+      state = { ...state, customAsset: loaded };
+      return { ok: true, asset: loaded, armdSceneId: sceneId, state };
+    },
     runTest: async () => {
       state = { ...state, lastResult: mockResult };
       return mockResult;
@@ -122,10 +168,11 @@ function makeTestController(): SandboxBridgeController {
     exportArtifact: (): SandboxArtifactExport => ({
       protocol: SANDBOX_BRIDGE_PROTOCOL,
       templateId: state.templateId,
-      deployProfile: buildDeployProfileJson(state.config, getTemplate(state.templateId)!),
+      deployProfile: buildDeployProfileJson(state.config, getTemplate(state.templateId)!, undefined, undefined, state.customAsset),
       pythonScript: generateSandboxPythonScript(state.templateId, state.config as JobRunConfig),
       scene: state.scene,
       blocks: state.blocks,
+      customAsset: state.customAsset ?? null,
     }),
   };
 }
@@ -381,7 +428,7 @@ describe('PageBridgeClient (sensecraft-page/v1)', () => {
     expect(sockets[0].url).toBe('ws://127.0.0.1:8080/api/gateway/page/ws?pair=pair_secret');
     expect(bridge.getPageBridgeStatus().state).toBe('connecting');
 
-    // WS opens -> sends hello with 6 method descriptors and events, url scrubbed
+    // WS opens -> sends hello with all registered method descriptors and events, url scrubbed
     const ws = sockets[0];
     ws.simulateOpen();
     expect(ws.sent).toHaveLength(1);
@@ -392,7 +439,7 @@ describe('PageBridgeClient (sensecraft-page/v1)', () => {
     expect(hello.version).toBe('1.0.0');
     expect(hello.title).toBe('reBot Cyclops · Cell Simulator');
     expect(hello.url).toBe('https://local.test/?sandbox=1#tab=blocks');
-    expect(hello.methods).toHaveLength(6);
+    expect(hello.methods).toHaveLength(SANDBOX_BRIDGE_METHODS.length);
     expect(hello.methods.map((m: { name: string }) => m.name)).toEqual(
       SANDBOX_BRIDGE_METHODS.map((m) => m.name)
     );
@@ -429,6 +476,59 @@ describe('PageBridgeClient (sensecraft-page/v1)', () => {
     });
     expect(res1.result.templateId).toBe('template_pcb');
 
+    // Incoming call: importCustomAsset -> listArmdSandboxPacks -> loadArmdSandboxScene -> clearCustomAsset
+    ws.simulateMessage({
+      type: 'call',
+      protocol: PAGE_BRIDGE_PROTOCOL,
+      id: 'call_import',
+      method: 'importCustomAsset',
+      params: { asset: { id: 'agent_bin_sort', name: 'Agent Bin Sort' } },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    const resImport = JSON.parse(ws.sent[2]);
+    expect(resImport).toMatchObject({ type: 'result', id: 'call_import', ok: true });
+    expect(resImport.result.state.customAsset.id).toBe('agent_bin_sort');
+
+    ws.simulateMessage({
+      type: 'call',
+      protocol: PAGE_BRIDGE_PROTOCOL,
+      id: 'call_list_armd',
+      method: 'listArmdSandboxPacks',
+      params: { armdUrl: 'http://127.0.0.1:8080' },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    const resListArmd = JSON.parse(ws.sent[3]);
+    expect(resListArmd).toMatchObject({ type: 'result', id: 'call_list_armd', ok: true });
+    expect(resListArmd.result.scenes[0].id).toBe('agent_cell');
+
+    ws.simulateMessage({
+      type: 'call',
+      protocol: PAGE_BRIDGE_PROTOCOL,
+      id: 'call_load_armd',
+      method: 'loadArmdSandboxScene',
+      params: { sceneId: 'agent_cell' },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    const resLoadArmd = JSON.parse(ws.sent[4]);
+    expect(resLoadArmd).toMatchObject({ type: 'result', id: 'call_load_armd', ok: true });
+    expect(resLoadArmd.result.state.customAsset).toMatchObject({
+      id: 'agent_cell',
+      source: 'armd',
+      armdSceneId: 'agent_cell',
+    });
+
+    ws.simulateMessage({
+      type: 'call',
+      protocol: PAGE_BRIDGE_PROTOCOL,
+      id: 'call_clear',
+      method: 'clearCustomAsset',
+      params: {},
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    const resClear = JSON.parse(ws.sent[5]);
+    expect(resClear).toMatchObject({ type: 'result', id: 'call_clear', ok: true });
+    expect(resClear.result.state.customAsset).toBeNull();
+
     // Incoming call: unknown method
     ws.simulateMessage({
       type: 'call',
@@ -438,7 +538,7 @@ describe('PageBridgeClient (sensecraft-page/v1)', () => {
       params: {},
     });
     await new Promise((r) => setTimeout(r, 0));
-    const res2 = JSON.parse(ws.sent[2]);
+    const res2 = JSON.parse(ws.sent[6]);
     expect(res2).toEqual({
       type: 'result',
       protocol: PAGE_BRIDGE_PROTOCOL,
@@ -453,7 +553,7 @@ describe('PageBridgeClient (sensecraft-page/v1)', () => {
     // emitEvent forwards to BOTH rebot-sandbox/v1 postMessage AND sensecraft-page/v1 WS
     bridge.emitEvent('stateChanged', { templateId: 'template_pcb' });
     expect(postedToHost.some((m: any) => m.protocol === SANDBOX_BRIDGE_PROTOCOL && m.event === 'stateChanged')).toBe(true);
-    const evMsg = JSON.parse(ws.sent[3]);
+    const evMsg = JSON.parse(ws.sent[7]);
     expect(evMsg).toEqual({
       type: 'event',
       protocol: PAGE_BRIDGE_PROTOCOL,
@@ -1156,5 +1256,160 @@ describe('SandboxWorkbench Page Bridge Pairing UI', () => {
       if (hadWin) (globalThis as any).window = origWin;
       else delete (globalThis as any).window;
     }
+  });
+
+  it('rejects cross-origin and unknown-source postMessage RPCs, pins emitEvent origin, and clones assets cleanly', async () => {
+    const listeners = new Map<string, Array<(ev: unknown) => void>>();
+    const parentPosts: Array<{ msg: unknown; origin: string }> = [];
+    const replyPosts: Array<{ msg: unknown; origin: string }> = [];
+    const calls: string[] = [];
+
+    const parentWin = {
+      postMessage(msg: unknown, origin: string) {
+        parentPosts.push({ msg, origin });
+      },
+    };
+    const mockWin = {
+      parent: parentWin,
+      location: { origin: 'https://local.test', href: 'https://local.test/?sandbox=1' },
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        const list = listeners.get(type) ?? [];
+        list.push(fn);
+        listeners.set(type, list);
+      },
+      removeEventListener(type: string, fn: (ev: unknown) => void) {
+        const list = listeners.get(type);
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      },
+      postMessage(msg: unknown, origin: string) {
+        parentPosts.push({ msg, origin });
+      },
+    } as unknown as Window;
+
+    const controller: SandboxBridgeController = {
+      getState: () => ({
+        mode: 'sandbox',
+        templateId: 'template_pcb',
+        scene: defaultSandboxSceneForTemplate('template_pcb'),
+        blocks: defaultBlocksForTemplate('template_pcb'),
+        config: { ...getTemplate('template_pcb')!.initialConfig },
+        lastResult: null,
+        capabilities: getTemplateSandboxCapabilities('template_pcb'),
+      }),
+      applyPatch: async () => ({ ok: true }),
+      importCustomAsset: async () => {
+        calls.push('importCustomAsset');
+        return { ok: true };
+      },
+      clearCustomAsset: async () => {
+        calls.push('clearCustomAsset');
+        return { ok: true };
+      },
+      listArmdSandboxPacks: async () => {
+        calls.push('listArmdSandboxPacks');
+        return { ok: true, scenes: [] };
+      },
+      loadArmdSandboxScene: async () => {
+        calls.push('loadArmdSandboxScene');
+        return { ok: true };
+      },
+      runTest: async () => ({} as EpisodeRunResult),
+      runBatch: async () => ({}),
+      reset: async () => ({} as SandboxStateSnapshot),
+      exportArtifact: () => ({} as SandboxArtifactExport),
+    };
+
+    const bridge = installSandboxBridge(controller, mockWin, { autoConnect: false });
+    const dispatchMsg = async (origin: string, source: unknown, method: string) => {
+      replyPosts.length = 0;
+      const ev = {
+        origin,
+        source,
+        data: { protocol: SANDBOX_BRIDGE_PROTOCOL, id: `id_${method}`, method, params: {} },
+      };
+      for (const fn of [...(listeners.get('message') ?? [])]) fn(ev);
+      await new Promise((r) => setTimeout(r, 0));
+    };
+
+    const foreignSource = {
+      postMessage(msg: unknown, origin: string) {
+        replyPosts.push({ msg, origin });
+      },
+    };
+
+    // 1. Cross-origin and foreign/null source requests must be silently dropped
+    for (const method of ['listArmdSandboxPacks', 'importCustomAsset', 'loadArmdSandboxScene', 'clearCustomAsset']) {
+      await dispatchMsg('https://evil.example', parentWin, method);
+      expect(replyPosts).toHaveLength(0);
+      await dispatchMsg('https://local.test', foreignSource, method);
+      expect(replyPosts).toHaveLength(0);
+      await dispatchMsg('https://local.test', null, method);
+      expect(replyPosts).toHaveLength(0);
+    }
+    expect(calls).toHaveLength(0);
+
+    // 2. Authorized same-origin parent succeeds and replies strictly to 'https://local.test'
+    const replyParent = {
+      postMessage(msg: unknown, origin: string) {
+        replyPosts.push({ msg, origin });
+      },
+    };
+    (mockWin as any).opener = replyParent;
+    await dispatchMsg('https://local.test', replyParent, 'listArmdSandboxPacks');
+    expect(calls).toEqual(['listArmdSandboxPacks']);
+    expect(replyPosts).toHaveLength(1);
+    expect(replyPosts[0].origin).toBe('https://local.test');
+
+    // 3. emitEvent posts with 'https://local.test' (never '*')
+    parentPosts.length = 0;
+    bridge.emitEvent('stateChanged', { templateId: 'template_pcb' });
+    expect(parentPosts).toHaveLength(1);
+    expect(parentPosts[0].origin).toBe('https://local.test');
+    bridge.dispose();
+
+    // 4. cloneCustomSandboxAsset detaches nested arrays/objects & requiredHardwareIo
+    const origAsset = {
+      format: 'rebot-sandbox-asset/v1' as const,
+      id: 'detached_cell',
+      name: 'Detached Cell',
+      baseTemplateId: 'template_pcb' as const,
+      robot: 'b601dm' as const,
+      toolId: 'suction',
+      requiredHardwareIo: ['vacuum'],
+      keepoutBoxes: [
+        { name: 'guard', min: [0.15, -0.02, 0.0] as [number, number, number], max: [0.25, 0.02, 0.05] as [number, number, number] },
+      ],
+    };
+    const cloned = cloneCustomSandboxAsset(origAsset)!;
+    cloned.keepoutBoxes![0].min[0] = 0.99;
+    cloned.requiredHardwareIo![0] = 'spindle_rpm';
+    expect(origAsset.keepoutBoxes[0].min[0]).toBe(0.15);
+    expect(origAsset.requiredHardwareIo).toEqual(['vacuum']);
+
+    // 5. normalizeArmdHttpUrl rejects non-http/credential URLs while accepting valid LAN http/https URLs
+    expect(normalizeArmdHttpUrl('http://192.168.42.1:8080')).toMatchObject({
+      ok: true,
+      url: 'http://192.168.42.1:8080/',
+    });
+    expect(normalizeArmdHttpUrl('javascript:alert(1)').ok).toBe(false);
+    expect(normalizeArmdHttpUrl('http://user:pass@192.168.42.1:8080').ok).toBe(false);
+
+    // 6. exportArtifact deep-clones deployProfile.poses so external mutation never leaks to state.config.taughtPoses (Medium #16)
+    const ctrl = makeTestController();
+    await ctrl.applyPatch({
+      templateId: 'template_pcb',
+      blocks: [
+        { id: 'd1', kind: 'detect', vision: 'yolo', targetLabel: 'pcb' },
+        { id: 'p1', kind: 'pick' },
+        { id: 'pl1', kind: 'place', target: 'primary' },
+      ],
+    });
+    const stBefore = ctrl.getState();
+    stBefore.config.taughtPoses = { scan: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0] };
+    const artifact = ctrl.exportArtifact();
+    artifact.deployProfile.poses.scan[0] = 99;
+    expect(stBefore.config.taughtPoses.scan[0]).toBe(0.1);
   });
 });
