@@ -9,7 +9,7 @@ import type {
   RealArmRequirements,
   SandboxBlock,
 } from '../src/adapters/types.ts';
-import { getTemplate } from '../src/engine/levels.ts';
+import { SANDBOX_TEMPLATES, getTemplate } from '../src/engine/levels.ts';
 import {
   MAX_KEEPOUT_BOXES,
   SAMPLE_WORKSHOP_ASSET_JSON,
@@ -32,6 +32,7 @@ import {
   openCustomAssetImportModal,
   openRealArmWizardModal,
 } from '../src/ui/RealArmWizardModal.ts';
+import { buildSandboxSceneBar, partitionCustomScenes } from '../src/ui/SandboxSceneBar.ts';
 import { buildSandboxWorkbench } from '../src/ui/SandboxWorkbench.ts';
 
 interface TestDomNode {
@@ -2892,6 +2893,167 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
       const profile = buildDeployProfileJson({ ...tpl.initialConfig, taughtPoses }, tpl);
       profile.poses.scan[0] = 99;
       expect(taughtPoses.scan[0]).toBe(0.1);
+    });
+
+    it('SandboxSceneBar renders concise single-line templates, Agent/armd custom scenes, overflow menu, and add button cleanly', async () => {
+      await withTestDom(async ({ body }) => {
+        const makeScene = (
+          id: string,
+          name: string,
+          source: 'agent' | 'armd' | 'local',
+          robot: 'b601dm' | 'so-arm101' = 'b601dm'
+        ): CustomSandboxAssetV1 => ({
+          format: 'rebot-sandbox-asset/v1',
+          id,
+          name,
+          baseTemplateId: 'template_coffee',
+          robot,
+          toolId: robot === 'so-arm101' ? 'default' : 'wide_cup_gripper',
+          source,
+        });
+
+        // 1. Zero custom scenes: 4 concise templates (full title tooltip) + Add Scene button
+        let addClicks = 0;
+        let selectedTpl = '';
+        const bar0 = buildSandboxSceneBar({
+          templates: SANDBOX_TEMPLATES,
+          activeTemplateId: 'template_coffee',
+          customScenes: [],
+          activeCustomSceneId: null,
+          overflowOpen: false,
+          onSelectTemplate: (tp) => {
+            selectedTpl = tp.id;
+          },
+          onSelectCustomScene: () => {},
+          onRemoveCustomScene: () => {},
+          onToggleOverflow: () => {},
+          onAddScene: () => {
+            addClicks += 1;
+          },
+        });
+        body.append(bar0);
+
+        const coffeeCard = bar0.querySelector('[data-testid="template-card-template_coffee"]')!;
+        expect(coffeeCard.classList.contains('is-active')).toBe(true);
+        expect(coffeeCard.getAttribute('aria-pressed')).toBe('true');
+        expect(
+          [SANDBOX_TEMPLATES[0].nameZh, SANDBOX_TEMPLATES[0].nameEn].includes(
+            coffeeCard.getAttribute('title') || ''
+          )
+        ).toBe(true);
+
+        bar0.querySelector('[data-testid="template-card-template_pcb"]')!.click();
+        expect(selectedTpl).toBe('template_pcb');
+        bar0.querySelector('[data-testid="sandbox-add-scene-btn"]')!.click();
+        expect(addClicks).toBe(1);
+        bar0.remove();
+
+        // 2. 1 Agent + 1 armd scene: active custom scene clears base template is-active; remove does not trigger select
+        const agentScene = makeScene('agent_cup_cell', 'Agent Bottle Line', 'agent');
+        const armdScene = makeScene('armd_pcb_cell', 'Armd Bench Cell', 'armd', 'so-arm101');
+        let selectCalls: string[] = [];
+        let removeCalls: string[] = [];
+        const bar2 = buildSandboxSceneBar({
+          templates: SANDBOX_TEMPLATES,
+          activeTemplateId: 'template_coffee',
+          customScenes: [agentScene, armdScene],
+          activeCustomSceneId: 'agent_cup_cell',
+          overflowOpen: false,
+          onSelectTemplate: () => {},
+          onSelectCustomScene: (id) => selectCalls.push(id),
+          onRemoveCustomScene: (id) => removeCalls.push(id),
+          onToggleOverflow: () => {},
+          onAddScene: () => {},
+        });
+        body.append(bar2);
+
+        expect(
+          bar2.querySelector('[data-testid="template-card-template_coffee"]')!.classList.contains('is-active')
+        ).toBe(false);
+        expect(
+          bar2.querySelector('[data-testid="custom-scene-pill-agent_cup_cell"]')!.classList.contains('is-active')
+        ).toBe(true);
+        expect(
+          bar2.querySelector('[data-testid="custom-scene-source-agent_cup_cell"]')?.children.join('')
+        ).toBe('Agent');
+        expect(
+          bar2.querySelector('[data-testid="custom-scene-source-armd_pcb_cell"]')?.children.join('')
+        ).toBe('armd');
+        expect(bar2.querySelector('[data-testid="custom-scene-overflow-btn"]')).toBeNull();
+
+        bar2.querySelector('[data-testid="custom-scene-remove-armd_pcb_cell"]')!.click();
+        expect(removeCalls).toEqual(['armd_pcb_cell']);
+        expect(selectCalls).toEqual([]);
+        bar2.remove();
+
+        // 3. 4 custom scenes: promotes active overflow scene inline and renders overflow menu cleanly
+        const four = [
+          makeScene('s1', 'Scene 1', 'agent'),
+          makeScene('s2', 'Scene 2', 'armd'),
+          makeScene('s3', 'Scene 3', 'local'),
+          makeScene('s4', 'Scene 4', 'agent'),
+        ];
+        const part = partitionCustomScenes(four, 's4', 2);
+        expect(part.visible.map((s) => s.id)).toEqual(['s1', 's4']);
+        expect(part.overflow.map((s) => s.id)).toEqual(['s2', 's3']);
+
+        selectCalls = [];
+        removeCalls = [];
+        let toggleState: boolean | null = null;
+        const bar4 = buildSandboxSceneBar({
+          templates: SANDBOX_TEMPLATES,
+          activeTemplateId: 'template_coffee',
+          customScenes: four,
+          activeCustomSceneId: 's4',
+          overflowOpen: true,
+          onSelectTemplate: () => {},
+          onSelectCustomScene: (id) => selectCalls.push(id),
+          onRemoveCustomScene: (id) => removeCalls.push(id),
+          onToggleOverflow: (open) => {
+            toggleState = open;
+          },
+          onAddScene: () => {},
+        });
+        body.append(bar4);
+
+        expect(bar4.querySelector('[data-testid="custom-scene-pill-s4"]')).not.toBeNull();
+        const ovBtn = bar4.querySelector('[data-testid="custom-scene-overflow-btn"]')!;
+        expect(ovBtn.children.join('')).toBe('+2 ▾');
+        ovBtn.click();
+        expect(toggleState).toBe(false);
+
+        const ovMenu = bar4.querySelector('[data-testid="custom-scene-overflow-menu"]')!;
+        expect(ovMenu.querySelector('[data-testid="custom-scene-overflow-item-s2"]')).not.toBeNull();
+        expect(ovMenu.querySelector('[data-testid="custom-scene-overflow-item-s3"]')).not.toBeNull();
+        ovMenu.querySelector('[data-testid="custom-scene-overflow-item-s2"]')!.click();
+        ovMenu.querySelector('[data-testid="custom-scene-remove-s3"]')!.click();
+        expect(selectCalls).toEqual(['s2']);
+        expect(removeCalls).toEqual(['s3']);
+        bar4.remove();
+
+        // 4. SandboxWorkbench displays Agent badge for agent-sourced custom assets
+        const tplCoffee = SANDBOX_TEMPLATES[0];
+        const wb = buildSandboxWorkbench({
+          templateId: 'template_coffee',
+          scene: { dividerHeightMm: 0, aoiColumnEnabled: false, shuttleMode: 'off', jitterMm: 0, ngRatePct: 0 },
+          blocks: [],
+          config: tplCoffee.initialConfig,
+          activeTab: 'blocks',
+          expandedBlockId: null,
+          activeBlockIndex: null,
+          failedBlockId: null,
+          failedBlockIndex: null,
+          disabled: false,
+          customAsset: agentScene,
+          sandboxPassed: false,
+          onTabChange: () => {},
+          onExpandBlock: () => {},
+          onChange: () => {},
+        });
+        body.append(wb);
+        expect(wb.querySelector('[data-testid="sandbox-asset-source-badge"]')?.children.join('')).toBe('Agent');
+        wb.remove();
+      });
     });
   });
 });
