@@ -174,7 +174,7 @@ export interface CustomSandboxAssetV1 {
   scene?: Partial<SandboxSceneSpec>;
   blocks?: SandboxBlock[];
   keepoutBoxes?: KeepoutBoxSpec[];
-  source?: 'local' | 'armd';
+  source?: 'local' | 'armd' | 'agent';
   armdSceneId?: string;
   armdBaseUrl?: string;
   armdPolicyId?: string | null;
@@ -506,6 +506,8 @@ export interface SandboxTemplateSpec {
   id: SandboxTemplateId;
   nameZh: string;
   nameEn: string;
+  shortNameZh?: string;
+  shortNameEn?: string;
   descriptionZh: string;
   descriptionEn: string;
   bundlePath: string;

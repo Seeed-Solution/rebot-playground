@@ -528,6 +528,17 @@ const STRINGS = {
   'sandbox.btn.deployRealArm': { zh: '部署到真机', en: 'Deploy to Arm' },
   'sandbox.asset.badge': { zh: '自定义素材', en: 'Custom Asset' },
   'sandbox.asset.clear': { zh: '恢复默认场景', en: 'Clear custom asset' },
+  'sandbox.nav.addScene': { zh: '添加场景', en: 'Add Scene' },
+  'sandbox.nav.addSceneTitle': {
+    zh: '导入本地 JSON 或同步 armd / Agent 场景',
+    en: 'Import local JSON or sync armd / Agent scene',
+  },
+  'sandbox.nav.moreScenes': { zh: '更多扩展场景', en: 'More custom scenes' },
+  'sandbox.nav.removeScene': { zh: '移除场景', en: 'Remove scene' },
+  'sandbox.nav.sourceAgent': { zh: 'Agent', en: 'Agent' },
+  'sandbox.nav.sourceArmd': { zh: 'armd', en: 'armd' },
+  'sandbox.nav.sourceLocal': { zh: '自定义', en: 'Custom' },
+  'sandbox.nav.customGroup': { zh: '扩展场景', en: 'Custom scenes' },
   'importAsset.title': { zh: '导入自定义场景素材', en: 'Import Custom Scene Asset' },
   'importAsset.subtitle': {
     zh: '支持本地 JSON（rebot-sandbox-asset/v1 / scene.json）或直接同步 armd 上由 Agent 上传的场景包。',

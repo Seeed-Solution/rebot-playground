@@ -84,6 +84,14 @@ export interface SandboxStateSnapshot {
   lastResult: EpisodeRunResult | null;
   capabilities: TemplateSandboxCapabilities;
   customAsset?: CustomSandboxAssetV1 | null;
+  customScenes?: Array<{
+    id: string;
+    name: string;
+    robot: string;
+    baseTemplateId: string;
+    source?: 'local' | 'armd' | 'agent';
+    active: boolean;
+  }>;
 }
 
 export interface SandboxArtifactExport {

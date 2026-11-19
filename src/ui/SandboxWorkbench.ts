@@ -1287,8 +1287,17 @@ export function buildSandboxWorkbench(opts: SandboxWorkbenchOptions): HTMLElemen
     });
     assetChip = el('div', { class: 'sandbox-asset-chip', 'data-testid': 'sandbox-custom-asset-chip' }, [
       el('span', { class: 'sandbox-asset-badge' }, [t('sandbox.asset.badge')]),
-      ...(opts.customAsset.source === 'armd'
-        ? [el('span', { class: 'sandbox-asset-source-badge', 'data-testid': 'sandbox-asset-source-badge' }, ['armd'])]
+      ...(opts.customAsset.source === 'armd' || opts.customAsset.source === 'agent'
+        ? [
+            el(
+              'span',
+              {
+                class: `sandbox-asset-source-badge is-source-${opts.customAsset.source}`,
+                'data-testid': 'sandbox-asset-source-badge',
+              },
+              [opts.customAsset.source === 'armd' ? 'armd' : 'Agent']
+            ),
+          ]
         : []),
       el('span', { class: 'sandbox-asset-name mono' }, [opts.customAsset.name]),
       clearBtn,

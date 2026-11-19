@@ -19,6 +19,7 @@ export class Header {
   private readonly engineBadge: HTMLElement;
   private readonly resetViewBtn: HTMLButtonElement;
   private readonly langBtn: HTMLButtonElement;
+  private readonly centerEl: HTMLElement;
   private mode: AppMode = 'campaign';
 
   constructor(private readonly isArmd: boolean, onMode: (m: AppMode) => void, onResetView: () => void) {
@@ -34,6 +35,10 @@ export class Header {
 
     this.telemetrySlot = el('div', { class: 'telemetry', 'aria-live': 'off' });
     this.navSlot = el('div', { class: 'nav-slot' });
+    this.centerEl = el('div', { class: 'hud-top-center' }, [
+      el('nav', { class: 'glass-pill seg', role: 'tablist' }, [this.campaignBtn, this.sandboxBtn]),
+      this.navSlot,
+    ]);
 
     this.root = el('header', { class: 'hud-top' }, [
       el('div', { class: 'hud-top-left' }, [
@@ -43,10 +48,7 @@ export class Header {
         ]),
         this.telemetrySlot,
       ]),
-      el('div', { class: 'hud-top-center' }, [
-        el('nav', { class: 'glass-pill seg', role: 'tablist' }, [this.campaignBtn, this.sandboxBtn]),
-        this.navSlot,
-      ]),
+      this.centerEl,
       el('div', { class: 'hud-top-right' }, [this.engineBadge, this.resetViewBtn, this.langBtn]),
     ]);
     this.render();
@@ -58,6 +60,7 @@ export class Header {
   }
 
   render(): void {
+    this.centerEl.classList.toggle('is-sandbox', this.mode === 'sandbox');
     this.campaignBtn.textContent = t('modeCampaign');
     this.sandboxBtn.textContent = t('modeSandbox');
     this.campaignBtn.setAttribute('aria-selected', String(this.mode === 'campaign'));

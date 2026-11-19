@@ -79,6 +79,7 @@ import { ALL_CONTROLS, buildSlotControls } from './ui/Controls.ts';
 import { LoadoutDeck, SLOT_IDS, slotTitle } from './ui/LoadoutDeck.ts';
 import { visionBadge } from './ui/VisionPanel.ts';
 import { buildSandboxWorkbench, type SandboxWorkbenchTab } from './ui/SandboxWorkbench.ts';
+import { buildSandboxSceneBar } from './ui/SandboxSceneBar.ts';
 import { DiagnosticBanner } from './ui/DiagnosticBanner.ts';
 import { BomModal } from './ui/BomModal.ts';
 import { PolicyPip } from './ui/PolicyPip.ts';
@@ -225,6 +226,8 @@ class App {
   private sandboxFailedBlockId: string | null = null;
   private sandboxFailedBlockIndex: number | null = null;
   private customSandboxAsset: CustomSandboxAssetV1 | null = null;
+  private customSandboxScenes: CustomSandboxAssetV1[] = [];
+  private customScenesPopoverOpen = false;
   private sandboxPassedKey: string | null = null;
   private bridgeHandle: InstalledSandboxBridge | null = null;
   private bridgeReadyEmitted = false;
@@ -332,8 +335,23 @@ class App {
     this.stage.addEventListener('pointerdown', () => {
       if (this.openSlot) this.setSlotOpen(null, false);
     });
+    document.addEventListener('pointerdown', (e) => {
+      if (!this.customScenesPopoverOpen) return;
+      const target = e.target;
+      if (target instanceof Element && target.closest('[data-testid="sandbox-scene-bar"]')) {
+        return;
+      }
+      this.customScenesPopoverOpen = false;
+      this.renderNav();
+    });
     document.addEventListener('keydown', (e) => {
-      if (e.key !== 'Escape' || !this.openSlot || this.bom.isOpen()) return;
+      if (e.key !== 'Escape') return;
+      if (this.customScenesPopoverOpen) {
+        this.customScenesPopoverOpen = false;
+        this.renderNav();
+        if (!this.openSlot) return;
+      }
+      if (!this.openSlot || this.bom.isOpen()) return;
       if (this.armd && !this.armd.confirmRoot.hidden) return;
       e.preventDefault();
       this.setSlotOpen(null, true);
@@ -488,11 +506,43 @@ class App {
       sandboxFailedBlockId: this.sandboxFailedBlockId,
       sandboxFailedBlockIndex: this.sandboxFailedBlockIndex,
       customSandboxAsset: cloneCustomSandboxAsset(this.customSandboxAsset),
+      customSandboxScenes: this.cloneCustomScenesList(this.customSandboxScenes),
       sandboxPassedKey: this.sandboxPassedKey,
       baseKeepoutBoxes: cloneBoxes(this.baseKeepoutBoxes),
       keepoutBoxes: cloneBoxes(this.keepoutBoxes),
       loadError: this.loadError,
     };
+  }
+
+  private cloneCustomScenesList(list: ReadonlyArray<CustomSandboxAssetV1>): CustomSandboxAssetV1[] {
+    const out: CustomSandboxAssetV1[] = [];
+    for (const item of list) {
+      const cloned = cloneCustomSandboxAsset(item);
+      if (cloned) out.push(cloned);
+    }
+    return out;
+  }
+
+  private upsertCustomSandboxScene(asset: CustomSandboxAssetV1): void {
+    const cloned = cloneCustomSandboxAsset(asset);
+    if (!cloned) return;
+    const idx = this.customSandboxScenes.findIndex((s) => s.id === cloned.id);
+    if (idx >= 0) {
+      this.customSandboxScenes = this.customSandboxScenes.map((s, i) => (i === idx ? cloned : s));
+    } else {
+      this.customSandboxScenes = [...this.customSandboxScenes, cloned].slice(-12);
+    }
+  }
+
+  private openImportAssetModal(): void {
+    openCustomAssetImportModal({
+      defaultArmdUrl: this.lastArmdUrl ?? undefined,
+      getCurrentWorkspaceRevision: () => this.workspaceRevision,
+      onArmdUrlChange: (url) => {
+        this.lastArmdUrl = url;
+      },
+      onApply: (asset, expectedRevision) => this.applyCustomSandboxAsset(asset, expectedRevision),
+    });
   }
 
   private async restoreWorkspaceSnapshot(
@@ -528,6 +578,8 @@ class App {
     this.sandboxFailedBlockId = prev.sandboxFailedBlockId;
     this.sandboxFailedBlockIndex = prev.sandboxFailedBlockIndex;
     this.customSandboxAsset = prev.customSandboxAsset;
+    this.customSandboxScenes = prev.customSandboxScenes;
+    this.customScenesPopoverOpen = false;
     this.baseKeepoutBoxes = prev.baseKeepoutBoxes;
     this.keepoutBoxes = prev.keepoutBoxes;
     this.updatePipVisibility();
@@ -576,6 +628,7 @@ class App {
     } else {
       this.diag.show(null, prev.spec.id);
     }
+    this.renderNav();
     this.renderMission();
     this.renderDock();
   }
@@ -593,6 +646,14 @@ class App {
       lastResult: this.cloneEpisodeResult(this.result),
       capabilities: { ...getTemplateSandboxCapabilities(templateId) },
       customAsset: cloneCustomSandboxAsset(this.customSandboxAsset),
+      customScenes: this.customSandboxScenes.map((item) => ({
+        id: item.id,
+        name: item.name,
+        robot: item.robot,
+        baseTemplateId: item.baseTemplateId,
+        source: item.source ?? 'local',
+        active: this.customSandboxAsset?.id === item.id,
+      })),
     };
   }
 
@@ -856,8 +917,12 @@ class App {
         if (!val.ok) {
           throw new BridgeRpcError('INVALID_ASSET', val.error);
         }
-        await this.applyCustomSandboxAsset(val.asset);
-        return { ok: true, asset: cloneCustomSandboxAsset(val.asset), state: this.getSandboxStateSnapshot() };
+        const taggedAsset: CustomSandboxAssetV1 =
+          val.asset.source === 'armd' || val.asset.source === 'agent'
+            ? val.asset
+            : { ...val.asset, source: 'agent' };
+        await this.applyCustomSandboxAsset(taggedAsset);
+        return { ok: true, asset: cloneCustomSandboxAsset(taggedAsset), state: this.getSandboxStateSnapshot() };
       },
       clearCustomAsset: async () => {
         if (this.running || this.loading || this.applyingAsset) {
@@ -1041,6 +1106,7 @@ class App {
     this.sandboxFailedBlockId = null;
     this.sandboxFailedBlockIndex = null;
     this.customSandboxAsset = null;
+    this.customScenesPopoverOpen = false;
     this.sandboxPassedKey = null;
     if (!isLevel(spec)) {
       const tplId: SandboxTemplateId = isSandboxTemplateId(spec.id) ? spec.id : 'template_pcb';
@@ -2017,6 +2083,8 @@ class App {
       }
 
       this.customSandboxAsset = asset;
+      this.upsertCustomSandboxScene(asset);
+      this.customScenesPopoverOpen = false;
       this.sandboxPassedKey = null;
       this.sandboxScene = nextScene;
       this.sandboxBlocks = nextBlocks;
@@ -2061,6 +2129,7 @@ class App {
       return;
     }
 
+    const clearedAssetId = this.customSandboxAsset?.id ?? null;
     const opToken = ++this.mutationToken;
     const staleOp = () => opToken !== this.mutationToken;
     window.clearTimeout(this.commitTimer);
@@ -2115,6 +2184,10 @@ class App {
         }
 
         this.customSandboxAsset = null;
+        if (clearedAssetId) {
+          this.customSandboxScenes = this.customSandboxScenes.filter((s) => s.id !== clearedAssetId);
+        }
+        this.customScenesPopoverOpen = false;
         this.sandboxPassedKey = null;
         this.sandboxScene = nextScene;
         this.sandboxBlocks = nextBlocks;
@@ -2146,6 +2219,10 @@ class App {
           throw new BridgeRpcError('CONFLICT', 'Superseded by a newer workspace action.');
         }
         this.customSandboxAsset = null;
+        if (clearedAssetId) {
+          this.customSandboxScenes = this.customSandboxScenes.filter((s) => s.id !== clearedAssetId);
+        }
+        this.customScenesPopoverOpen = false;
         this.sandboxPassedKey = null;
         this.config = nextCfg;
         this.recomputeSandboxKeepouts();
@@ -2160,6 +2237,24 @@ class App {
       this.applyingAsset = false;
       this.renderDock();
     }
+  }
+
+  private async removeCustomSandboxScene(sceneId: string): Promise<void> {
+    if (this.running || this.loading || this.applyingAsset) return;
+    if (this.customSandboxAsset?.id === sceneId) {
+      await this.clearCustomSandboxAsset();
+      return;
+    }
+    const next = this.customSandboxScenes.filter((s) => s.id !== sceneId);
+    if (next.length === this.customSandboxScenes.length) return;
+    this.customSandboxScenes = next;
+    if (next.length <= 2) {
+      this.customScenesPopoverOpen = false;
+    }
+    this.bumpWorkspaceRevision();
+    this.renderNav();
+    this.renderDock();
+    this.bridgeHandle?.emitEvent('stateChanged', this.getSandboxStateSnapshot());
   }
 
   private openRealArmWizard(): void {
@@ -2427,23 +2522,52 @@ class App {
         }))
       );
     } else {
+      const busy = this.running || this.loading || this.applyingAsset;
       this.header.navSlot.replaceChildren(
-        el('div', { class: 'glass-pill seg template-pills', role: 'group', 'aria-label': t('templates') }, SANDBOX_TEMPLATES.map((tp) => {
-          const b = el('button', {
-            type: 'button',
-            class: `seg-btn template-card ${tp.id === s.id ? 'is-active' : ''}`,
-            'data-testid': `template-card-${tp.id}`,
-            'aria-pressed': String(tp.id === s.id),
-            title: pick(tp.nameZh, tp.nameEn),
-          }, [
-            el('span', { class: 'template-name' }, [pick(tp.nameZh, tp.nameEn)]),
-            el('span', { class: 'template-robot mono' }, [tp.robot === 'so-arm101' ? 'SO-101' : 'B601']),
-          ]);
-          b.addEventListener('click', () => {
-            if (tp.id !== this.spec.id) void this.loadSpec(tp);
-          });
-          return b;
-        }))
+        buildSandboxSceneBar({
+          templates: SANDBOX_TEMPLATES,
+          activeTemplateId: s.id,
+          customScenes: this.customSandboxScenes,
+          activeCustomSceneId: this.customSandboxAsset?.id ?? null,
+          overflowOpen: this.customScenesPopoverOpen,
+          disabled: busy,
+          onSelectTemplate: (tp) => {
+            this.customScenesPopoverOpen = false;
+            if (tp.id !== this.spec.id || this.customSandboxAsset) {
+              void this.loadSpec(tp);
+            } else {
+              this.renderNav();
+            }
+          },
+          onSelectCustomScene: (sceneId) => {
+            this.customScenesPopoverOpen = false;
+            if (this.customSandboxAsset?.id === sceneId) {
+              this.renderNav();
+              return;
+            }
+            const target = this.customSandboxScenes.find((item) => item.id === sceneId);
+            if (target) {
+              void this.applyCustomSandboxAsset(target).catch((err) => {
+                this.loadError = err instanceof Error ? err.message : String(err);
+                this.renderDock();
+              });
+            }
+          },
+          onRemoveCustomScene: (sceneId) => {
+            void this.removeCustomSandboxScene(sceneId).catch((err) => {
+              this.loadError = err instanceof Error ? err.message : String(err);
+              this.renderDock();
+            });
+          },
+          onToggleOverflow: (open) => {
+            this.customScenesPopoverOpen = open;
+            this.renderNav();
+          },
+          onAddScene: () => {
+            this.customScenesPopoverOpen = false;
+            this.openImportAssetModal();
+          },
+        })
       );
     }
   }
@@ -2503,16 +2627,7 @@ class App {
             disabled: this.running || this.loading || this.applyingAsset,
             customAsset: this.customSandboxAsset,
             sandboxPassed: this.isSandboxPassed(),
-            onImportAsset: () =>
-              openCustomAssetImportModal({
-                defaultArmdUrl: this.lastArmdUrl ?? undefined,
-                getCurrentWorkspaceRevision: () => this.workspaceRevision,
-                onArmdUrlChange: (url) => {
-                  this.lastArmdUrl = url;
-                },
-                onApply: (asset, expectedRevision) =>
-                  this.applyCustomSandboxAsset(asset, expectedRevision),
-              }),
+            onImportAsset: () => this.openImportAssetModal(),
             onClearCustomAsset: () => {
               void this.clearCustomSandboxAsset().catch((err) => {
                 this.loadError = err instanceof Error ? err.message : String(err);
