@@ -24,7 +24,8 @@ export type FailureCode =
   | 'CONNECTION'
   | 'TIMEOUT'
   | 'TASK_UNSUPPORTED'
-  | 'ION_BUDGET_EXCEEDED';
+  | 'ION_BUDGET_EXCEEDED'
+  | 'KEEPOUT_SYNC_FAILED';
 
 export type FailureArchetype =
   | 'crush_spill'
@@ -173,6 +174,72 @@ export interface CustomSandboxAssetV1 {
   scene?: Partial<SandboxSceneSpec>;
   blocks?: SandboxBlock[];
   keepoutBoxes?: KeepoutBoxSpec[];
+  source?: 'local' | 'armd';
+  armdSceneId?: string;
+  armdBaseUrl?: string;
+  armdPolicyId?: string | null;
+  armdMode?: 'none' | 'wasm' | 'sim';
+  suggestedPoses?: string[];
+  hasComposedXml?: boolean;
+  requiredHardwareIo?: string[];
+}
+
+export interface ArmdSandboxPackSummary {
+  id: string;
+  name: string;
+  version?: string;
+  kind?: string;
+  builtin?: boolean;
+  format?: string;
+  action_dim?: number;
+}
+
+export interface ArmdSandboxCatalogResult {
+  reachable: boolean;
+  apiBaseUrl: string;
+  mixedContentBlocked?: boolean;
+  unsupported?: boolean;
+  status?: number;
+  error?: string;
+  mode: 'none' | 'wasm' | 'sim';
+  activeScene: string;
+  activeTool: string;
+  activePolicy: string | null;
+  wasmRuntimeReady: boolean;
+  scenes: ArmdSandboxPackSummary[];
+  tools: ArmdSandboxPackSummary[];
+  policies: ArmdSandboxPackSummary[];
+}
+
+export interface ArmdSandboxSceneResult {
+  ok: boolean;
+  apiBaseUrl: string;
+  mixedContentBlocked?: boolean;
+  unsupported?: boolean;
+  notFound?: boolean;
+  status?: number;
+  error?: string;
+  id?: string;
+  manifest?: Record<string, unknown>;
+  files?: string[];
+}
+
+export interface ArmdSandboxBundleResult {
+  ok: boolean;
+  apiBaseUrl: string;
+  mixedContentBlocked?: boolean;
+  unsupported?: boolean;
+  notFound?: boolean;
+  status?: number;
+  error?: string;
+  mode?: 'none' | 'wasm' | 'sim';
+  activeScene?: string;
+  activeTool?: string;
+  activePolicy?: string | null;
+  composedXml?: string;
+  sceneManifest?: Record<string, unknown> | null;
+  toolManifest?: Record<string, unknown> | null;
+  policyManifest?: Record<string, unknown> | null;
 }
 
 export interface RequiredPoseSpec {
@@ -387,6 +454,8 @@ export interface JobRunConfig {
   sandboxWorkflow?: SandboxWorkflowSpec;
   sandboxScene?: SandboxSceneSpec;
   sandboxBlocks?: SandboxBlock[];
+  customKeepoutBoxes?: KeepoutBoxSpec[];
+  requiredHardwareIo?: string[];
   pathMode?: 'bypass' | 'direct_high';
   onNg?: 'sort_ng' | 'drop_stop' | 'hold_only';
 }
@@ -565,7 +634,7 @@ export type PolicyCameraProvider = () => Uint8Array | Promise<Uint8Array>;
 export interface SimAdapter {
   readonly mode: SimMode;
   init(baseUrl: string, options?: { apiBaseUrl?: string }): Promise<void>;
-  loadBundle(bundle: BundleFile, seed?: number): Promise<void>;
+  loadBundle(bundle: BundleFile, seed?: number, opts?: { skipRemoteActivate?: boolean }): Promise<void>;
   reset(seed?: number): Promise<void>;
   setConfig(config: JobRunConfig): Promise<void>;
   setIo(channel: string, value: boolean | number): Promise<void>;

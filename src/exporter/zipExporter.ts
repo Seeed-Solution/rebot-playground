@@ -11,7 +11,6 @@ import type {
   EpisodeRunResult,
   FeasibilitySummary,
   JobRunConfig,
-  KeepoutBoxSpec,
   LevelSpec,
   RobotId,
   SandboxBlock,
@@ -27,14 +26,17 @@ import {
   derivePickVisionFromConfig,
   resolveVisionPipeline,
 } from '../engine/levels.ts';
-import { deriveRealArmRequirements } from '../engine/realArmDeploy.ts';
+import {
+  computeEffectiveKeepoutBoxes,
+  deriveRealArmRequirements,
+  inferRequiredHardwareIo,
+} from '../engine/realArmDeploy.ts';
 import {
   defaultBlocksForTemplate,
   defaultSandboxSceneForTemplate,
   getTemplateObstacleLayout,
   isSandboxTemplateId,
   normalizeSandboxSceneForTemplate,
-  patchSceneWorldXmlAndKeepouts,
 } from '../engine/sandboxSpec.ts';
 
 export interface DeployProfileV1 {
@@ -188,42 +190,26 @@ export function buildDeployProfileJson(
     }
   }
 
-  if (config.keepoutActive && isSandboxTemplateId(levelOrTemplate.id) && config.sandboxScene) {
-    const baseSpecs: KeepoutBoxSpec[] = keepoutBoxes.map((b) => ({
-      name: b.name,
-      min: [...b.min_m] as [number, number, number],
-      max: [...b.max_m] as [number, number, number],
-    }));
-    const patched = patchSceneWorldXmlAndKeepouts(
-      '<mujoco><worldbody></worldbody></mujoco>',
-      baseSpecs,
-      levelOrTemplate.id,
-      config.sandboxScene
-    );
-    keepoutBoxes.length = 0;
-    for (const box of patched.keepouts) {
-      keepoutBoxes.push({
-        name: box.name,
-        min_m: box.min_m || box.min,
-        max_m: box.max_m || box.max,
-      });
-    }
+  const effectiveKeepouts = computeEffectiveKeepoutBoxes({
+    templateId: levelOrTemplate.id,
+    baseKeepouts: keepoutBoxes,
+    sandboxScene: config.sandboxScene,
+    customKeepouts: customAsset?.keepoutBoxes ?? config.customKeepoutBoxes ?? [],
+    keepoutActive: Boolean(config.keepoutActive),
+  });
+  keepoutBoxes.length = 0;
+  for (const box of effectiveKeepouts) {
+    keepoutBoxes.push({
+      name: box.name,
+      min_m: [...(box.min_m ?? box.min)] as [number, number, number],
+      max_m: [...(box.max_m ?? box.max)] as [number, number, number],
+    });
   }
 
-  if (config.keepoutActive && customAsset?.keepoutBoxes?.length) {
-    const existingNames = new Set(keepoutBoxes.map((b) => b.name));
-    for (const box of customAsset.keepoutBoxes) {
-      if (existingNames.has(box.name)) continue;
-      existingNames.add(box.name);
-      keepoutBoxes.push({
-        name: box.name,
-        min_m: (box.min_m || box.min) as [number, number, number],
-        max_m: (box.max_m || box.max) as [number, number, number],
-      });
-    }
-  }
-
-  const poses = { ...defaultPosesForRobot(robot), ...(config.taughtPoses || {}) };
+  const rawPoses = { ...defaultPosesForRobot(robot), ...(config.taughtPoses || {}) };
+  const poses: Record<string, number[]> = Object.fromEntries(
+    Object.entries(rawPoses).map(([k, v]) => [k, Array.isArray(v) ? [...v] : []])
+  );
 
   const visionPipe = resolveVisionPipeline(config);
   const ion = computeVisionIonBudget(visionPipe);
@@ -346,7 +332,7 @@ def set_tool_io(name: str, value):
     elif os.environ.get("REBOT_ALLOW_DRY_IO") == "1":
         print(f"[DRY_IO] IO '{name}' set to {value} (REBOT_ALLOW_DRY_IO=1)")
     else:
-        if TOOL_ID in ("suction", "screwdriver"):
+        if REQUIRED_HARDWARE_IO:
             raise RuntimeError(
                 f"Tool '{TOOL_ID}' requires digital IO '{name}', but neither "
                 "REBOT_SIM_IO_URL nor REBOT_ALLOW_DRY_IO=1 is set. "
@@ -383,6 +369,7 @@ function renderSandboxPython38Script(params: {
   cycles: number;
   scene: SandboxSceneSpec;
   blocks: SandboxBlock[];
+  requiredHardwareIo?: string[];
 }): string {
   const {
     templateId,
@@ -392,6 +379,13 @@ function renderSandboxPython38Script(params: {
     scene,
     blocks,
   } = params;
+  const requiredIo = inferRequiredHardwareIo({
+    toolId,
+    configRequiredIo: params.requiredHardwareIo,
+  });
+  const usesSuctionIo = requiredIo.some((ch) => ch.toLowerCase().includes('vacuum'));
+  const usesSpindleIo = requiredIo.some((ch) => ch.toLowerCase().includes('spindle'));
+  const ioListLiteral = `[${requiredIo.map((ch) => pyStr(ch)).join(', ')}]`;
   const speedScale = finiteOr(params.speedScale, 0.3);
   const linearSpeedMps = finiteOr(params.linearSpeedMps, 0.04);
   const viaPointZ = finiteOr(params.viaPointZ, 0.11);
@@ -485,7 +479,7 @@ function renderSandboxPython38Script(params: {
       }
 
       case 'pick': {
-        if (templateId === 'template_screwdriver') {
+        if (usesSpindleIo) {
           stepLines.push(
             `    run_step(arm, "Approach screw 1", lambda: arm.move_to((${pickXyz[0].toFixed(3)}, ${pickXyz[1].toFixed(3)}, 0.090), speed=linear_speed${autoYaw}))`,
             `    run_step(arm, "Descend to screw 1", lambda: arm.move_to(${fmtTuple(pickXyz)}, speed=linear_speed${autoYaw}))`,
@@ -494,7 +488,7 @@ function renderSandboxPython38Script(params: {
             `    set_tool_io("spindle_rpm", 0)`,
             `    run_step(arm, "Retract from screw 1", lambda: arm.move_to((${pickXyz[0].toFixed(3)}, ${pickXyz[1].toFixed(3)}, 0.090), speed=linear_speed${autoYaw}))`
           );
-        } else if (templateId === 'template_pcb' || toolId === 'suction') {
+        } else if (usesSuctionIo) {
           stepLines.push(
             `    if detected is not None:`,
             `        grasp_res = run_step(arm, "Grasp detected workpiece", lambda: arm.grasp(detected))`,
@@ -562,7 +556,7 @@ function renderSandboxPython38Script(params: {
           );
         } else {
           const blockDwell = finiteOr(block.dwellS, dwellS);
-          if (templateId === 'template_screwdriver') {
+          if (usesSpindleIo) {
             stepLines.push(
               `    # Fasten screw 2 at assembly carrier`,
               `    run_step(arm, "Approach screw 2", lambda: arm.move_to((${stationXyz[0].toFixed(3)}, ${stationXyz[1].toFixed(3)}, 0.090), speed=linear_speed${autoYaw}))`,
@@ -592,10 +586,19 @@ function renderSandboxPython38Script(params: {
               `    # ICT continuity fixture dwell (${blockDwell.toFixed(2)}s)`,
               `    run_step(arm, "Approach ICT fixture", lambda: arm.move_to((${stationXyz[0].toFixed(3)}, ${stationXyz[1].toFixed(3)}, 0.090), speed=linear_speed${autoYaw}))`,
               `    run_step(arm, "Lower PCB onto fixture", lambda: arm.move_to(${fmtTuple(stationXyz)}, speed=linear_speed${autoYaw}))`,
-              `    run_step(arm, "Release suction on fixture", lambda: set_tool_io("vacuum", False))`,
-              `    time.sleep(${blockDwell.toFixed(2)})`,
-              `    arm.feed()`,
-              `    run_step(arm, "Re-engage suction on tested PCB", lambda: set_tool_io("vacuum", True))`,
+              ...(usesSuctionIo
+                ? [
+                    `    run_step(arm, "Release suction on fixture", lambda: set_tool_io("vacuum", False))`,
+                    `    time.sleep(${blockDwell.toFixed(2)})`,
+                    `    arm.feed()`,
+                    `    run_step(arm, "Re-engage suction on tested PCB", lambda: set_tool_io("vacuum", True))`,
+                  ]
+                : [
+                    `    run_step(arm, "Release workpiece on fixture", lambda: arm.gripper_open())`,
+                    `    time.sleep(${blockDwell.toFixed(2)})`,
+                    `    arm.feed()`,
+                    `    run_step(arm, "Grasp tested PCB on fixture", lambda: arm.gripper_close())`,
+                  ]),
               `    run_step(arm, "Lift tested PCB", lambda: arm.move_to((${stationXyz[0].toFixed(3)}, ${stationXyz[1].toFixed(3)}, 0.090), speed=linear_speed${autoYaw}))`,
               `    if os.environ.get("REBOT_SIM_IO_URL"):`,
               `        sim_io = get_sim_io()`,
@@ -687,6 +690,7 @@ from rebot import ActionFailed, Arm, ArmFaultError, RebotError
 
 SCENE_ID = ${pyStr(templateId)}
 TOOL_ID = ${pyStr(toolId)}
+REQUIRED_HARDWARE_IO = ${ioListLiteral}
 
 # Beginner-friendly configuration: edit values here before running on the real arm.
 CONFIG = {
@@ -791,6 +795,7 @@ export function generateSandboxPythonScript(templateId: string, config: JobRunCo
     cycles: 10,
     scene,
     blocks,
+    requiredHardwareIo: config.requiredHardwareIo,
   });
 }
 

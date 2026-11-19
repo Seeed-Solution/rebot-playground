@@ -6,6 +6,9 @@
 import type {
   ArmdDetectionResult,
   ArmdProbeResult,
+  ArmdSandboxBundleResult,
+  ArmdSandboxCatalogResult,
+  ArmdSandboxSceneResult,
   CustomSandboxAssetV1,
   JobRunConfig,
   KeepoutBoxSpec,
@@ -21,14 +24,23 @@ import type {
 } from '../adapters/types.ts';
 import { getTemplate } from './levels.ts';
 import {
+  MAX_KEEPOUT_BOXES,
   SAFE_LABEL_RE,
+  defaultBlocksForTemplate,
   defaultTargetLabelForTemplate,
+  getTemplateSandboxCapabilities,
   isSandboxTemplateId,
+  normalizeSandboxSceneForTemplate,
+  patchSceneWorldXmlAndKeepouts,
   validateSandboxPatch,
 } from './sandboxSpec.ts';
 
+export { MAX_KEEPOUT_BOXES };
+
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
-const MAX_KEEPOUT_BOXES = 16;
+const SAFE_ARMD_PACK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const SAFE_HOST_RE = /^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|\[[0-9a-fA-F:]+\])$/;
+const MIN_KEEPOUT_SPAN_M = 0.0002;
 const BASE_COLLISION_RADIUS_M = 0.09;
 const BASE_COLLISION_HEIGHT_M = 0.20;
 
@@ -76,8 +88,226 @@ function isFiniteTriple(value: unknown): value is [number, number, number] {
   return (
     Array.isArray(value) &&
     value.length === 3 &&
-    value.every((n) => typeof n === 'number' && Number.isFinite(n))
+    0 in value &&
+    1 in value &&
+    2 in value &&
+    typeof value[0] === 'number' &&
+    Number.isFinite(value[0]) &&
+    typeof value[1] === 'number' &&
+    Number.isFinite(value[1]) &&
+    typeof value[2] === 'number' &&
+    Number.isFinite(value[2])
   );
+}
+
+/** Validate and strip credentials/query/fragment from an armd HTTP(S) base URL. */
+export function normalizeArmdHttpUrl(
+  rawUrl: string
+): { ok: true; url: string; hostname: string } | { ok: false; error: string } {
+  const trimmed = String(rawUrl ?? '').trim();
+  if (!trimmed) {
+    return { ok: false, error: 'armd URL cannot be empty.' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: `Invalid armd URL: ${trimmed}` };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, error: `armd URL must use http:// or https:// (got ${parsed.protocol})` };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'armd URL must not embed credentials.' };
+  }
+  if (!SAFE_HOST_RE.test(parsed.hostname)) {
+    return { ok: false, error: `Invalid armd hostname '${parsed.hostname}'.` };
+  }
+  const cleanPath = parsed.pathname.endsWith('/') ? parsed.pathname : `${parsed.pathname}/`;
+  return {
+    ok: true,
+    url: `${parsed.protocol}//${parsed.host}${cleanPath}`,
+    hostname: parsed.hostname,
+  };
+}
+
+function cloneKeepoutBoxSpec(box: {
+  name: string;
+  min?: unknown;
+  max?: unknown;
+  min_m?: unknown;
+  max_m?: unknown;
+}): KeepoutBoxSpec | null {
+  const minSrc = box.min_m ?? box.min;
+  const maxSrc = box.max_m ?? box.max;
+  if (!isFiniteTriple(minSrc) || !isFiniteTriple(maxSrc)) return null;
+  const min: [number, number, number] = [minSrc[0], minSrc[1], minSrc[2]];
+  const max: [number, number, number] = [maxSrc[0], maxSrc[1], maxSrc[2]];
+  return {
+    name: box.name,
+    min,
+    max,
+    min_m: [...min] as [number, number, number],
+    max_m: [...max] as [number, number, number],
+  };
+}
+
+/** Merge template and custom keepout boxes so custom/device boxes override matching template names. */
+export function mergeEffectiveKeepoutBoxes(
+  templateBoxes: ReadonlyArray<{
+    name: string;
+    min?: unknown;
+    max?: unknown;
+    min_m?: unknown;
+    max_m?: unknown;
+  }> = [],
+  customBoxes: ReadonlyArray<{
+    name: string;
+    min?: unknown;
+    max?: unknown;
+    min_m?: unknown;
+    max_m?: unknown;
+  }> = []
+): KeepoutBoxSpec[] {
+  const byName = new Map<string, KeepoutBoxSpec>();
+  for (const box of templateBoxes) {
+    const cloned = cloneKeepoutBoxSpec(box);
+    if (cloned) byName.set(cloned.name, cloned);
+  }
+  for (const box of customBoxes) {
+    const cloned = cloneKeepoutBoxSpec(box);
+    if (cloned) byName.set(cloned.name, cloned);
+  }
+  return Array.from(byName.values());
+}
+
+/**
+ * Single source of truth for effective keepout boxes across sim preview, live preflight/deploy,
+ * armd keepout sync, and deploy_profile.json export.
+ */
+export function computeEffectiveKeepoutBoxes(params: {
+  templateId?: string | null;
+  baseKeepouts?: ReadonlyArray<{
+    name: string;
+    min?: unknown;
+    max?: unknown;
+    min_m?: unknown;
+    max_m?: unknown;
+  }>;
+  sandboxScene?: Partial<SandboxSceneSpec> | null;
+  customKeepouts?: ReadonlyArray<{
+    name: string;
+    min?: unknown;
+    max?: unknown;
+    min_m?: unknown;
+    max_m?: unknown;
+  }>;
+  keepoutActive?: boolean;
+}): KeepoutBoxSpec[] {
+  if (params.keepoutActive === false) {
+    return [];
+  }
+  const normalizedBase: KeepoutBoxSpec[] = [];
+  for (const box of params.baseKeepouts ?? []) {
+    const cloned = cloneKeepoutBoxSpec(box);
+    if (cloned) normalizedBase.push(cloned);
+  }
+  const normalizedCustom: KeepoutBoxSpec[] = [];
+  for (const box of params.customKeepouts ?? []) {
+    const cloned = cloneKeepoutBoxSpec(box);
+    if (cloned) normalizedCustom.push(cloned);
+  }
+
+  if (params.templateId && isSandboxTemplateId(params.templateId) && params.sandboxScene) {
+    const normalizedScene = normalizeSandboxSceneForTemplate(params.templateId, params.sandboxScene);
+    return patchSceneWorldXmlAndKeepouts(
+      '<mujoco><worldbody></worldbody></mujoco>',
+      normalizedBase,
+      params.templateId,
+      normalizedScene,
+      normalizedCustom
+    ).keepouts;
+  }
+
+  const merged = mergeEffectiveKeepoutBoxes(normalizedBase, normalizedCustom);
+  if (merged.length > MAX_KEEPOUT_BOXES) {
+    throw new Error(
+      `Merged keepout box count (${merged.length}) exceeds maximum of ${MAX_KEEPOUT_BOXES}.`
+    );
+  }
+  return merged;
+}
+
+/**
+ * Derive required external hardware IO channels (e.g. 'vacuum', 'spindle_rpm') from tool identity,
+ * manifest IO declarations, and preserved asset requirements. Standard jaw grippers require no external IO.
+ */
+export function inferRequiredHardwareIo(params: {
+  toolId?: string;
+  io?: unknown;
+  customAsset?: CustomSandboxAssetV1 | null;
+  configRequiredIo?: string[];
+}): string[] {
+  const effectiveTool = String(params.toolId ?? params.customAsset?.toolId ?? 'default').trim();
+  const lowerTool = effectiveTool.toLowerCase();
+  if (lowerTool === 'default' || lowerTool === 'wide_cup_gripper') {
+    return [];
+  }
+  const required = new Set<string>();
+  if (lowerTool.includes('suction')) {
+    required.add('vacuum');
+  }
+  if (lowerTool.includes('screwdriver')) {
+    required.add('spindle_rpm');
+  }
+  if (Array.isArray(params.io)) {
+    for (const item of params.io) {
+      const ch = isPlainRecord(item) ? String(item.name ?? '') : String(item ?? '');
+      const lc = ch.trim().toLowerCase();
+      if (!lc) continue;
+      if (lc.includes('vacuum')) required.add('vacuum');
+      if (lc.includes('spindle')) required.add('spindle_rpm');
+    }
+  }
+  const sameAssetTool =
+    !params.customAsset ||
+    !params.toolId ||
+    params.toolId.trim().toLowerCase() === params.customAsset.toolId.trim().toLowerCase();
+  if (sameAssetTool && Array.isArray(params.customAsset?.requiredHardwareIo)) {
+    for (const ch of params.customAsset.requiredHardwareIo) {
+      if (typeof ch === 'string' && ch.trim()) required.add(ch.trim());
+    }
+  }
+  if (Array.isArray(params.configRequiredIo)) {
+    for (const ch of params.configRequiredIo) {
+      if (typeof ch === 'string' && ch.trim()) required.add(ch.trim());
+    }
+  }
+  return Array.from(required);
+}
+
+/** Return an isolated deep copy of a CustomSandboxAssetV1 so callers cannot mutate internal state. */
+export function cloneCustomSandboxAsset(asset: CustomSandboxAssetV1 | null | undefined): CustomSandboxAssetV1 | null {
+  if (!asset) return null;
+  return {
+    ...asset,
+    ...(asset.objectSizeMm ? { objectSizeMm: [...asset.objectSizeMm] as [number, number, number] } : {}),
+    ...(asset.scene ? { scene: { ...asset.scene } } : {}),
+    ...(asset.blocks ? { blocks: asset.blocks.map((b) => ({ ...b })) } : {}),
+    ...(asset.keepoutBoxes
+      ? {
+          keepoutBoxes: asset.keepoutBoxes.map((b) => ({
+            name: b.name,
+            min: [...b.min] as [number, number, number],
+            max: [...b.max] as [number, number, number],
+            ...(b.min_m ? { min_m: [...b.min_m] as [number, number, number] } : {}),
+            ...(b.max_m ? { max_m: [...b.max_m] as [number, number, number] } : {}),
+          })),
+        }
+      : {}),
+    ...(asset.suggestedPoses ? { suggestedPoses: [...asset.suggestedPoses] } : {}),
+    ...(asset.requiredHardwareIo ? { requiredHardwareIo: [...asset.requiredHardwareIo] } : {}),
+  };
 }
 
 function closestDistanceFromOriginXY(minX: number, maxX: number, minY: number, maxY: number): number {
@@ -117,6 +347,12 @@ function normalizeBoxInput(
         error: `keepoutBoxes[${idx}] has inverted bounds on axis ${axis} (min >= max).`,
       };
     }
+    if (max[axis] - min[axis] < MIN_KEEPOUT_SPAN_M) {
+      return {
+        ok: false,
+        error: `keepoutBoxes[${idx}] ('${rawName}') span on axis ${axis} must be >= ${MIN_KEEPOUT_SPAN_M} m.`,
+      };
+    }
   }
   if (
     min[0] < -0.6 ||
@@ -148,6 +384,55 @@ function normalizeBoxInput(
   };
 }
 
+function rejectAmbiguousPairs(
+  rec: Record<string, unknown>,
+  pairs: ReadonlyArray<readonly [string, string]>
+): string | null {
+  for (const [k1, k2] of pairs) {
+    if (rec[k1] !== undefined && rec[k2] !== undefined) {
+      return `Ambiguous payload: provide either '${k1}' or '${k2}', not both.`;
+    }
+  }
+  return null;
+}
+
+const ASSET_ALIAS_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  ['baseTemplateId', 'base_template_id'],
+  ['toolId', 'tool_id'],
+  ['toolId', 'default_tool'],
+  ['tool_id', 'default_tool'],
+  ['targetLabel', 'target_label'],
+  ['tableZ', 'table_z'],
+  ['tableZ', 'table_z_m'],
+  ['table_z', 'table_z_m'],
+  ['objectSizeMm', 'object_size_mm'],
+  ['keepoutBoxes', 'keepout_boxes'],
+];
+
+function normalizeKeepoutBoxArray(
+  rawBoxes: unknown,
+  fieldLabel = 'keepoutBoxes'
+): { ok: true; boxes: KeepoutBoxSpec[] } | { ok: false; error: string } {
+  if (!Array.isArray(rawBoxes)) {
+    return { ok: false, error: `${fieldLabel} must be an array.` };
+  }
+  if (rawBoxes.length > MAX_KEEPOUT_BOXES) {
+    return { ok: false, error: `${fieldLabel} cannot exceed ${MAX_KEEPOUT_BOXES} items.` };
+  }
+  const boxes: KeepoutBoxSpec[] = [];
+  const seenNames = new Set<string>();
+  for (let i = 0; i < rawBoxes.length; i++) {
+    const boxRes = normalizeBoxInput(rawBoxes[i], i);
+    if (!boxRes.ok) return boxRes;
+    if (seenNames.has(boxRes.box.name)) {
+      return { ok: false, error: `Duplicate keepout box name '${boxRes.box.name}' in manifest.` };
+    }
+    seenNames.add(boxRes.box.name);
+    boxes.push(boxRes.box);
+  }
+  return { ok: true, boxes };
+}
+
 /**
  * Clone and strictly validate a user-imported custom sandbox asset (`rebot-sandbox-asset/v1` or `scene.json`/`bundle.json`).
  * Never mutates the caller's input object.
@@ -158,8 +443,68 @@ export function validateCustomSandboxAsset(
   if (!isPlainRecord(raw)) {
     return { ok: false, error: 'Custom asset payload must be a JSON object.' };
   }
+  const outerConflict = rejectAmbiguousPairs(raw, ASSET_ALIAS_PAIRS);
+  if (outerConflict) {
+    return { ok: false, error: outerConflict };
+  }
 
   const rawFormat = raw.format;
+  if (rawFormat === 'rebot-playground-bundle/v1' && isPlainRecord(raw.scene_manifest)) {
+    const manifestClone: Record<string, unknown> = { ...raw.scene_manifest };
+    if (raw.robot !== undefined) manifestClone.robot = raw.robot;
+    if (raw.blocks !== undefined) manifestClone.blocks = raw.blocks;
+    if (raw.scene !== undefined) manifestClone.scene = raw.scene;
+    if (raw.baseTemplateId !== undefined || raw.base_template_id !== undefined) {
+      delete manifestClone.baseTemplateId;
+      delete manifestClone.base_template_id;
+      manifestClone.baseTemplateId = raw.baseTemplateId ?? raw.base_template_id;
+    }
+    if (raw.targetLabel !== undefined || raw.target_label !== undefined) {
+      delete manifestClone.targetLabel;
+      delete manifestClone.target_label;
+      manifestClone.targetLabel = raw.targetLabel ?? raw.target_label;
+    }
+    if (raw.tableZ !== undefined || raw.table_z !== undefined || raw.table_z_m !== undefined) {
+      delete manifestClone.tableZ;
+      delete manifestClone.table_z;
+      delete manifestClone.table_z_m;
+      manifestClone.tableZ = raw.tableZ ?? raw.table_z ?? raw.table_z_m;
+    }
+    if (raw.objectSizeMm !== undefined || raw.object_size_mm !== undefined) {
+      delete manifestClone.objectSizeMm;
+      delete manifestClone.object_size_mm;
+      manifestClone.objectSizeMm = raw.objectSizeMm ?? raw.object_size_mm;
+    }
+    if (raw.keepoutBoxes !== undefined || raw.keepout_boxes !== undefined) {
+      delete manifestClone.keepoutBoxes;
+      delete manifestClone.keepout_boxes;
+      manifestClone.keepoutBoxes = raw.keepoutBoxes ?? raw.keepout_boxes;
+    }
+    const outerTool = raw.toolId ?? raw.tool_id ?? raw.default_tool;
+    if (outerTool !== undefined) {
+      if (typeof outerTool !== 'string' || !SAFE_ID_RE.test(outerTool.trim())) {
+        return { ok: false, error: 'toolId must match /^[A-Za-z0-9_-]{1,64}$/.' };
+      }
+    }
+    const toolManifestIo = isPlainRecord(raw.tool_manifest) ? raw.tool_manifest.io : undefined;
+    return armdSceneManifestToCustomAsset(manifestClone, {
+      source: 'local',
+      ...(typeof outerTool === 'string' ? { activeTool: outerTool.trim() } : {}),
+      extraIo: toolManifestIo,
+    });
+  }
+
+  if (
+    rawFormat === undefined &&
+    (raw.world_xml !== undefined ||
+      raw.robots !== undefined ||
+      raw.objects !== undefined ||
+      raw.io !== undefined ||
+      raw.default_tool !== undefined)
+  ) {
+    return armdSceneManifestToCustomAsset(raw, { source: 'local' });
+  }
+
   if (
     rawFormat !== undefined &&
     rawFormat !== 'rebot-sandbox-asset/v1' &&
@@ -185,14 +530,8 @@ export function validateCustomSandboxAsset(
   }
   const name = rawName.trim();
 
-  const rawRobot = raw.robot ?? manifest?.robot ?? 'b601dm';
-  if (rawRobot !== 'b601dm' && rawRobot !== 'so-arm101') {
-    return { ok: false, error: `Unsupported robot '${String(rawRobot)}'. Expected 'b601dm' or 'so-arm101'.` };
-  }
-  const robot: RobotId = rawRobot;
-
   const rawBaseTemplate = raw.baseTemplateId ?? raw.base_template_id;
-  let baseTemplateId: SandboxTemplateId;
+  let explicitBaseTemplate: SandboxTemplateId | undefined;
   if (rawBaseTemplate !== undefined) {
     if (typeof rawBaseTemplate !== 'string' || !isSandboxTemplateId(rawBaseTemplate)) {
       return {
@@ -200,9 +539,31 @@ export function validateCustomSandboxAsset(
         error: `Invalid baseTemplateId '${String(rawBaseTemplate)}'.`,
       };
     }
-    baseTemplateId = rawBaseTemplate;
+    explicitBaseTemplate = rawBaseTemplate;
+  }
+
+  const rawRobot = raw.robot !== undefined ? raw.robot : manifest?.robot;
+  let robot: RobotId;
+  if (rawRobot !== undefined) {
+    if (rawRobot !== 'b601dm' && rawRobot !== 'so-arm101') {
+      return { ok: false, error: `Unsupported robot '${String(rawRobot)}'. Expected 'b601dm' or 'so-arm101'.` };
+    }
+    robot = rawRobot;
+  } else if (explicitBaseTemplate) {
+    robot = getTemplate(explicitBaseTemplate)?.robot ?? 'b601dm';
   } else {
-    baseTemplateId = robot === 'so-arm101' ? 'template_so101_pick' : 'template_coffee';
+    robot = 'b601dm';
+  }
+
+  const baseTemplateId: SandboxTemplateId =
+    explicitBaseTemplate ?? (robot === 'so-arm101' ? 'template_so101_pick' : 'template_coffee');
+
+  const tplRobot = getTemplate(baseTemplateId)?.robot;
+  if (tplRobot && tplRobot !== robot) {
+    return {
+      ok: false,
+      error: `Robot '${robot}' is incompatible with baseTemplateId '${baseTemplateId}' (expects '${tplRobot}').`,
+    };
   }
 
   const rawToolId = raw.toolId ?? raw.tool_id ?? raw.default_tool ?? manifest?.default_tool ?? 'default';
@@ -226,7 +587,7 @@ export function validateCustomSandboxAsset(
     }
   }
 
-  const rawTableZ = raw.tableZ ?? raw.table_z ?? manifest?.table_z_m;
+  const rawTableZ = raw.tableZ ?? raw.table_z ?? raw.table_z_m ?? manifest?.table_z_m;
   let tableZ: number | undefined;
   if (rawTableZ !== undefined) {
     if (typeof rawTableZ !== 'number' || !Number.isFinite(rawTableZ) || rawTableZ < -0.05 || rawTableZ > 0.15) {
@@ -247,18 +608,9 @@ export function validateCustomSandboxAsset(
   const rawKeepouts = raw.keepoutBoxes ?? raw.keepout_boxes ?? manifest?.keepout_boxes;
   let keepoutBoxes: KeepoutBoxSpec[] | undefined;
   if (rawKeepouts !== undefined) {
-    if (!Array.isArray(rawKeepouts)) {
-      return { ok: false, error: 'keepoutBoxes must be an array.' };
-    }
-    if (rawKeepouts.length > MAX_KEEPOUT_BOXES) {
-      return { ok: false, error: `keepoutBoxes cannot exceed ${MAX_KEEPOUT_BOXES} items.` };
-    }
-    keepoutBoxes = [];
-    for (let i = 0; i < rawKeepouts.length; i++) {
-      const boxRes = normalizeBoxInput(rawKeepouts[i], i);
-      if (!boxRes.ok) return boxRes;
-      keepoutBoxes.push(boxRes.box);
-    }
+    const kRes = normalizeKeepoutBoxArray(rawKeepouts, 'keepoutBoxes');
+    if (!kRes.ok) return kRes;
+    keepoutBoxes = kRes.boxes;
   }
 
   let validatedScene: Partial<SandboxSceneSpec> | undefined;
@@ -275,6 +627,91 @@ export function validateCustomSandboxAsset(
     validatedBlocks = patchRes.patch.blocks;
   }
 
+  let source: 'local' | 'armd' | undefined;
+  if (raw.source !== undefined) {
+    if (raw.source !== 'local' && raw.source !== 'armd') {
+      return { ok: false, error: `Unsupported asset source '${String(raw.source)}'.` };
+    }
+    source = raw.source;
+  }
+
+  let armdSceneId: string | undefined;
+  const rawArmdSceneId = raw.armdSceneId ?? raw.armd_scene_id;
+  if (rawArmdSceneId !== undefined) {
+    if (typeof rawArmdSceneId !== 'string' || !SAFE_ARMD_PACK_ID_RE.test(rawArmdSceneId.trim())) {
+      return { ok: false, error: 'armdSceneId must be a valid pack id (<= 64 chars).' };
+    }
+    armdSceneId = rawArmdSceneId.trim();
+  }
+
+  let armdBaseUrl: string | undefined;
+  const rawBaseUrl = raw.armdBaseUrl ?? raw.armd_base_url;
+  if (rawBaseUrl !== undefined) {
+    if (typeof rawBaseUrl !== 'string') {
+      return { ok: false, error: 'armdBaseUrl must be a URL string.' };
+    }
+    const normUrl = normalizeArmdHttpUrl(rawBaseUrl);
+    if (!normUrl.ok) {
+      return { ok: false, error: `armdBaseUrl invalid: ${normUrl.error}` };
+    }
+    armdBaseUrl = normUrl.url;
+  }
+
+  let armdPolicyId: string | null | undefined;
+  const rawPolicyId =
+    'armdPolicyId' in raw ? raw.armdPolicyId : 'armd_policy_id' in raw ? raw.armd_policy_id : undefined;
+  if (rawPolicyId !== undefined) {
+    if (rawPolicyId === null || rawPolicyId === '') {
+      armdPolicyId = null;
+    } else if (typeof rawPolicyId === 'string' && SAFE_ARMD_PACK_ID_RE.test(rawPolicyId.trim())) {
+      armdPolicyId = rawPolicyId.trim();
+    } else {
+      return { ok: false, error: 'armdPolicyId must be a valid policy id or null.' };
+    }
+  }
+
+  let armdMode: 'none' | 'wasm' | 'sim' | undefined;
+  const rawArmdMode = raw.armdMode ?? raw.armd_mode;
+  if (rawArmdMode !== undefined) {
+    if (rawArmdMode !== 'none' && rawArmdMode !== 'wasm' && rawArmdMode !== 'sim') {
+      return { ok: false, error: `Invalid armdMode '${String(rawArmdMode)}'.` };
+    }
+    armdMode = rawArmdMode;
+  }
+
+  let suggestedPoses: string[] | undefined;
+  const rawSuggestedPoses = raw.suggestedPoses ?? raw.suggested_poses;
+  if (rawSuggestedPoses !== undefined) {
+    if (!Array.isArray(rawSuggestedPoses) || rawSuggestedPoses.length > 32) {
+      return { ok: false, error: 'suggestedPoses must be an array (<= 32 entries).' };
+    }
+    suggestedPoses = [];
+    for (const p of rawSuggestedPoses) {
+      if (typeof p !== 'string' || !SAFE_ID_RE.test(p.trim())) {
+        return { ok: false, error: 'Each suggestedPoses entry must match /^[A-Za-z0-9_-]{1,64}$/.' };
+      }
+      suggestedPoses.push(p.trim());
+    }
+  }
+
+  let hasComposedXml: boolean | undefined;
+  const rawHasXml = raw.hasComposedXml ?? raw.has_composed_xml;
+  if (rawHasXml !== undefined) {
+    if (typeof rawHasXml !== 'boolean') {
+      return { ok: false, error: 'hasComposedXml must be a boolean.' };
+    }
+    hasComposedXml = rawHasXml;
+  }
+
+  let requiredHardwareIo: string[] | undefined;
+  const rawReqIo = raw.requiredHardwareIo ?? raw.required_hardware_io;
+  if (rawReqIo !== undefined) {
+    if (!Array.isArray(rawReqIo) || rawReqIo.some((v) => typeof v !== 'string' || !v.trim())) {
+      return { ok: false, error: 'requiredHardwareIo must be an array of non-empty strings.' };
+    }
+    requiredHardwareIo = Array.from(new Set(rawReqIo.map((v) => v.trim())));
+  }
+
   const asset: CustomSandboxAssetV1 = {
     format: 'rebot-sandbox-asset/v1',
     id,
@@ -288,9 +725,396 @@ export function validateCustomSandboxAsset(
     ...(validatedScene !== undefined ? { scene: validatedScene } : {}),
     ...(validatedBlocks !== undefined ? { blocks: validatedBlocks } : {}),
     ...(keepoutBoxes !== undefined ? { keepoutBoxes } : {}),
+    ...(source !== undefined ? { source } : {}),
+    ...(armdSceneId !== undefined ? { armdSceneId } : {}),
+    ...(armdBaseUrl !== undefined ? { armdBaseUrl } : {}),
+    ...(armdPolicyId !== undefined ? { armdPolicyId } : {}),
+    ...(armdMode !== undefined ? { armdMode } : {}),
+    ...(suggestedPoses !== undefined ? { suggestedPoses } : {}),
+    ...(hasComposedXml !== undefined ? { hasComposedXml } : {}),
+    ...(requiredHardwareIo !== undefined ? { requiredHardwareIo } : {}),
   };
 
   return { ok: true, asset };
+}
+
+/**
+ * Convert an armd `/api/v1/sandbox/scenes/{id}` or `/bundle` SceneManifest into a validated `CustomSandboxAssetV1`.
+ */
+export function armdSceneManifestToCustomAsset(
+  rawManifest: unknown,
+  opts: {
+    activeTool?: string;
+    activePolicy?: string | null;
+    armdBaseUrl?: string;
+    armdMode?: 'none' | 'wasm' | 'sim';
+    hasComposedXml?: boolean;
+    source?: 'local' | 'armd';
+    extraIo?: unknown;
+  } = {}
+): { ok: true; asset: CustomSandboxAssetV1 } | { ok: false; error: string } {
+  if (!isPlainRecord(rawManifest)) {
+    return { ok: false, error: 'armd scene manifest must be a JSON object.' };
+  }
+  const conflict = rejectAmbiguousPairs(rawManifest, ASSET_ALIAS_PAIRS);
+  if (conflict) {
+    return { ok: false, error: conflict };
+  }
+  const effectiveSource: 'local' | 'armd' = opts.source ?? 'armd';
+  const rawId = typeof rawManifest.id === 'string' ? rawManifest.id.trim() : '';
+  if (!rawId || !SAFE_ARMD_PACK_ID_RE.test(rawId)) {
+    return { ok: false, error: 'armd scene manifest must provide a valid id.' };
+  }
+  const safeId = rawId.slice(0, 64);
+
+  let manifestName = rawId;
+  if (rawManifest.name !== undefined) {
+    if (typeof rawManifest.name !== 'string' || !rawManifest.name.trim() || rawManifest.name.trim().length > 80) {
+      return { ok: false, error: 'Manifest name must be a non-empty string (<= 80 chars).' };
+    }
+    manifestName = rawManifest.name.trim();
+  }
+
+  let declaredRobot: RobotId | undefined;
+  if (rawManifest.robot !== undefined) {
+    if (rawManifest.robot !== 'b601dm' && rawManifest.robot !== 'so-arm101') {
+      return {
+        ok: false,
+        error: `Unsupported manifest robot '${String(rawManifest.robot)}'. Expected 'b601dm' or 'so-arm101'.`,
+      };
+    }
+    declaredRobot = rawManifest.robot;
+  }
+
+  let supportedRobots: RobotId[] = [];
+  if (rawManifest.robots !== undefined) {
+    if (!Array.isArray(rawManifest.robots)) {
+      return { ok: false, error: 'robots must be an array of robot IDs.' };
+    }
+    const normalized: string[] = [];
+    for (const r of rawManifest.robots) {
+      if (typeof r !== 'string' || !r.trim()) {
+        return { ok: false, error: 'Each robots entry must be a non-empty string.' };
+      }
+      normalized.push(r.trim().toLowerCase());
+    }
+    supportedRobots = normalized.filter(
+      (r): r is RobotId => r === 'b601dm' || r === 'so-arm101'
+    );
+    if (normalized.length > 0 && supportedRobots.length === 0) {
+      return {
+        ok: false,
+        error: 'robots list contains no supported robot model (expected b601dm or so-arm101).',
+      };
+    }
+    if (declaredRobot && supportedRobots.length > 0 && !supportedRobots.includes(declaredRobot)) {
+      return {
+        ok: false,
+        error: `Manifest robot '${declaredRobot}' is not listed in robots [${supportedRobots.join(', ')}].`,
+      };
+    }
+  }
+
+  if (rawManifest.objects !== undefined && !Array.isArray(rawManifest.objects)) {
+    return { ok: false, error: 'objects must be an array.' };
+  }
+  if (rawManifest.io !== undefined && !Array.isArray(rawManifest.io)) {
+    return { ok: false, error: 'io must be an array.' };
+  }
+  if (rawManifest.poses !== undefined && !isPlainRecord(rawManifest.poses)) {
+    return { ok: false, error: 'poses must be an object map.' };
+  }
+  if (rawManifest.scene !== undefined && !isPlainRecord(rawManifest.scene)) {
+    return { ok: false, error: 'scene must be a JSON object.' };
+  }
+  if (rawManifest.blocks !== undefined && !Array.isArray(rawManifest.blocks)) {
+    return { ok: false, error: 'blocks must be an array.' };
+  }
+
+  const declaredToolRaw = rawManifest.toolId ?? rawManifest.tool_id ?? rawManifest.default_tool;
+  let defaultTool = 'default';
+  if (declaredToolRaw !== undefined) {
+    if (typeof declaredToolRaw !== 'string' || !SAFE_ID_RE.test(declaredToolRaw.trim())) {
+      return { ok: false, error: 'default_tool must match /^[A-Za-z0-9_-]{1,64}$/.' };
+    }
+    defaultTool = declaredToolRaw.trim();
+  }
+  const activeTool = opts.activeTool && SAFE_ID_RE.test(opts.activeTool.trim()) ? opts.activeTool.trim() : '';
+  const toolId = activeTool || defaultTool;
+
+  const combinedIo = [
+    ...(Array.isArray(rawManifest.io) ? rawManifest.io : []),
+    ...(Array.isArray(opts.extraIo) ? opts.extraIo : []),
+  ];
+  const ioText = JSON.stringify(combinedIo).toLowerCase();
+  const inferredIo = inferRequiredHardwareIo({ toolId, io: combinedIo });
+
+  const explicitTplRaw = rawManifest.base_template_id ?? rawManifest.baseTemplateId;
+  let explicitTpl: SandboxTemplateId | undefined;
+  if (explicitTplRaw !== undefined) {
+    if (typeof explicitTplRaw !== 'string' || !isSandboxTemplateId(explicitTplRaw)) {
+      return { ok: false, error: `Invalid base_template_id '${String(explicitTplRaw)}'.` };
+    }
+    explicitTpl = explicitTplRaw;
+  }
+
+  let robot: RobotId;
+  let baseTemplateId: SandboxTemplateId;
+  if (explicitTpl) {
+    const tplRobot = getTemplate(explicitTpl)?.robot ?? 'b601dm';
+    if (declaredRobot && declaredRobot !== tplRobot) {
+      return {
+        ok: false,
+        error: `Template '${explicitTpl}' requires robot '${tplRobot}', incompatible with '${declaredRobot}'.`,
+      };
+    }
+    if (supportedRobots.length > 0 && !supportedRobots.includes(tplRobot)) {
+      return {
+        ok: false,
+        error: `Template '${explicitTpl}' requires robot '${tplRobot}', incompatible with robots [${supportedRobots.join(', ')}].`,
+      };
+    }
+    robot = tplRobot;
+    baseTemplateId = explicitTpl;
+  } else {
+    if (declaredRobot) {
+      robot = declaredRobot;
+    } else if (supportedRobots.includes('so-arm101') && !supportedRobots.includes('b601dm')) {
+      robot = 'so-arm101';
+    } else {
+      robot = 'b601dm';
+    }
+    if (robot === 'so-arm101') {
+      baseTemplateId = 'template_so101_pick';
+    } else if (toolId.includes('screwdriver') || rawId.includes('screw')) {
+      baseTemplateId = 'template_screwdriver';
+    } else if (toolId.includes('suction') || rawId.includes('pcb') || ioText.includes('vacuum') || ioText.includes('fixture')) {
+      baseTemplateId = 'template_pcb';
+    } else {
+      baseTemplateId = 'template_coffee';
+    }
+  }
+
+  const rawTargetLabel = rawManifest.targetLabel ?? rawManifest.target_label;
+  let targetLabel = '';
+  if (rawTargetLabel !== undefined) {
+    if (typeof rawTargetLabel !== 'string') {
+      return { ok: false, error: 'targetLabel must be a string.' };
+    }
+    targetLabel = rawTargetLabel.trim();
+  } else if (Array.isArray(rawManifest.objects)) {
+    for (const obj of rawManifest.objects) {
+      if (!isPlainRecord(obj)) continue;
+      const cand = String(obj.class_name ?? obj.name ?? '').trim();
+      if (cand && SAFE_LABEL_RE.test(cand)) {
+        targetLabel = cand;
+        break;
+      }
+    }
+  }
+
+  const rawTableZ = rawManifest.tableZ ?? rawManifest.table_z ?? rawManifest.table_z_m;
+  const rawObjectSizeMm = rawManifest.objectSizeMm ?? rawManifest.object_size_mm;
+
+  const rawKeepoutsInput = rawManifest.keepoutBoxes ?? rawManifest.keepout_boxes;
+  if (rawKeepoutsInput !== undefined && !Array.isArray(rawKeepoutsInput)) {
+    return { ok: false, error: 'keepout_boxes must be an array.' };
+  }
+  const rawKeepouts = Array.isArray(rawKeepoutsInput) ? rawKeepoutsInput : [];
+  let inferredDividerMm: 0 | 50 | 80 | 110 | undefined;
+  for (const box of rawKeepouts) {
+    if (!isPlainRecord(box)) continue;
+    const bName = String(box.name ?? '').toLowerCase();
+    const min = (box.min ?? box.min_m) as unknown;
+    const max = (box.max ?? box.max_m) as unknown;
+    if (bName.includes('divider') && isFiniteTriple(min) && isFiniteTriple(max)) {
+      const hMm = (max[2] - min[2]) * 1000;
+      const maxCap = getTemplateSandboxCapabilities(baseTemplateId).maxDividerMm;
+      const choices = ([0, 50, 80, 110] as const).filter((v) => v <= maxCap);
+      let best = choices[0] ?? 0;
+      for (const c of choices) {
+        if (Math.abs(c - hMm) < Math.abs(best - hMm)) best = c;
+      }
+      inferredDividerMm = best;
+      break;
+    }
+  }
+
+  const suggestedPoses: string[] = [];
+  if (isPlainRecord(rawManifest.poses)) {
+    for (const k of Object.keys(rawManifest.poses).slice(0, 32)) {
+      const pName = k.trim();
+      if (SAFE_ID_RE.test(pName)) suggestedPoses.push(pName);
+    }
+  }
+
+  const hasExplicitBlocks = Array.isArray(rawManifest.blocks);
+  let blocks: SandboxBlock[] | undefined = hasExplicitBlocks
+    ? (rawManifest.blocks as SandboxBlock[])
+    : defaultBlocksForTemplate(baseTemplateId);
+  if (!hasExplicitBlocks && targetLabel && blocks) {
+    blocks = blocks.map((b) => (b.kind === 'detect' ? { ...b, vision: 'yolo', targetLabel } : b));
+  }
+  if (!hasExplicitBlocks && inferredDividerMm !== undefined && blocks) {
+    const clearance = inferredDividerMm >= 80 ? 'bypass' : inferredDividerMm >= 50 ? 'high' : 'low';
+    const viaZ = clearance === 'low' ? 0.06 : 0.11;
+    blocks = blocks.map((b) => (b.kind === 'via' ? { ...b, clearance, viaZ } : b));
+  }
+
+  return validateCustomSandboxAsset({
+    format: 'rebot-sandbox-asset/v1',
+    id: safeId,
+    name: manifestName,
+    baseTemplateId,
+    robot,
+    toolId,
+    ...(targetLabel ? { targetLabel } : {}),
+    ...(rawTableZ !== undefined ? { tableZ: rawTableZ } : {}),
+    ...(rawObjectSizeMm !== undefined ? { objectSizeMm: rawObjectSizeMm } : {}),
+    scene: {
+      ...(isPlainRecord(rawManifest.scene) ? rawManifest.scene : {}),
+      ...(inferredDividerMm !== undefined ? { dividerHeightMm: inferredDividerMm } : {}),
+    },
+    blocks,
+    ...(rawKeepouts.length > 0 ? { keepoutBoxes: rawKeepouts } : {}),
+    ...(inferredIo.length > 0 ? { requiredHardwareIo: inferredIo } : {}),
+    source: effectiveSource,
+    ...(effectiveSource === 'armd' ? { armdSceneId: rawId } : {}),
+    ...(opts.armdBaseUrl ? { armdBaseUrl: opts.armdBaseUrl } : {}),
+    ...(opts.activePolicy !== undefined ? { armdPolicyId: opts.activePolicy } : {}),
+    ...(opts.armdMode ? { armdMode: opts.armdMode } : {}),
+    ...(suggestedPoses.length ? { suggestedPoses } : {}),
+    ...(opts.hasComposedXml !== undefined ? { hasComposedXml: opts.hasComposedXml } : {}),
+  });
+}
+
+export interface ArmdSandboxSceneReader {
+  getApiBaseUrl: () => string;
+  fetchSandboxCatalog: () => Promise<ArmdSandboxCatalogResult>;
+  fetchSandboxScene: (sceneId: string) => Promise<ArmdSandboxSceneResult>;
+  fetchSandboxBundle: () => Promise<ArmdSandboxBundleResult>;
+}
+
+/** Fetch an armd scene manifest (by id or active bundle) and convert it into a validated CustomSandboxAssetV1. */
+export async function fetchAndConvertArmdSceneAsset(
+  client: ArmdSandboxSceneReader,
+  sceneId?: string
+): Promise<
+  | { ok: true; asset: CustomSandboxAssetV1; catalog: ArmdSandboxCatalogResult }
+  | { ok: false; code: 'MIXED_CONTENT' | 'UNSUPPORTED' | 'ARMD_UNREACHABLE' | 'SCENE_NOT_FOUND' | 'ARMD_ERROR' | 'INVALID_ASSET'; error: string; catalog?: ArmdSandboxCatalogResult }
+> {
+  const cat = await client.fetchSandboxCatalog();
+  if (!cat.reachable || cat.unsupported || cat.error) {
+    const isHttpOrProtoError =
+      (typeof cat.status === 'number' && cat.status >= 400) ||
+      cat.error === 'INVALID_RESPONSE' ||
+      Boolean(cat.error?.startsWith('HTTP '));
+    return {
+      ok: false,
+      code: cat.mixedContentBlocked
+        ? 'MIXED_CONTENT'
+        : cat.unsupported
+          ? 'UNSUPPORTED'
+          : isHttpOrProtoError
+            ? 'ARMD_ERROR'
+            : 'ARMD_UNREACHABLE',
+      error: cat.error || 'Cannot reach armd sandbox endpoint.',
+      catalog: cat,
+    };
+  }
+
+  let manifest: Record<string, unknown> | null | undefined;
+  let activeTool: string | undefined;
+  let activePolicy: string | null = null;
+  let effectiveMode: 'none' | 'wasm' | 'sim' = cat.mode;
+  let hasComposedXml = false;
+  let extraIo: unknown = undefined;
+
+  if (sceneId) {
+    const sc = await client.fetchSandboxScene(sceneId);
+    if (!sc.ok || !sc.manifest) {
+      const isTransportDown = sc.status === 0 || (!sc.status && sc.error === 'CONNECTION');
+      return {
+        ok: false,
+        code: sc.mixedContentBlocked
+          ? 'MIXED_CONTENT'
+          : sc.notFound
+            ? 'SCENE_NOT_FOUND'
+            : sc.unsupported
+              ? 'UNSUPPORTED'
+              : isTransportDown
+                ? 'ARMD_UNREACHABLE'
+                : 'ARMD_ERROR',
+        error: sc.error || 'Scene not found.',
+        catalog: cat,
+      };
+    }
+    const returnedId = String(sc.manifest.id ?? sc.id ?? '').trim();
+    if (returnedId !== sceneId) {
+      return {
+        ok: false,
+        code: 'INVALID_ASSET',
+        error: `Returned scene manifest id '${returnedId}' does not match requested '${sceneId}'.`,
+        catalog: cat,
+      };
+    }
+    manifest = sc.manifest;
+    if (sceneId === cat.activeScene && cat.mode !== 'none' && cat.activeTool) {
+      activeTool = cat.activeTool;
+    }
+    if (sceneId === cat.activeScene) activePolicy = cat.activePolicy;
+  } else {
+    const bundle = await client.fetchSandboxBundle();
+    if (!bundle.ok || !bundle.sceneManifest) {
+      const isTransportDown = bundle.status === 0 || (!bundle.status && bundle.error === 'CONNECTION');
+      return {
+        ok: false,
+        code: bundle.mixedContentBlocked
+          ? 'MIXED_CONTENT'
+          : bundle.notFound
+            ? 'SCENE_NOT_FOUND'
+            : bundle.unsupported
+              ? 'UNSUPPORTED'
+              : isTransportDown
+                ? 'ARMD_UNREACHABLE'
+                : 'ARMD_ERROR',
+        error: bundle.error || 'Failed to load active sandbox bundle.',
+        catalog: cat,
+      };
+    }
+    manifest = bundle.sceneManifest;
+    const manifestId = typeof manifest.id === 'string' ? manifest.id.trim() : '';
+    const bundleScene = typeof bundle.activeScene === 'string' ? bundle.activeScene.trim() : '';
+    if (bundleScene && manifestId && bundleScene !== manifestId) {
+      return {
+        ok: false,
+        code: 'INVALID_ASSET',
+        error: `Active bundle scene '${bundleScene}' disagrees with scene_manifest.id '${manifestId}'.`,
+        catalog: cat,
+      };
+    }
+    effectiveMode = bundle.mode ?? 'none';
+    if (effectiveMode !== 'none' && bundle.activeTool) {
+      activeTool = bundle.activeTool;
+    }
+    activePolicy = bundle.activePolicy !== undefined ? bundle.activePolicy : null;
+    hasComposedXml = Boolean(bundle.composedXml);
+    extraIo = isPlainRecord(bundle.toolManifest) ? bundle.toolManifest.io : undefined;
+  }
+
+  const conv = armdSceneManifestToCustomAsset(manifest, {
+    activeTool,
+    activePolicy,
+    armdBaseUrl: client.getApiBaseUrl(),
+    armdMode: effectiveMode,
+    hasComposedXml,
+    source: 'armd',
+    extraIo,
+  });
+  if (!conv.ok) {
+    return { ok: false, code: 'INVALID_ASSET', error: conv.error, catalog: cat };
+  }
+  return { ok: true, asset: conv.asset, catalog: cat };
 }
 
 function pushUniquePose(list: RequiredPoseSpec[], spec: RequiredPoseSpec): void {
@@ -311,14 +1135,16 @@ export function deriveRealArmRequirements(params: {
   customAsset?: CustomSandboxAssetV1 | null;
   baseKeepoutBoxes?: KeepoutBoxSpec[];
 }): RealArmRequirements {
-  const { templateId, config, blocks, customAsset, baseKeepoutBoxes = [] } = params;
+  const { templateId, config, blocks, scene, customAsset, baseKeepoutBoxes = [] } = params;
   const tpl = getTemplate(templateId);
   const robot: RobotId = customAsset?.robot ?? config.robot ?? tpl?.robot ?? 'b601dm';
   const toolId = config.toolId || customAsset?.toolId || 'default';
 
-  const requiredHardwareIo: string[] = [];
-  if (toolId === 'suction') requiredHardwareIo.push('vacuum');
-  if (toolId === 'screwdriver') requiredHardwareIo.push('spindle_rpm');
+  const requiredHardwareIo = inferRequiredHardwareIo({
+    toolId,
+    customAsset,
+    configRequiredIo: config.requiredHardwareIo,
+  });
 
   const usesPolicy = Boolean(config.policyEnabled);
   const detectBlock = blocks.find((b) => b.kind === 'detect');
@@ -386,14 +1212,16 @@ export function deriveRealArmRequirements(params: {
   }> = [];
 
   if (config.keepoutActive) {
-    const merged = [...baseKeepoutBoxes, ...(customAsset?.keepoutBoxes ?? [])];
-    const seenBox = new Set<string>();
+    const merged = computeEffectiveKeepoutBoxes({
+      templateId,
+      baseKeepouts: baseKeepoutBoxes,
+      sandboxScene: scene ?? config.sandboxScene,
+      customKeepouts: customAsset?.keepoutBoxes ?? config.customKeepoutBoxes ?? [],
+      keepoutActive: true,
+    });
     for (const box of merged) {
-      const min = (box.min_m ?? box.min) as [number, number, number] | undefined;
-      const max = (box.max_m ?? box.max) as [number, number, number] | undefined;
-      if (!min || !max) continue;
-      if (seenBox.has(box.name)) continue;
-      seenBox.add(box.name);
+      const min = (box.min_m ?? box.min) as [number, number, number];
+      const max = (box.max_m ?? box.max) as [number, number, number];
       keepoutBoxes.push({
         name: box.name,
         min_m: [min[0], min[1], min[2]],
@@ -439,9 +1267,11 @@ export function evaluatePreflightChecks(params: {
   probe: ArmdProbeResult | null;
   sandboxPassed: boolean;
   safetyAck: boolean;
+  profileSynced?: boolean;
   visionTestResult?: ArmdDetectionResult | null;
 }): PreflightEvaluation {
   const { requirements, probe, sandboxPassed, safetyAck, visionTestResult } = params;
+  const profileSynced = params.profileSynced === true;
   const items: PreflightCheckItem[] = [];
 
   // 1. Sandbox passed
@@ -710,7 +1540,32 @@ export function evaluatePreflightChecks(params: {
     }
   }
 
-  // 10. Safety acknowledgment + physical estop notice
+  // 10. Effective guard / keepout profile sync on current endpoint & workspace revision
+  if (reachable) {
+    items.push(
+      profileSynced
+        ? {
+            id: 'profile_sync',
+            status: 'pass',
+            titleZh: '安全区域与限速配置已同步到机械臂',
+            titleEn: 'Guard & Keep-Out Profile Synced',
+            detailZh: `已向 ${probe?.apiBaseUrl || 'armd'} 下发 ${requirements.keepoutBoxes.length} 个电子围栏与碰撞保护配置。`,
+            detailEn: `Synced ${requirements.keepoutBoxes.length} keep-out box(es) and collision guard settings to device.`,
+          }
+        : {
+            id: 'profile_sync',
+            status: 'block',
+            titleZh: '待同步安全区域（Keep-out）到真机',
+            titleEn: 'Keep-Out Profile Sync Required',
+            detailZh: '在向导第 2 步完成当前地址的电子围栏与碰撞保护同步前，禁止启动真机运动。',
+            detailEn: 'Sync keep-out boxes and collision guard in Step 2 for the current endpoint before enabling motion.',
+            fixZh: '前往“第 2 步：安全参数同步”点击“同步电子围栏与限速配置”。',
+            fixEn: 'Go to Step 2 and click Sync Profile & Keep-out.',
+          }
+    );
+  }
+
+  // 11. Safety acknowledgment + physical estop notice
   const noPhysEstop = reachable && probe?.safety?.physical_estop === false;
   items.push(
     safetyAck
@@ -746,6 +1601,7 @@ export function evaluatePreflightChecks(params: {
   const canTeachPoses = canSyncProfile && !posesCapMissing;
   const canRunFirstCycle =
     canTeachPoses &&
+    profileSynced &&
     missingPoses.length === 0 &&
     missingCaps.length === 0 &&
     safetyAck &&
@@ -771,10 +1627,12 @@ export function buildCliDeployCommands(
   startService: string;
 } {
   const safeScene = SAFE_ID_RE.test(sceneId) ? sceneId : 'workshop_cell';
-  const cleanHost = host.trim() || '192.168.42.1';
+  const trimmedHost = host.trim();
+  const cleanHost = SAFE_HOST_RE.test(trimmedHost) ? trimmedHost : '192.168.42.1';
+  const quotedHost = cleanHost.startsWith('[') ? `'${cleanHost}'` : cleanHost;
   return {
-    applyProfile: `REBOT_HOST=${cleanHost} rebot-scene apply-profile deploy_profile.json --yes`,
-    runPc: `REBOT_HOST=${cleanHost} python3 main.py`,
+    applyProfile: `REBOT_HOST=${quotedHost} rebot-scene apply-profile deploy_profile.json --yes`,
+    runPc: `REBOT_HOST=${quotedHost} python3 main.py`,
     installDevice: `mkdir -p /userdata/rebot-apps/${safeScene} && cp main.py /userdata/rebot-apps/${safeScene}/main.py`,
     startService: `/etc/init.d/K92rebot-teleop app-start ${safeScene}`,
   };

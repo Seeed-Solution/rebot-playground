@@ -259,8 +259,15 @@ function resolveTemplateId(templateId: SandboxTemplateId | string): SandboxTempl
   return isSandboxTemplateId(templateId) ? templateId : 'template_pcb';
 }
 
+export const MAX_KEEPOUT_BOXES = 16;
+export const CUSTOM_KEEPOUT_GEOM_PREFIX = 'custom_keepout__';
+
 function round4(n: number): number {
   return Number(n.toFixed(4));
+}
+
+function round5(n: number): number {
+  return Number(n.toFixed(5));
 }
 
 function clampDividerMm(value: number, maxDividerMm: DividerHeightMm): DividerHeightMm {
@@ -831,7 +838,8 @@ export function patchSceneWorldXmlAndKeepouts(
   rawXml: string,
   baseKeepouts: KeepoutBoxSpec[],
   templateId: SandboxTemplateId | (string & {}),
-  scene: SandboxSceneSpec
+  scene: SandboxSceneSpec,
+  customKeepouts: KeepoutBoxSpec[] = []
 ): { xml: string; keepouts: KeepoutBoxSpec[]; normalizedScene: SandboxSceneSpec } {
   const closingTag = '</worldbody>';
   if (!rawXml.includes(closingTag)) {
@@ -842,13 +850,58 @@ export function patchSceneWorldXmlAndKeepouts(
   const normalizedScene = normalizeSandboxSceneForTemplate(tid, scene);
   const layout = getTemplateObstacleLayout(tid);
 
+  const customByName = new Map<string, KeepoutBoxSpec>();
+  for (const box of customKeepouts) {
+    if (!box || typeof box.name !== 'string' || !SAFE_ID_RE.test(box.name)) continue;
+    const minSrc = box.min_m ?? box.min;
+    const maxSrc = box.max_m ?? box.max;
+    if (
+      !Array.isArray(minSrc) ||
+      !Array.isArray(maxSrc) ||
+      minSrc.length !== 3 ||
+      maxSrc.length !== 3 ||
+      !Number.isFinite(minSrc[0]) ||
+      !Number.isFinite(minSrc[1]) ||
+      !Number.isFinite(minSrc[2]) ||
+      !Number.isFinite(maxSrc[0]) ||
+      !Number.isFinite(maxSrc[1]) ||
+      !Number.isFinite(maxSrc[2])
+    ) {
+      continue;
+    }
+    const min: [number, number, number] = [minSrc[0], minSrc[1], minSrc[2]];
+    const max: [number, number, number] = [maxSrc[0], maxSrc[1], maxSrc[2]];
+    if (min[0] >= max[0] || min[1] >= max[1] || min[2] >= max[2]) continue;
+    customByName.set(box.name, {
+      name: box.name,
+      min,
+      max,
+      min_m: [...min] as [number, number, number],
+      max_m: [...max] as [number, number, number],
+    });
+  }
+
   let stripped = stripNamedBody(rawXml, 'feeder_shuttle_base');
   stripped = stripNamedBody(stripped, 'aoi_gantry');
   stripped = stripNamedGeom(stripped, 'divider_wall');
+  stripped = stripped
+    .replace(/<geom\b[^>]*\bname\s*=\s*["']custom_keepout__[^"']*["'][^>]*\/>/g, '')
+    .replace(/<geom\b[^>]*\bname\s*=\s*["']custom_keepout__[^"']*["'][^>]*>[\s\S]*?<\/geom>/g, '');
 
   const snippets: string[] = [];
 
-  if (normalizedScene.dividerHeightMm > 0) {
+  const customDivider = customByName.get('divider_wall');
+  if (customDivider) {
+    const cx = round5((customDivider.min[0] + customDivider.max[0]) / 2);
+    const cy = round5((customDivider.min[1] + customDivider.max[1]) / 2);
+    const cz = round5((customDivider.min[2] + customDivider.max[2]) / 2);
+    const hx = round5((customDivider.max[0] - customDivider.min[0]) / 2);
+    const hy = round5((customDivider.max[1] - customDivider.min[1]) / 2);
+    const hz = round5((customDivider.max[2] - customDivider.min[2]) / 2);
+    snippets.push(
+      `    <geom name="divider_wall" type="box" pos="${cx} ${cy} ${cz}" size="${hx} ${hy} ${hz}" rgba="0.40 0.42 0.46 1"/>`
+    );
+  } else if (normalizedScene.dividerHeightMm > 0) {
     const halfZM = round4(normalizedScene.dividerHeightMm / 2000);
     const [wx, wy] = layout.wallXY;
     const [hx, hy] = layout.wallHalfXY;
@@ -859,9 +912,12 @@ export function patchSceneWorldXmlAndKeepouts(
 
   if (normalizedScene.aoiColumnEnabled && layout.aoiPos) {
     const [ax, ay, az] = layout.aoiPos;
+    const customAoi = customByName.get('aoi_column');
     snippets.push(
       `    <body name="aoi_gantry" pos="${ax} ${ay} ${az}">\n` +
-        `      <geom name="aoi_column" type="box" pos="0 0 0.075" size="0.022 0.015 0.075" rgba="0.20 0.23 0.28 1"/>\n` +
+        (customAoi
+          ? ''
+          : `      <geom name="aoi_column" type="box" pos="0 0 0.075" size="0.022 0.015 0.075" rgba="0.20 0.23 0.28 1"/>\n`) +
         `      <geom name="aoi_scanner_head" type="box" pos="-0.008 0 0.146" size="0.026 0.018 0.009" rgba="0.14 0.45 0.72 1" contype="0" conaffinity="0"/>\n` +
         `    </body>`
     );
@@ -881,29 +937,42 @@ export function patchSceneWorldXmlAndKeepouts(
     );
   }
 
+  let customGeomIdx = 0;
+  for (const [boxName, box] of customByName.entries()) {
+    if (boxName === 'divider_wall') continue;
+    const cx = round5((box.min[0] + box.max[0]) / 2);
+    const cy = round5((box.min[1] + box.max[1]) / 2);
+    const cz = round5((box.min[2] + box.max[2]) / 2);
+    const hx = round5((box.max[0] - box.min[0]) / 2);
+    const hy = round5((box.max[1] - box.min[1]) / 2);
+    const hz = round5((box.max[2] - box.min[2]) / 2);
+    const privateName = `${CUSTOM_KEEPOUT_GEOM_PREFIX}${customGeomIdx++}_${boxName}`;
+    snippets.push(
+      `    <geom name="${privateName}" type="box" pos="${cx} ${cy} ${cz}" size="${hx} ${hy} ${hz}" rgba="0.72 0.28 0.24 0.55"/>`
+    );
+  }
+
   const closeIdx = stripped.lastIndexOf(closingTag);
   const injection = snippets.length > 0 ? `\n${snippets.join('\n')}\n  ` : '';
   const xml = stripped.slice(0, closeIdx) + injection + stripped.slice(closeIdx);
 
-  const keepouts: KeepoutBoxSpec[] = baseKeepouts
-    .filter((box) => {
-      const id = (box as KeepoutBoxSpec & { id?: string }).id;
-      return !DYNAMIC_KEEPOUT_NAMES.has(box.name) && !(id && DYNAMIC_KEEPOUT_NAMES.has(id));
-    })
-    .map((box) => {
-      const min = [...(box.min ?? box.min_m ?? [0, 0, 0])] as [number, number, number];
-      const max = [...(box.max ?? box.max_m ?? [0, 0, 0])] as [number, number, number];
-      const cloned: KeepoutBoxSpec = { name: box.name, min, max };
-      if (box.min_m) cloned.min_m = [...box.min_m] as [number, number, number];
-      if (box.max_m) cloned.max_m = [...box.max_m] as [number, number, number];
-      return cloned;
-    });
+  const byName = new Map<string, KeepoutBoxSpec>();
+  for (const box of baseKeepouts) {
+    const id = (box as KeepoutBoxSpec & { id?: string }).id;
+    if (DYNAMIC_KEEPOUT_NAMES.has(box.name) || (id && DYNAMIC_KEEPOUT_NAMES.has(id))) continue;
+    const min = [...(box.min ?? box.min_m ?? [0, 0, 0])] as [number, number, number];
+    const max = [...(box.max ?? box.max_m ?? [0, 0, 0])] as [number, number, number];
+    const cloned: KeepoutBoxSpec = { name: box.name, min, max };
+    if (box.min_m) cloned.min_m = [...box.min_m] as [number, number, number];
+    if (box.max_m) cloned.max_m = [...box.max_m] as [number, number, number];
+    byName.set(cloned.name, cloned);
+  }
 
   if (normalizedScene.dividerHeightMm > 0) {
     const heightM = normalizedScene.dividerHeightMm / 1000;
     const [wx, wy] = layout.wallXY;
     const [hx, hy] = layout.wallHalfXY;
-    keepouts.push({
+    byName.set('divider_wall', {
       name: 'divider_wall',
       min: [round4(wx - hx), round4(wy - hy), 0],
       max: [round4(wx + hx), round4(wy + hy), round4(heightM + 0.005)],
@@ -912,14 +981,25 @@ export function patchSceneWorldXmlAndKeepouts(
 
   if (normalizedScene.aoiColumnEnabled && layout.aoiPos) {
     const [ax, ay] = layout.aoiPos;
-    keepouts.push({
+    byName.set('aoi_column', {
       name: 'aoi_column',
       min: [round4(ax - 0.024), round4(ay - 0.017), 0],
       max: [round4(ax + 0.026), round4(ay + 0.017), 0.155],
     });
   }
 
-  return { xml, keepouts, normalizedScene };
+  for (const [boxName, customBox] of customByName.entries()) {
+    byName.set(boxName, customBox);
+  }
+
+  const finalKeepouts = Array.from(byName.values());
+  if (finalKeepouts.length > MAX_KEEPOUT_BOXES) {
+    throw new Error(
+      `Merged keepout box count (${finalKeepouts.length}) exceeds maximum of ${MAX_KEEPOUT_BOXES}.`
+    );
+  }
+
+  return { xml, keepouts: finalKeepouts, normalizedScene };
 }
 
 function buildSandboxControlPoints(
