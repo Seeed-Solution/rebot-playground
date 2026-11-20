@@ -626,6 +626,7 @@ class App {
         faultSlots: this.faultSlots(),
       });
     } else {
+      this.viewport?.clearActualTrail();
       this.diag.show(null, prev.spec.id);
     }
     this.renderNav();
@@ -1133,6 +1134,7 @@ class App {
     this.updatePipVisibility();
     this.diag.show(null, spec.id);
     this.viewport?.showFailureFocus(null);
+    this.viewport?.clearActualTrail();
     // Desktop and tablet/split-screen windows: open the level's primary slot; narrow phones stay collapsed over the 3D scene.
     const auto = isLevel(spec) ? spec.autoOpenSlot : undefined;
     const nextSlot = auto && window.innerWidth >= 520 && this.unlockedSlots().has(auto) ? auto : null;
@@ -1681,6 +1683,7 @@ class App {
     this.batchProgress = 0;
     this.batchTotalRuns = BATCH_RUNS;
     this.batchNgSampledCount = 0;
+    this.viewport?.clearActualTrail();
     this.diag.show(null, this.spec.id);
   }
 
@@ -1754,6 +1757,7 @@ class App {
     try {
       if (!this.isArmd) await this.adapter.reset(seed);
       await this.adapter.setConfig(this.config);
+      this.viewport.clearActualTrail();
       res = await this.adapter.runCycle((snap) => this.applySnapshot(snap));
       if (isLevel(this.spec)) res = evaluateLevelPass(this.spec, res, this.config);
       this.applySnapshot(await this.adapter.getSnapshot());
@@ -1839,6 +1843,7 @@ class App {
     }
     this.running = false;
     this.sandboxActiveBlockIndex = null;
+    this.viewport.clearActualTrail();
     this.afterResult(this.result);
   }
 

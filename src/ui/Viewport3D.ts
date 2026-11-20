@@ -29,6 +29,32 @@ export interface KeepoutBox {
   max: [number, number, number];
 }
 
+export const MAX_ACTUAL_TRAIL_POINTS = 2048;
+export const ACTUAL_TRAIL_MIN_STEP_M = 0.002;
+
+/** Shows pre-run ghost trajectory only while tuning Motion or Safety before running. */
+export function shouldShowGhostTrajectory(
+  preview: Pick<ParamPreviewState, 'openSlot' | 'running'> | null | undefined
+): boolean {
+  if (!preview || preview.running) return false;
+  return preview.openSlot === 'motion' || preview.openSlot === 'safety';
+}
+
+/** Appends a live TCP sample to the actual trail when finite and at least `minStepM` away. */
+export function shouldAppendActualTrailPoint(
+  last: readonly [number, number, number] | null,
+  next: readonly [number, number, number],
+  minStepM = ACTUAL_TRAIL_MIN_STEP_M
+): boolean {
+  const [x, y, z] = next;
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return false;
+  if (!last) return true;
+  const dx = x - last[0];
+  const dy = y - last[1];
+  const dz = z - last[2];
+  return dx * dx + dy * dy + dz * dz >= minStepM * minStepM;
+}
+
 const PCAM_SIZE = 64;
 const SLOW_FRAME_MS = 40;
 /** Failure focus: camera distance (m), tween duration (ms), preferred Three-world view direction. */
@@ -105,6 +131,11 @@ export class Viewport3D {
   private ghostCumDist: number[] = [];
   private ghostPathLen = 0;
   private ghostPulseT = 0;
+  private readonly actualTrailPositions = new Float32Array(MAX_ACTUAL_TRAIL_POINTS * 3);
+  private readonly actualTrailAttr = new THREE.BufferAttribute(this.actualTrailPositions, 3);
+  private readonly actualTrailLine: THREE.Line;
+  private actualTrailCount = 0;
+  private actualTrailLast: [number, number, number] | null = null;
   private paramPreview: ParamPreviewState | null = null;
   private lastKeepoutBoxes: KeepoutBox[] = [];
 
@@ -286,6 +317,25 @@ export class Viewport3D {
     this.triad.renderOrder = 10;
     this.triad.visible = false;
     this.rootGroup.add(this.triad);
+
+    const trailGeom = new THREE.BufferGeometry();
+    this.actualTrailAttr.setUsage(THREE.DynamicDrawUsage);
+    trailGeom.setAttribute('position', this.actualTrailAttr);
+    trailGeom.setDrawRange(0, 0);
+    this.actualTrailLine = new THREE.Line(
+      trailGeom,
+      new THREE.LineBasicMaterial({
+        color: 0x22d3ee,
+        transparent: true,
+        opacity: 0.9,
+        depthWrite: false,
+        toneMapped: false,
+      })
+    );
+    this.actualTrailLine.renderOrder = 5;
+    this.actualTrailLine.frustumCulled = false;
+    this.actualTrailLine.visible = false;
+    this.rootGroup.add(this.actualTrailLine);
 
     // policy_cam: MuJoCo pos (0.23,-0.14,0.34), looking down at (0.23,-0.14,0.011), +Y up in image
     this.policyCamera = new THREE.PerspectiveCamera(45, 1.0, 0.05, 2.0);
@@ -570,6 +620,7 @@ export class Viewport3D {
 
   public rebuildScene(metas: GeomMeta[]): void {
     this.clearGeoms();
+    this.clearActualTrail();
     // Robot from the geoms when conclusive, else from the context
     if (metas.some((m) => m.bodyName === 'link6' || m.bodyName === 'end_link')) this.sceneRobot = 'b601dm';
     else if (metas.some((m) => /shoulder|so101|gripper/.test(m.bodyName || '') && m.type === 7)) this.sceneRobot = 'so-arm101';
@@ -711,6 +762,9 @@ export class Viewport3D {
     if (snap.tcp && snap.tcp.length === 3) {
       this.triad.position.set(snap.tcp[0], snap.tcp[1], snap.tcp[2]);
       this.triad.visible = true;
+      if (this.paramPreview?.running) {
+        this.appendActualTrailPoint(snap.tcp);
+      }
     }
     if (this.robotVisual && this.robotVisualActive()) this.robotVisual.applySnapshot(snap);
     this.sceneVisuals.update(snap);
@@ -818,6 +872,45 @@ export class Viewport3D {
     return 0x22d3ee;
   }
 
+  /** Clears the executed TCP trail recorded during a simulation run. */
+  public clearActualTrail(): void {
+    this.actualTrailCount = 0;
+    this.actualTrailLast = null;
+    this.actualTrailLine.geometry.setDrawRange(0, 0);
+    this.syncTrajectoryVisibility();
+  }
+
+  private appendActualTrailPoint(tcp: readonly [number, number, number]): void {
+    if (!shouldAppendActualTrailPoint(this.actualTrailLast, tcp)) return;
+    if (this.actualTrailCount >= MAX_ACTUAL_TRAIL_POINTS) {
+      let write = 0;
+      for (let read = 0; read < this.actualTrailCount; read += 2) {
+        this.actualTrailPositions[write * 3] = this.actualTrailPositions[read * 3];
+        this.actualTrailPositions[write * 3 + 1] = this.actualTrailPositions[read * 3 + 1];
+        this.actualTrailPositions[write * 3 + 2] = this.actualTrailPositions[read * 3 + 2];
+        write++;
+      }
+      this.actualTrailCount = write;
+    }
+    const base = this.actualTrailCount * 3;
+    this.actualTrailPositions[base] = tcp[0];
+    this.actualTrailPositions[base + 1] = tcp[1];
+    this.actualTrailPositions[base + 2] = tcp[2];
+    this.actualTrailCount++;
+    this.actualTrailLast = [tcp[0], tcp[1], tcp[2]];
+    this.actualTrailAttr.needsUpdate = true;
+    this.actualTrailLine.geometry.setDrawRange(0, this.actualTrailCount);
+    this.syncTrajectoryVisibility();
+  }
+
+  private syncTrajectoryVisibility(): void {
+    const showGhost = shouldShowGhostTrajectory(this.paramPreview);
+    if (this.ghostLine) this.ghostLine.visible = showGhost;
+    if (this.idealRefLine) this.idealRefLine.visible = showGhost;
+    if (this.ghostDot) this.ghostDot.visible = showGhost && this.ghostPoints.length >= 2;
+    this.actualTrailLine.visible = !showGhost && this.actualTrailCount >= 2;
+  }
+
   private refreshGhostStyleAndPulse(): void {
     const colorHex = this.getGhostColorHex();
     if (this.ghostLine) {
@@ -827,12 +920,12 @@ export class Viewport3D {
     if (this.ghostDot) {
       const mat = this.ghostDot.material as THREE.MeshBasicMaterial;
       mat.color.setHex(colorHex);
-      this.ghostDot.visible = this.ghostPoints.length >= 2 && !(this.paramPreview?.running);
     }
+    this.syncTrajectoryVisibility();
   }
 
   private stepGhostPulse(dt: number): void {
-    if (!this.ghostDot || this.ghostPoints.length < 2 || this.paramPreview?.running) {
+    if (!this.ghostDot || this.ghostPoints.length < 2 || !shouldShowGhostTrajectory(this.paramPreview)) {
       if (this.ghostDot) this.ghostDot.visible = false;
       return;
     }
@@ -976,9 +1069,9 @@ export class Viewport3D {
     );
     dot.position.copy(this.ghostPoints[0]);
     dot.renderOrder = 6;
-    dot.visible = !(this.paramPreview?.running);
     this.ghostDot = dot;
     this.rootGroup.add(dot);
+    this.syncTrajectoryVisibility();
   }
 
   public setKeepoutBoxes(boxes: KeepoutBox[], active: boolean, showInactiveGhost = false): void {
@@ -1035,7 +1128,14 @@ export class Viewport3D {
     const prevBackground = this.scene.background;
     const prevFog = this.scene.fog;
     const prevEnv = this.scene.environment;
-    const overlays: THREE.Object3D[] = [this.keepoutGroup, this.triad, this.grid, this.sky, this.sceneVisuals.root];
+    const overlays: THREE.Object3D[] = [
+      this.keepoutGroup,
+      this.triad,
+      this.grid,
+      this.sky,
+      this.sceneVisuals.root,
+      this.actualTrailLine,
+    ];
     if (this.ghostLine) overlays.push(this.ghostLine);
     if (this.idealRefLine) overlays.push(this.idealRefLine);
     if (this.ghostDot) overlays.push(this.ghostDot);
