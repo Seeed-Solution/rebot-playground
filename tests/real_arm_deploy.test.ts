@@ -39,6 +39,11 @@ import {
 } from '../src/ui/RealArmWizardModal.ts';
 import { buildSandboxSceneBar, partitionCustomScenes } from '../src/ui/SandboxSceneBar.ts';
 import { buildSandboxWorkbench } from '../src/ui/SandboxWorkbench.ts';
+import {
+  ACTUAL_TRAIL_MIN_STEP_M,
+  shouldAppendActualTrailPoint,
+  shouldShowGhostTrajectory,
+} from '../src/ui/Viewport3D.ts';
 
 interface TestDomNode {
   tagName: string;
@@ -4106,6 +4111,34 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
         (globalThis as any).WebSocket = origWs;
         globalThis.fetch = origFetch;
       }
+    });
+  });
+
+  describe('Viewport3D trajectory visibility & actual TCP trail helpers', () => {
+    it('shows pre-run ghost trajectory only when stopped and tuning motion or safety', () => {
+      expect(shouldShowGhostTrajectory(null)).toBe(false);
+      expect(shouldShowGhostTrajectory(undefined)).toBe(false);
+      expect(shouldShowGhostTrajectory({ openSlot: null, running: false })).toBe(false);
+      expect(shouldShowGhostTrajectory({ openSlot: 'tool', running: false })).toBe(false);
+      expect(shouldShowGhostTrajectory({ openSlot: 'vision', running: false })).toBe(false);
+      expect(shouldShowGhostTrajectory({ openSlot: 'motion', running: false })).toBe(true);
+      expect(shouldShowGhostTrajectory({ openSlot: 'safety', running: false })).toBe(true);
+      expect(shouldShowGhostTrajectory({ openSlot: 'motion', running: true })).toBe(false);
+      expect(shouldShowGhostTrajectory({ openSlot: 'safety', running: true })).toBe(false);
+    });
+
+    it('filters invalid, NaN, and sub-step TCP samples before appending to actual trail', () => {
+      expect(shouldAppendActualTrailPoint(null, [0.1, 0.2, 0.3])).toBe(true);
+      expect(shouldAppendActualTrailPoint(null, [Number.NaN, 0.2, 0.3])).toBe(false);
+      expect(shouldAppendActualTrailPoint(null, [0.1, Number.POSITIVE_INFINITY, 0.3])).toBe(false);
+
+      const last: [number, number, number] = [0.25, -0.1, 0.14];
+      expect(
+        shouldAppendActualTrailPoint(last, [0.25 + ACTUAL_TRAIL_MIN_STEP_M * 0.5, -0.1, 0.14])
+      ).toBe(false);
+      expect(
+        shouldAppendActualTrailPoint(last, [0.25 + ACTUAL_TRAIL_MIN_STEP_M * 1.5, -0.1, 0.14])
+      ).toBe(true);
     });
   });
 });
