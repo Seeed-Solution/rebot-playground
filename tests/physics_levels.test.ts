@@ -647,7 +647,7 @@ describe('Real Physics & MuJoCo Engine Integration', () => {
     }
   }, 30000);
 
-  it('stabilizeFreejointCylinders stabilizes custom upright freejoint cylinders idempotently', () => {
+  it('ensureObjectCollisions preserves native freejoint cylinder geometry and friction without synthetic _base_pad overrides', () => {
     const customXml = `<mujoco>
       <default>
         <default class="visual">
@@ -657,45 +657,10 @@ describe('Real Physics & MuJoCo Engine Integration', () => {
       <worldbody>
         <body name="can" pos="0.25 0 0.03">
           <freejoint name="can_j"/>
-          <geom name="can" type="cylinder" pos="0.1 -0.05 0" size="0.02 0.03" rgba="1 1 1 1"/>
+          <geom name="can" type="cylinder" pos="0.1 -0.05 0" size="0.02 0.03" friction="0.10 0.002 0.0002" rgba="1 1 1 1"/>
           <geom name="can_rim" type="cylinder" pos="0.1 -0.05 0.03" size="0.018 0.002" contype="0" conaffinity="0"/>
           <geom name="can_sleeve_vis" type="cylinder" pos="0.1 -0.05 0" size="0.021 0.025" contype="0" conaffinity="0"/>
           <geom name="can_sleeve_cls" type="cylinder" class="visual" pos="0.1 -0.05 0" size="0.021 0.025"/>
-        </body>
-        <body name="unnamed_1" pos="0.35 0 0.03">
-          <freejoint name="unnamed_1_j"/>
-          <geom type="cylinder" size="0.015 0.025"/>
-        </body>
-        <body name="unnamed_2" pos="0.40 0 0.03">
-          <freejoint name="unnamed_2_j"/>
-          <geom type="cylinder" size="0.015 0.025"/>
-        </body>
-        <body name="dup_holder" pos="0.45 0 0.03">
-          <geom name="dup_base_pad" type="box" size="0.01 0.01 0.01"/>
-        </body>
-        <body name="dup_body" pos="0.50 0 0.03">
-          <freejoint name="dup_j"/>
-          <geom name="dup" type="cylinder" size="0.015 0.025"/>
-        </body>
-        <body name="roller_euler" pos="0.2 0.1 0.02">
-          <freejoint name="roller_euler_j"/>
-          <geom name="roller_euler" type="cylinder" euler="0 90 0" size="0.015 0.03"/>
-        </body>
-        <body name="roller_quat" pos="0.2 0.15 0.02">
-          <freejoint name="roller_quat_j"/>
-          <geom name="roller_quat" type="cylinder" quat="0.7071 0.7071 0 0" size="0.015 0.03"/>
-        </body>
-        <body name="roller_axisangle" pos="0.2 0.20 0.02">
-          <freejoint name="roller_axisangle_j"/>
-          <geom name="roller_axisangle" type="cylinder" axisangle="1 0 0 1.57" size="0.015 0.03"/>
-        </body>
-        <body name="roller_xyaxes" pos="0.2 0.25 0.02">
-          <freejoint name="roller_xyaxes_j"/>
-          <geom name="roller_xyaxes" type="cylinder" xyaxes="1 0 0 0 0 1" size="0.015 0.03"/>
-        </body>
-        <body name="roller_zaxis" pos="0.2 0.30 0.02">
-          <freejoint name="roller_zaxis_j"/>
-          <geom name="roller_zaxis" type="cylinder" zaxis="1 0 0" size="0.015 0.03"/>
         </body>
       </worldbody>
     </mujoco>`;
@@ -703,33 +668,26 @@ describe('Real Physics & MuJoCo Engine Integration', () => {
     const twice = (worker as any).ensureObjectCollisions(once) as string;
     expect(twice).toBe(once);
 
-    expect((once.match(/can_base_pad/g) || []).length).toBe(1);
-    expect(once).toContain('size="0.02 0.0292"');
-    expect(once).toContain('<geom name="can_base_pad" type="box" pos="0.1 -0.05 -0.0290" size="0.0112 0.0112 0.0010" group="3" rgba="0 0 0 0" friction="0.9 0.02 0.005" condim="4" contype="1" conaffinity="1"/>');
-
-    // Tall visual / non-colliding cylinders must not be shrunk or get a base pad
+    // Native cylinder dimensions & 3-component friction are preserved without 0.8mm shrink or synthetic _base_pad
+    expect(once).toContain('size="0.02 0.03"');
+    expect(once).toContain('friction="0.10 0.002 0.0002"');
+    expect(once).toContain('contype="1" conaffinity="1"');
+    expect(once).not.toContain('_base_pad');
+    expect(once).not.toContain('friction="0.9 0.02 0.005"');
     expect(once).toContain('<geom name="can_sleeve_vis" type="cylinder" pos="0.1 -0.05 0" size="0.021 0.025" contype="0" conaffinity="0"/>');
     expect(once).toContain('<geom name="can_sleeve_cls" type="cylinder" class="visual" pos="0.1 -0.05 0" size="0.021 0.025"/>');
-    expect(once).not.toContain('can_rim_base_pad');
-    expect(once).not.toContain('can_sleeve_vis_base_pad');
-    expect(once).not.toContain('can_sleeve_cls_base_pad');
 
-    // Rotated cylinders (euler, quat, axisangle, xyaxes, zaxis) must not get a base pad
-    for (const rotName of ['roller_euler', 'roller_quat', 'roller_axisangle', 'roller_xyaxes', 'roller_zaxis']) {
-      expect(once).not.toContain(`${rotName}_base_pad`);
-    }
-
-    // Unnamed cylinders get unique cyl_*_base_pad names; existing names get deduplicated
-    expect((once.match(/\bname="cyl_1_base_pad"/g) || []).length).toBe(1);
-    expect((once.match(/\bname="cyl_2_base_pad"/g) || []).length).toBe(1);
-    expect((once.match(/\bname="dup_base_pad_1"/g) || []).length).toBe(1);
-
-    // Compile stabilized XML with real MuJoCo WASM (fails on CheckRepeat if duplicate geom names exist)
+    // Compile with real MuJoCo WASM and verify all 3 friction components match MJCF
     const mj = (worker as any).mujoco;
-    mj.FS.writeFile('/working/test_stabilize_cylinders.xml', once);
-    const compiled = mj.MjModel.loadFromXML('/working/test_stabilize_cylinders.xml');
+    mj.FS.writeFile('/working/test_native_cylinders.xml', once);
+    const compiled = mj.MjModel.loadFromXML('/working/test_native_cylinders.xml');
     expect(compiled).toBeDefined();
     expect(compiled.ngeom).toBeGreaterThan(0);
+    const canId = mj.mj_name2id(compiled, mj.mjtObj.mjOBJ_GEOM.value, 'can');
+    expect(canId).toBeGreaterThanOrEqual(0);
+    expect(compiled.geom_friction[canId * 3]).toBeCloseTo(0.10, 5);
+    expect(compiled.geom_friction[canId * 3 + 1]).toBeCloseTo(0.002, 5);
+    expect(compiled.geom_friction[canId * 3 + 2]).toBeCloseTo(0.0002, 5);
     compiled.delete();
   });
 
@@ -1334,8 +1292,9 @@ describe('Sandbox modular blocks & cell chaos physics', () => {
     expect(resCrash.failureVisual?.params?.obstacleGeom).toBe('shuttle_arm');
 
     // Raising viaZ above shuttle_arm Z envelope (0.114 m) clears shuttle without physical contact
+    // even when collisionGuard is enabled (0 hold, 0 resume, 0 shuttle_guard_saved)
     worker.resetScene(42);
-    const cfgHighClear = buildSandboxConfig(
+    const cfgHighClearGuarded = buildSandboxConfig(
       'template_pcb',
       { dividerHeightMm: 50, aoiColumnEnabled: false, shuttleMode: 'fast', jitterMm: 0, ngRatePct: 0 },
       [
@@ -1344,11 +1303,61 @@ describe('Sandbox modular blocks & cell chaos physics', () => {
         { id: 'sh_via_hi', kind: 'via', clearance: 'high', viaZ: 0.16 },
         { id: 'sh_plc_hi', kind: 'place', target: 'primary' },
       ],
-      { collisionGuard: false }
+      { collisionGuard: true }
     );
-    const resClear = await worker.runJobProgram(cfgHighClear, undefined, true);
+    let sawHoldOnClearPath = false;
+    const resClear = await worker.runJobProgram(
+      cfgHighClearGuarded,
+      (snap) => {
+        if (snap.guardStatus?.collision_hold || snap.io?.collision_hold_active === 1) {
+          sawHoldOnClearPath = true;
+        }
+      },
+      false
+    );
     expect(resClear.success).toBe(true);
+    expect(sawHoldOnClearPath).toBe(false);
     expect(resClear.finalIo.shuttle_crash).toBeUndefined();
+    expect(resClear.finalIo.shuttle_guard_saved).toBeUndefined();
+    expect(resClear.stagesCompleted.collision_guard_resumed).toBeUndefined();
+
+    // Transient flash-contact inside a single 0.016s control step (touch on early mj_step substep, separated by substep 8)
+    worker.resetScene(42);
+    const m = (worker as any).model;
+    const d = (worker as any).data;
+    const mj = (worker as any).mujoco;
+    const pcbObj = (worker as any).objects.find((o: any) => o.name === 'pcb');
+    const shuttleJid = (worker as any).findId(mj.mjtObj.mjOBJ_JOINT.value, 'shuttle_slide');
+    expect(pcbObj).toBeDefined();
+    expect(shuttleJid).toBeGreaterThanOrEqual(0);
+    (worker as any).currentConfig = { ...cfgFastNoGuard, collisionGuard: false };
+    (worker as any).allowShuttleHoldPause = false;
+    (worker as any).shuttleHoldInProgress = false;
+    (worker as any).io.shuttle_ext = 0.052;
+    d.qpos[pcbObj.qadr] = 0.192;
+    d.qpos[pcbObj.qadr + 1] = -0.025;
+    d.qpos[pcbObj.qadr + 2] = 0.114;
+    const origMjStep = mj.mj_step.bind(mj);
+    let substepCounter = 0;
+    mj.mj_step = (mod: any, dat: any) => {
+      substepCounter++;
+      // Only overlap on substep 2 (top face of shuttle_arm at z=0.114); move PCB away before substep 8
+      if (substepCounter === 2) {
+        dat.qpos[m.jnt_qposadr[shuttleJid]] = 0.052;
+        dat.qpos[pcbObj.qadr] = 0.192;
+        dat.qpos[pcbObj.qadr + 1] = -0.025;
+        dat.qpos[pcbObj.qadr + 2] = 0.114;
+      } else if (substepCounter >= 3) {
+        dat.qpos[pcbObj.qadr + 2] = 0.25;
+      }
+      return origMjStep(mod, dat);
+    };
+    try {
+      expect(() => (worker as any).stepSimulation((worker as any).positions.slice(), 0.016)).toThrow('COLLISION_SHUTTLE');
+      expect((worker as any).lastCollidedObsGeom).toBe('shuttle_arm');
+    } finally {
+      mj.mj_step = origMjStep;
+    }
   }, 40000);
 
   it('P2-T2.1 (Keepout Integrity): divider_wall keepout is never uninstalled during lagInducedClip crossing', async () => {
@@ -1385,29 +1394,44 @@ describe('Sandbox modular blocks & cell chaos physics', () => {
     }
   }, 30000);
 
-  it('P2-T2.1 (Native MJCF Friction): runtime preserves MJCF geom_friction without overwriting to >= 2.5', async () => {
+  it('P2-T2.1 (Native MJCF Friction): runtime preserves all 3 MJCF geom_friction components without overwriting', async () => {
     await worker.loadBundle(loadBundle('level1_coffee'), 42);
     const model1 = (worker as any).model;
     const cupGid = (worker as any).findGeomId('cup');
+    const cupPadGid = (worker as any).findGeomId('cup_base_pad');
     const leftFrontGid = (worker as any).findGeomId('left_front');
     expect(cupGid).toBeGreaterThanOrEqual(0);
+    expect(cupPadGid).toBeGreaterThanOrEqual(0);
     expect(leftFrontGid).toBeGreaterThanOrEqual(0);
-    // MJCF cup has friction="0.10 0.002 0.0002", default jaw has friction="1.5 0.04 0.01"
-    expect(model1.geom_friction[cupGid * 3]).toBeCloseTo(0.10, 4);
-    expect(model1.geom_friction[leftFrontGid * 3]).toBeCloseTo(1.5, 4);
+    // MJCF cup has friction="0.10 0.002 0.0002", cup_base_pad has "0.9 0.02 0.005", default jaw has "1.5 0.04 0.01"
+    expect(model1.geom_friction[cupGid * 3]).toBeCloseTo(0.10, 5);
+    expect(model1.geom_friction[cupGid * 3 + 1]).toBeCloseTo(0.002, 5);
+    expect(model1.geom_friction[cupGid * 3 + 2]).toBeCloseTo(0.0002, 5);
+    expect(model1.geom_friction[cupPadGid * 3]).toBeCloseTo(0.9, 5);
+    expect(model1.geom_friction[cupPadGid * 3 + 1]).toBeCloseTo(0.02, 5);
+    expect(model1.geom_friction[cupPadGid * 3 + 2]).toBeCloseTo(0.005, 5);
+    expect(model1.geom_friction[leftFrontGid * 3]).toBeCloseTo(1.5, 5);
+    expect(model1.geom_friction[leftFrontGid * 3 + 1]).toBeCloseTo(0.04, 5);
+    expect(model1.geom_friction[leftFrontGid * 3 + 2]).toBeCloseTo(0.01, 5);
 
     await worker.hotSwapTool('wide_cup_gripper');
     const modelWide = (worker as any).model;
     const cupGidWide = (worker as any).findGeomId('cup');
     const padLeftGid = (worker as any).findGeomId('cup_pad_left');
-    expect(modelWide.geom_friction[cupGidWide * 3]).toBeCloseTo(0.10, 4);
-    expect(modelWide.geom_friction[padLeftGid * 3]).toBeCloseTo(2.6, 4);
+    expect(modelWide.geom_friction[cupGidWide * 3]).toBeCloseTo(0.10, 5);
+    expect(modelWide.geom_friction[cupGidWide * 3 + 1]).toBeCloseTo(0.002, 5);
+    expect(modelWide.geom_friction[cupGidWide * 3 + 2]).toBeCloseTo(0.0002, 5);
+    expect(modelWide.geom_friction[padLeftGid * 3]).toBeCloseTo(2.6, 5);
+    expect(modelWide.geom_friction[padLeftGid * 3 + 1]).toBeCloseTo(0.05, 5);
+    expect(modelWide.geom_friction[padLeftGid * 3 + 2]).toBeCloseTo(0.005, 5);
 
     await worker.loadBundle(loadBundle('level3_pcb'), 42);
     const model3 = (worker as any).model;
     const pcbGid = (worker as any).findGeomId('pcb');
     expect(pcbGid).toBeGreaterThanOrEqual(0);
-    expect(model3.geom_friction[pcbGid * 3]).toBeCloseTo(1.4, 4);
+    expect(model3.geom_friction[pcbGid * 3]).toBeCloseTo(1.4, 5);
+    expect(model3.geom_friction[pcbGid * 3 + 1]).toBeCloseTo(0.01, 5);
+    expect(model3.geom_friction[pcbGid * 3 + 2]).toBeCloseTo(0.001, 5);
   }, 30000);
 
   it('P2-T2.1 (Camera FOV & Noise Vision): out-of-FOV targets are not detected in rgb/yolo branches and noise degrades localization', async () => {
@@ -1479,4 +1503,63 @@ describe('Sandbox modular blocks & cell chaos physics', () => {
       worker.setVisionModelConfig({});
     }
   }, 40000);
+
+  it('P2-T2.1 (Gripper Preload Isolation): wide_cup_gripper sends -0.12m clamping ctrl while suction valve ctrl stays within [-0.06, 0.06]', async () => {
+    // 1. wide_cup_gripper sends -0.12m preload on m7_cup when closing (targetFraction = 0)
+    await worker.loadBundle(loadBundle('level1_coffee'), 42);
+    await worker.hotSwapTool('wide_cup_gripper');
+    (worker as any).activeRunAborted = false;
+    await (worker as any).executeGripperAction(0.0, 0.08, undefined, true);
+    const cupAct = (worker as any).idx.acts.find((a: any) => a.jIdx === (worker as any).idx.dof - 1);
+    expect(cupAct?.name).toBe('m7_cup');
+    expect((worker as any).data.ctrl[cupAct.a]).toBeCloseTo(-0.12, 5);
+
+    // 2. suction tool never receives -0.12m preload on m7_suction (clamped to [-0.06, 0.06], value 0 on close)
+    await worker.loadBundle(loadBundle('level3_pcb'), 42);
+    (worker as any).activeRunAborted = false;
+    await (worker as any).executeGripperAction(0.0, 0.08, undefined, true);
+    const sucAct = (worker as any).idx.acts.find((a: any) => a.jIdx === (worker as any).idx.dof - 1);
+    expect(sucAct?.name).toBe('m7_suction');
+    expect((worker as any).data.ctrl[sucAct.a]).toBe(0);
+    expect((worker as any).data.ctrl[sucAct.a]).toBeGreaterThanOrEqual(-0.06);
+    expect((worker as any).data.ctrl[sucAct.a]).toBeLessThanOrEqual(0.06);
+
+    // Even if an explicit motor target commands -0.12m in joint space, applyMotors clamps suction ctrl to [-0.06, 0.06]
+    const q = (worker as any).positions.slice();
+    q[q.length - 1] = -0.12 / (worker as any).idx.toolScale;
+    (worker as any).applyMotors(q);
+    expect((worker as any).data.ctrl[sucAct.a]).toBeCloseTo(-0.06, 5);
+  }, 30000);
+
+  it('P2-T2.1 (Bound Wrist Camera Resolution): SO-101 resolves actual MuJoCo hand_cam instead of virtual overhead fallback', async () => {
+    await worker.loadBundle(loadBundle('template_so101_pick'), 42);
+    worker.setVisionModelConfig({ noiseSigmaPxYolo: 0, noiseSigmaPxRgb: 0 });
+    try {
+      // At resting q0, virtual overhead at [0.22, -0.068, 0.24] would see cube at [0.22, -0.05, 0.015],
+      // but actual wrist-mounted hand_cam points at [0.158, -0.001], so cube is OUT_OF_FOV
+      const cubeAtRest = worker.getSnapshot().objects!.cube.pos;
+      const atRestDet = worker.detectTargetInCameraView(cubeAtRest, [0.22, -0.068], 'yolo');
+      expect(atRestDet.detected).toBe(false);
+      expect(atRestDet.reason).toBe('OUT_OF_FOV');
+
+      // Aim wrist hand_cam at the pick zone via scan pose: cube at nominal [0.22, -0.05] is detected inside [0..639, 0..479]
+      (worker as any).activeRunAborted = false;
+      await (worker as any).executeMoveJoints([0.22, -0.75, 0.65, 1.50, Math.PI / 2, 0.5], 0.5, undefined, true);
+      const centeredDet = worker.detectTargetInCameraView(cubeAtRest, [0.22, -0.068], 'yolo');
+      expect(centeredDet.detected).toBe(true);
+      expect(centeredDet.pixelUV![0]).toBeGreaterThanOrEqual(0);
+      expect(centeredDet.pixelUV![0]).toBeLessThanOrEqual(639);
+      expect(centeredDet.pixelUV![1]).toBeGreaterThanOrEqual(0);
+      expect(centeredDet.pixelUV![1]).toBeLessThanOrEqual(479);
+
+      // Displace cube 40mm in -Y ([0.22, -0.090, 0.015]): still inside wide 45deg overhead fallback (±91mm),
+      // yet outside actual 24.65deg hand_cam FOV -> must return OUT_OF_FOV
+      const shiftedOutOfWristFov: [number, number, number] = [0.22, -0.090, 0.015];
+      const offWristDet = worker.detectTargetInCameraView(shiftedOutOfWristFov, [0.22, -0.068], 'yolo');
+      expect(offWristDet.detected).toBe(false);
+      expect(offWristDet.reason).toBe('OUT_OF_FOV');
+    } finally {
+      worker.setVisionModelConfig({});
+    }
+  }, 30000);
 });

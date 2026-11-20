@@ -449,70 +449,7 @@ export class PhysicsEngineWorker {
         return match;
       }
     );
-    return this.stabilizeFreejointCylinders(tagged);
-  }
-
-  /** Adds a hidden high-friction box base pad under upright freejoint cylinders to eliminate placement jitter. */
-  private stabilizeFreejointCylinders(xml: string): string {
-    if (!xml) return xml;
-    const usedNames = new Set<string>();
-    for (const gm of xml.matchAll(/<geom\b[^>]*>/gi)) {
-      const nm = gm[0].match(/\bname=["']([^"']+)["']/);
-      if (nm) usedNames.add(nm[1]);
-    }
-    let fallbackSeq = 0;
-
-    return xml.replace(
-      /<body\b(?:[^>"']|"[^"]*"|'[^']*')*(?<!\/)>(?:(?!<body\b)[\s\S])*?<\/body>/gi,
-      (bodyBlock) => {
-        if (!bodyBlock.includes('<freejoint') || bodyBlock.includes('_base_pad')) {
-          return bodyBlock;
-        }
-        return bodyBlock.replace(/<geom\s+[^>]*?\/>/gi, (geomTag) => {
-          if (
-            !/\btype=["']cylinder["']/.test(geomTag) ||
-            /\b(?:euler|quat|axisangle|xyaxes|zaxis)=/.test(geomTag) ||
-            /\bcontype=["']0["']/.test(geomTag) ||
-            /\bconaffinity=["']0["']/.test(geomTag) ||
-            /\bclass=["']visual["']/.test(geomTag)
-          ) {
-            return geomTag;
-          }
-          const sizeMatch = geomTag.match(/\bsize="([^"]+)"/);
-          if (!sizeMatch) return geomTag;
-          const sizeParts = sizeMatch[1].trim().split(/\s+/).map(Number);
-          if (sizeParts.length < 2 || !Number.isFinite(sizeParts[0]) || !Number.isFinite(sizeParts[1])) {
-            return geomTag;
-          }
-          const [R, H] = sizeParts;
-          if (H <= 0.005) return geomTag;
-
-          const nameMatch = geomTag.match(/\bname=["']([^"']+)["']/);
-          const baseCandidate = nameMatch ? `${nameMatch[1]}_base_pad` : `cyl_${++fallbackSeq}_base_pad`;
-          let padName = baseCandidate;
-          if (usedNames.has(padName)) {
-            let suffix = 1;
-            while (usedNames.has(`${baseCandidate}_${suffix}`)) {
-              suffix++;
-            }
-            padName = `${baseCandidate}_${suffix}`;
-          }
-          usedNames.add(padName);
-
-          const posMatch = geomTag.match(/\bpos="([^"]+)"/);
-          const posParts = posMatch ? posMatch[1].trim().split(/\s+/).map(Number) : [0, 0, 0];
-          const gx = Number.isFinite(posParts[0]) ? posParts[0] : 0;
-          const gy = Number.isFinite(posParts[1]) ? posParts[1] : 0;
-          const gz = Number.isFinite(posParts[2]) ? posParts[2] : 0;
-
-          const updatedGeom = geomTag.replace(/\bsize="[^"]+"/, `size="${R} ${(H - 0.0008).toFixed(4)}"`);
-          const padHalf = (R * 0.56).toFixed(4);
-          const padZ = (gz - H + 0.001).toFixed(4);
-          const basePad = `\n      <geom name="${padName}" type="box" pos="${gx} ${gy} ${padZ}" size="${padHalf} ${padHalf} 0.0010" group="3" rgba="0 0 0 0" friction="0.9 0.02 0.005" condim="4" contype="1" conaffinity="1"/>`;
-          return `${updatedGeom}${basePad}`;
-        });
-      }
-    );
+    return tagged;
   }
 
   private cloneKeepoutBoxes(boxes: any): KeepoutBoxSpec[] {
@@ -2718,7 +2655,7 @@ export class PhysicsEngineWorker {
       }
       const obsGeom =
         msg === 'COLLISION_SHUTTLE'
-          ? 'shuttle_arm'
+          ? (this.lastCollidedObsGeom || 'shuttle_arm')
           : this.lastCollidedObsGeom || this.resolveObstacleGeom(tcp);
       if (this.io.speed_lag_clip === 1) {
         const wallTopM =
@@ -2746,12 +2683,13 @@ export class PhysicsEngineWorker {
         });
       } else if (
         obsGeom === 'shuttle_arm' ||
+        obsGeom === 'shuttle_housing' ||
         msg === 'COLLISION_SHUTTLE' ||
         this.io.shuttle_crash === 1
       ) {
         result.failureVisual = makeCollisionImpact({
           focusMj: [tcp[0], tcp[1], tcp[2]],
-          obstacleGeom: 'shuttle_arm',
+          obstacleGeom: obsGeom || 'shuttle_arm',
           badgeZh: '未开防撞 · 硬顶气动滑台撞落 PCB!',
           badgeEn: 'Unguarded Shuttle Impact Dropped PCB!',
           detailZh: '绕行途中邻站气动滑台伸出；因关闭了接触力矩急停，电机持续硬顶滑台并撞落吸盘上的 PCB',
@@ -2942,7 +2880,7 @@ export class PhysicsEngineWorker {
     fastForward = false
   ): Promise<boolean> {
     if (config.collisionGuard !== false) {
-      let triggeredHoldEarly = false;
+      let triggeredHold = false;
       this.allowShuttleHoldPause = true;
       try {
         try {
@@ -2963,12 +2901,24 @@ export class PhysicsEngineWorker {
             fastForward,
             rpy
           );
+          await this.executeCartesianMove(
+            [corridorX, corridorY[2], viaZ],
+            config,
+            onProgress,
+            fastForward,
+            rpy
+          );
         } catch (err: any) {
           if (String(err?.message || '') === 'SHUTTLE_GUARD_HOLD') {
-            triggeredHoldEarly = true;
+            triggeredHold = true;
           } else {
             throw err;
           }
+        }
+
+        if (!triggeredHold) {
+          this.setShuttleSlide(0);
+          return false;
         }
 
         const holdExt =
@@ -3007,15 +2957,13 @@ export class PhysicsEngineWorker {
           onProgress(this.getSnapshot());
         }
 
-        if (triggeredHoldEarly) {
-          await this.executeCartesianMove(
-            [corridorX, corridorY[1], viaZ],
-            config,
-            onProgress,
-            fastForward,
-            rpy
-          );
-        }
+        await this.executeCartesianMove(
+          [corridorX, corridorY[2], viaZ],
+          config,
+          onProgress,
+          fastForward,
+          rpy
+        );
         return true;
       } finally {
         this.allowShuttleHoldPause = false;
@@ -3202,6 +3150,29 @@ export class PhysicsEngineWorker {
               this.io.recamera_scan = false;
               this.io.servo_tracking = false;
             } else {
+              if (templateId === 'template_so101_pick') {
+                // Aim wrist-mounted hand_cam over the pick workspace without clipping any divider wall
+                if (scene.dividerHeightMm > 0) {
+                  await this.executeMoveJoints(
+                    [0.0, -1.25, 0.7, 1.25, Math.PI / 2, 0.5],
+                    Math.min(0.5, config.speedScale || 0.35),
+                    onProgress,
+                    fastForward
+                  );
+                  await this.executeMoveJoints(
+                    [0.25, -1.25, 0.7, 1.25, Math.PI / 2, 0.5],
+                    Math.min(0.5, config.speedScale || 0.35),
+                    onProgress,
+                    fastForward
+                  );
+                }
+                await this.executeMoveJoints(
+                  [0.25, -1.05, 0.75, 1.62, Math.PI / 2, 0.5],
+                  Math.min(0.5, config.speedScale || 0.35),
+                  onProgress,
+                  fastForward
+                );
+              }
               const targetWorld: [number, number, number] =
                 templateId === 'template_pcb'
                   ? this.getObjectPosMj('pcb', [0.23, -0.14, 0.011])
@@ -4380,7 +4351,15 @@ export class PhysicsEngineWorker {
       camPos = cfg.cameraPos;
       camMat = cfg.cameraMat;
     } else if (this.model && this.data && this.mujoco?.mjtObj?.mjOBJ_CAMERA) {
-      const camId = this.findId(this.mujoco.mjtObj.mjOBJ_CAMERA.value, 'policy_cam');
+      const camCandidates = ['policy_cam', 'hand_cam', 'wrist'];
+      let camId = -1;
+      for (const camName of camCandidates) {
+        const id = this.findId(this.mujoco.mjtObj.mjOBJ_CAMERA.value, camName);
+        if (id >= 0) {
+          camId = id;
+          break;
+        }
+      }
       if (camId >= 0) {
         camPos = [
           this.data.cam_xpos[camId * 3],
@@ -4414,7 +4393,7 @@ export class PhysicsEngineWorker {
     const uTrue = cx + fx * (xc / depth);
     const vTrue = cy - fy * (yc / depth);
 
-    if (uTrue < 0 || uTrue >= widthPx || vTrue < 0 || vTrue >= heightPx) {
+    if (uTrue < 0 || uTrue > widthPx - 1 || vTrue < 0 || vTrue > heightPx - 1) {
       return {
         detected: false,
         reason: 'OUT_OF_FOV',
@@ -4451,6 +4430,9 @@ export class PhysicsEngineWorker {
         vMeas = cy + (vMeas - cy) * 0.45;
       }
     }
+
+    uMeas = clamp(uMeas, 0, widthPx - 1);
+    vMeas = clamp(vMeas, 0, heightPx - 1);
 
     const rxC = (uMeas - cx) / fx;
     const ryC = -(vMeas - cy) / fy;
@@ -5437,8 +5419,10 @@ export class PhysicsEngineWorker {
       targetPosGrip = -0.17 + targetFraction * 1.6;
     } else {
       const gripAct = ix.acts.find((a: any) => a.jIdx === ix.dof - 1);
-      if (targetFraction <= 0.01 && gripAct?.isPos && ix.toolScale < 0) {
-        // Position-controlled gripper (e.g. wide_cup_gripper kp=100 N/m): apply clamping preload within actuator forcerange
+      const isWideCupGripper =
+        this.activeToolId === 'wide_cup_gripper' || gripAct?.name === 'm7_cup';
+      if (targetFraction <= 0.01 && isWideCupGripper && gripAct?.isPos && ix.toolScale < 0) {
+        // Position-controlled wide_cup_gripper (kp=100 N/m): apply clamping preload within actuator forcerange
         targetPosGrip = -0.12 / ix.toolScale;
       } else {
         targetPosGrip = targetFraction * -5.7;
@@ -5487,29 +5471,11 @@ export class PhysicsEngineWorker {
     }
   }
 
-  private stepSimulation(targetQ: number[], dt: number): void {
+  private checkSubstepContacts(): void {
     const m = this.model;
     const d = this.data;
-    const ix = this.idx;
-    if (!m || !d || !ix) return;
+    if (!m || !d) return;
 
-    this.targetPositions = targetQ.slice();
-    const h = m.opt?.timestep || 0.002;
-    const substeps = Math.max(1, Math.round(dt / h));
-
-    for (let s = 0; s < substeps; s++) {
-      if (this.shuttleSlideJid >= 0 && this.io.shuttle_ext === 0) {
-        d.qpos[m.jnt_qposadr[this.shuttleSlideJid]] = 0;
-        d.qvel[m.jnt_dofadr[this.shuttleSlideJid]] = 0;
-      }
-      this.applyMotors(targetQ);
-      this.stepIo();
-      this.mujoco.mj_step(m, d);
-    }
-
-    this.positions = this.readMotorPositions();
-
-    // 1. Scan physical contacts once for grasped objects and obstacle collisions
     const pairs: Array<[number, number]> = [];
     const con = d.ncon > 0 ? d.contact : null;
     if (con) {
@@ -5539,6 +5505,7 @@ export class PhysicsEngineWorker {
 
       if ((isArm1 && isObs2) || (isArm2 && isObs1)) {
         const obsId = isObs1 ? g1 : g2;
+        this.positions = this.readMotorPositions();
         this.lastCollidedObsGeom = this.mjName(m.name_geomadr, obsId) || undefined;
         this.guardStatus.collision = true;
         throw new Error('COLLISION');
@@ -5553,17 +5520,43 @@ export class PhysicsEngineWorker {
         ((isArm2 || isWorkpiece2) && isShuttle1)
       ) {
         if (!this.shuttleHoldInProgress) {
+          this.positions = this.readMotorPositions();
           if (this.currentConfig?.collisionGuard !== false && this.allowShuttleHoldPause) {
             throw new Error('SHUTTLE_GUARD_HOLD');
           }
           const shuttleId = isShuttle1 ? g1 : g2;
-          this.lastCollidedObsGeom = this.mjName(m.name_geomadr, shuttleId) || 'shuttle_arm';
+          const shuttleName = this.mjName(m.name_geomadr, shuttleId);
+          this.lastCollidedObsGeom = shuttleName || undefined;
           this.io.shuttle_crash = 1;
           this.guardStatus.collision = true;
           throw new Error('COLLISION_SHUTTLE');
         }
       }
     }
+  }
+
+  private stepSimulation(targetQ: number[], dt: number): void {
+    const m = this.model;
+    const d = this.data;
+    const ix = this.idx;
+    if (!m || !d || !ix) return;
+
+    this.targetPositions = targetQ.slice();
+    const h = m.opt?.timestep || 0.002;
+    const substeps = Math.max(1, Math.round(dt / h));
+
+    for (let s = 0; s < substeps; s++) {
+      if (this.shuttleSlideJid >= 0 && this.io.shuttle_ext === 0) {
+        d.qpos[m.jnt_qposadr[this.shuttleSlideJid]] = 0;
+        d.qvel[m.jnt_dofadr[this.shuttleSlideJid]] = 0;
+      }
+      this.applyMotors(targetQ);
+      this.stepIo();
+      this.mujoco.mj_step(m, d);
+      this.checkSubstepContacts();
+    }
+
+    this.positions = this.readMotorPositions();
 
     // 2. Call armd guard step synchronously
     if (this.armdCore) {
@@ -5655,7 +5648,20 @@ export class PhysicsEngineWorker {
         if (act.isPos) {
           this.lastExtra[i] = 0;
           let cmd = qt * ix.toolScale;
-          if (act.limHi > act.limLo) cmd = clamp(cmd, act.limLo, act.limHi);
+          if (act.limHi > act.limLo) {
+            cmd = clamp(cmd, act.limLo, act.limHi);
+          }
+          if (act.name === 'm7_suction' || this.activeToolId === 'suction') {
+            const lo =
+              act.trnJ >= 0 && m.jnt_limited?.[act.trnJ]
+                ? m.jnt_range[act.trnJ * 2]
+                : -0.06;
+            const hi =
+              act.trnJ >= 0 && m.jnt_limited?.[act.trnJ]
+                ? m.jnt_range[act.trnJ * 2 + 1]
+                : 0.06;
+            cmd = clamp(cmd, lo, hi);
+          }
           d.ctrl[act.a] = cmd;
         } else {
           const vlim = Math.min(2.0, NO_LOAD_DM[i] ?? 20.0);
@@ -6043,6 +6049,8 @@ export class PhysicsEngineWorker {
       const isPos = Math.abs(m.actuator_biasprm[i * 10 + 1]) > 1e-6;
       acts.push({
         a: i,
+        name: this.mjName(m.name_actuatoradr, i),
+        trnJ,
         jIdx: jIdx >= 0 ? jIdx : i,
         dof: m.jnt_dofadr[trnJ],
         gear: m.actuator_gear[i * 6] || 1.0,
