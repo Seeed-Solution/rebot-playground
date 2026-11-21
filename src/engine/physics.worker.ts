@@ -95,6 +95,1120 @@ function mulberry32(seed: number): () => number {
 
 const dec = new TextDecoder();
 
+export const MAX_POLICY_INPUT_WIDTH = 1024;
+export const MAX_EMBEDDING_STALENESS_MS = 500;
+export const MAX_EMBEDDING_WINDOW_SPAN_MS = 2000;
+export const MAX_FUTURE_FRAME_LEAD_MS = 25;
+export const DEFAULT_POLICY_STATE_DIM = 7;
+
+export class PolicyContractError extends Error {
+  public readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(`${code}: ${message}`);
+    this.name = 'PolicyContractError';
+    this.code = code;
+  }
+}
+
+export interface VectorNormSpec {
+  mean: number[];
+  std: number[];
+}
+
+export type PreprocessResizeMode = 'bilinear' | 'nearest';
+export type PreprocessLayout = 'NCHW' | 'NHWC' | 'NTCHW' | 'NCTHW' | 'NTHWC';
+
+export interface VideoEmbeddingPreprocessConfig {
+  width: number;
+  height: number;
+  mean: [number, number, number];
+  std: [number, number, number];
+  scale: number;
+  layout: PreprocessLayout;
+  colorOrder: 'RGB' | 'BGR';
+  resizeMode: PreprocessResizeMode;
+  temporalFrames: number;
+}
+
+export interface ValidatedVideoEmbeddingManifest {
+  format: 'rebot-onnx-policy/v1';
+  name: string;
+  stateDim: number;
+  embeddingDim: number;
+  historyLen: number;
+  totalInputWidth: number;
+  maxStalenessMs: number;
+  fpsStalenessBudgetMs: number | null;
+  effectiveStalenessMs: number;
+  maxWindowSpanMs: number;
+  maxFutureLeadMs: number;
+  encoderArtifactSha256: string;
+  preprocessConfigSha256: string;
+  stateNorm: VectorNormSpec | null;
+  actionNorm: VectorNormSpec | null;
+  embeddingNorm: VectorNormSpec | null;
+  encoderOnnxRel: string | null;
+  encoderInputName: string | null;
+  encoderOutputName: string | null;
+  preprocessConfigRel: string | null;
+  preprocessConfig: VideoEmbeddingPreprocessConfig | null;
+  policyInputName: string | null;
+  policyStateInputName: string | null;
+  policyEmbeddingInputName: string | null;
+  policyOutputName: string | null;
+  actionDim: number;
+  actionSpace: 'joint_positions';
+  raw: Record<string, any>;
+}
+
+export interface EmbeddingFrameInput {
+  frameId: number;
+  capturedAtMs: number;
+  embedding: Float32Array | readonly number[];
+  nowMs?: number;
+}
+
+export interface EmbeddingFrameEntry {
+  frameId: number;
+  capturedAtMs: number;
+  embedding: Float32Array;
+}
+
+export interface EmbeddingBufferSnapshot {
+  size: number;
+  capacity: number;
+  lastFrameId: number | null;
+  lastCapturedAtMs: number | null;
+  entries: Array<{
+    frameId: number;
+    capturedAtMs: number;
+    embedding: number[];
+  }>;
+}
+
+const HEX_SHA256_RE = /^[0-9a-fA-F]{64}$/;
+
+function isPlainRecord(value: unknown): value is Record<string, any> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function isRmlpArtifactPath(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const clean = value.trim().split(/[?#]/)[0].toLowerCase();
+  return clean.endsWith('.rmlp') || clean === 'rmlp';
+}
+
+export function assertWasmOnnxPolicySupported(bundleOrManifest: unknown): void {
+  if (!bundleOrManifest) return;
+  if (typeof bundleOrManifest === 'string') {
+    if (isRmlpArtifactPath(bundleOrManifest)) {
+      throw new PolicyContractError(
+        'WASM_RMLP_UNSUPPORTED',
+        `Browser WASM runs .onnx policies only and NEVER executes .rmlp or drives real-arm servos (${bundleOrManifest}).`
+      );
+    }
+    return;
+  }
+  if (!isPlainRecord(bundleOrManifest)) return;
+
+  const manifest = isPlainRecord(bundleOrManifest.policy_manifest)
+    ? bundleOrManifest.policy_manifest
+    : bundleOrManifest;
+
+  const pathCandidates = [
+    bundleOrManifest.model_onnx_rel,
+    bundleOrManifest.model_file,
+    bundleOrManifest.policy_path,
+    bundleOrManifest.artifact,
+    manifest.model_onnx_rel,
+    manifest.model_file,
+    manifest.policy_path,
+    manifest.artifact,
+    manifest.vision?.encoder_onnx_rel,
+    manifest.vision?.encoder_file,
+  ];
+  for (const candidate of pathCandidates) {
+    if (isRmlpArtifactPath(candidate)) {
+      throw new PolicyContractError(
+        'WASM_RMLP_UNSUPPORTED',
+        `Browser WASM runs .onnx policies only and NEVER executes .rmlp or drives real-arm servos (${String(candidate)}).`
+      );
+    }
+  }
+
+  const formatFields = [
+    manifest.format,
+    manifest.model_format,
+    manifest.policy_type,
+    manifest.runtime,
+    manifest.vision?.source,
+  ];
+  for (const fmt of formatFields) {
+    if (typeof fmt === 'string') {
+      const lc = fmt.trim().toLowerCase();
+      if (lc === 'rmlp' || lc.startsWith('rebot-rmlp') || lc.endsWith('.rmlp')) {
+        throw new PolicyContractError(
+          'WASM_RMLP_UNSUPPORTED',
+          `Browser WASM runs .onnx policies only and NEVER executes .rmlp (${fmt}) or drives real-arm servos.`
+        );
+      }
+    }
+  }
+}
+
+function readExclusiveVisionField<T>(
+  visionVal: T | undefined,
+  topVal: T | undefined,
+  fieldName: string
+): T | undefined {
+  if (visionVal !== undefined && topVal !== undefined && visionVal !== topVal) {
+    throw new PolicyContractError(
+      'INVALID_MANIFEST',
+      `Conflicting '${fieldName}' values between vision.${fieldName} and manifest.${fieldName}.`
+    );
+  }
+  return visionVal !== undefined ? visionVal : topVal;
+}
+
+function validateNormSpec(
+  raw: unknown,
+  expectedDim: number,
+  fieldName: string
+): VectorNormSpec {
+  if (!isPlainRecord(raw)) {
+    throw new PolicyContractError('INVALID_MANIFEST', `${fieldName} must be an object with mean and std arrays.`);
+  }
+  if (!Array.isArray(raw.mean) || raw.mean.length !== expectedDim) {
+    throw new PolicyContractError(
+      'INVALID_MANIFEST',
+      `${fieldName}.mean must be an array of length ${expectedDim}.`
+    );
+  }
+  if (!Array.isArray(raw.std) || raw.std.length !== expectedDim) {
+    throw new PolicyContractError(
+      'INVALID_MANIFEST',
+      `${fieldName}.std must be an array of length ${expectedDim}.`
+    );
+  }
+  const mean: number[] = [];
+  const std: number[] = [];
+  for (let i = 0; i < expectedDim; i++) {
+    const m = Number(raw.mean[i]);
+    const s = Number(raw.std[i]);
+    if (typeof raw.mean[i] !== 'number' || !Number.isFinite(m)) {
+      throw new PolicyContractError('INVALID_MANIFEST', `${fieldName}.mean[${i}] must be a finite number.`);
+    }
+    if (typeof raw.std[i] !== 'number' || !Number.isFinite(s) || s <= 0) {
+      throw new PolicyContractError('INVALID_MANIFEST', `${fieldName}.std[${i}] must be a finite number > 0.`);
+    }
+    mean.push(m);
+    std.push(s);
+  }
+  return { mean, std };
+}
+
+export function parsePreprocessConfig(raw: unknown): VideoEmbeddingPreprocessConfig {
+  if (!isPlainRecord(raw)) {
+    throw new PolicyContractError('INVALID_PREPROCESS_CONFIG', 'preprocess.json must be a JSON object.');
+  }
+  let width = raw.width ?? raw.target_width ?? raw.resize_width;
+  let height = raw.height ?? raw.target_height ?? raw.resize_height;
+  const sizeArr = raw.size ?? raw.input_size ?? raw.resize;
+  if ((width === undefined || height === undefined) && Array.isArray(sizeArr) && sizeArr.length >= 2) {
+    if (sizeArr.length === 2) {
+      height = height ?? sizeArr[0];
+      width = width ?? sizeArr[1];
+    } else if (sizeArr.length >= 3) {
+      height = height ?? sizeArr[sizeArr.length - 2];
+      width = width ?? sizeArr[sizeArr.length - 1];
+    }
+  }
+  if (!Number.isInteger(width) || Number(width) < 1 || !Number.isInteger(height) || Number(height) < 1) {
+    throw new PolicyContractError(
+      'INVALID_PREPROCESS_CONFIG',
+      `Invalid preprocess image dimensions (${String(width)}x${String(height)}).`
+    );
+  }
+
+  const rawMean = raw.mean ?? [0, 0, 0];
+  const rawStd = raw.std ?? [1, 1, 1];
+  if (!Array.isArray(rawMean) || rawMean.length !== 3 || !Array.isArray(rawStd) || rawStd.length !== 3) {
+    throw new PolicyContractError('INVALID_PREPROCESS_CONFIG', 'preprocess mean and std must have length 3.');
+  }
+  const mean: [number, number, number] = [Number(rawMean[0]), Number(rawMean[1]), Number(rawMean[2])];
+  const std: [number, number, number] = [Number(rawStd[0]), Number(rawStd[1]), Number(rawStd[2])];
+  for (let i = 0; i < 3; i++) {
+    if (!Number.isFinite(mean[i]) || !Number.isFinite(std[i]) || std[i] <= 0) {
+      throw new PolicyContractError(
+        'INVALID_PREPROCESS_CONFIG',
+        `preprocess mean/std[${i}] invalid (std must be finite and > 0).`
+      );
+    }
+  }
+
+  const scaleRaw = raw.scale ?? raw.rescale_factor ?? 1 / 255;
+  const scale = Number(scaleRaw);
+  if (typeof scaleRaw !== 'number' || !Number.isFinite(scale) || scale <= 0) {
+    throw new PolicyContractError('INVALID_PREPROCESS_CONFIG', `Invalid preprocess scale: ${String(scaleRaw)}.`);
+  }
+
+  const temporalRaw =
+    raw.temporal_frames !== undefined && raw.clip_len !== undefined
+      ? raw.temporal_frames === raw.clip_len
+        ? raw.temporal_frames
+        : (() => {
+            throw new PolicyContractError(
+              'INVALID_PREPROCESS_CONFIG',
+              `Conflicting temporal_frames (${String(raw.temporal_frames)}) and clip_len (${String(raw.clip_len)}).`
+            );
+          })()
+      : (raw.temporal_frames ?? raw.clip_len ?? 1);
+  if (typeof temporalRaw !== 'number' || !Number.isInteger(temporalRaw) || temporalRaw < 1) {
+    throw new PolicyContractError(
+      'INVALID_PREPROCESS_CONFIG',
+      `Invalid preprocess temporal_frames/clip_len: ${String(temporalRaw)}.`
+    );
+  }
+  const temporalFrames = temporalRaw;
+
+  const layoutRaw = String(raw.temporal_layout ?? raw.layout ?? (temporalFrames > 1 ? 'NTCHW' : 'NCHW'))
+    .trim()
+    .toUpperCase();
+  const validLayouts = new Set(['NCHW', 'NHWC', 'NTCHW', 'NCTHW', 'NTHWC']);
+  if (!validLayouts.has(layoutRaw)) {
+    throw new PolicyContractError('INVALID_PREPROCESS_CONFIG', `Unsupported preprocess layout: ${layoutRaw}.`);
+  }
+
+  const colorRaw = String(raw.color_order ?? raw.channel_order ?? 'RGB').trim().toUpperCase();
+  if (colorRaw !== 'RGB' && colorRaw !== 'BGR') {
+    throw new PolicyContractError('INVALID_PREPROCESS_CONFIG', `Unsupported preprocess color_order: ${colorRaw}.`);
+  }
+
+  const resizeCandidates = [raw.resize_mode, raw.resize_method, raw.interpolation]
+    .filter((v) => v !== undefined && v !== null)
+    .map((v) => String(v).trim().toLowerCase());
+  if (resizeCandidates.some((v) => v !== resizeCandidates[0])) {
+    throw new PolicyContractError(
+      'INVALID_PREPROCESS_CONFIG',
+      `Conflicting resize_mode/resize_method/interpolation values: ${resizeCandidates.join(', ')}.`
+    );
+  }
+  const resizeRaw = resizeCandidates[0] ?? 'bilinear';
+  if (resizeRaw !== 'bilinear' && resizeRaw !== 'nearest') {
+    throw new PolicyContractError('INVALID_PREPROCESS_CONFIG', `Unsupported preprocess resize_mode: ${resizeRaw}.`);
+  }
+
+  return {
+    width: Number(width),
+    height: Number(height),
+    mean,
+    std,
+    scale,
+    layout: layoutRaw as PreprocessLayout,
+    colorOrder: colorRaw,
+    resizeMode: resizeRaw,
+    temporalFrames,
+  };
+}
+
+export function preprocessFrameForEncoder(
+  frame: Uint8Array | Uint8ClampedArray,
+  srcWidth: number,
+  srcHeight: number,
+  config: VideoEmbeddingPreprocessConfig
+): Float32Array {
+  if (!Number.isInteger(srcWidth) || srcWidth < 1 || !Number.isInteger(srcHeight) || srcHeight < 1) {
+    throw new PolicyContractError('INVALID_CAMERA_FRAME', `Invalid source dimensions ${srcWidth}x${srcHeight}.`);
+  }
+  const pixelCount = srcWidth * srcHeight;
+  let channels = 0;
+  if (frame.length === pixelCount * 4) channels = 4;
+  else if (frame.length === pixelCount * 3) channels = 3;
+  else {
+    throw new PolicyContractError(
+      'INVALID_CAMERA_FRAME',
+      `Expected RGB (${pixelCount * 3}) or RGBA (${pixelCount * 4}) frame bytes, got ${frame.length}.`
+    );
+  }
+
+  const dstW = config.width;
+  const dstH = config.height;
+  const out = new Float32Array(3 * dstW * dstH);
+  const channelIndices: [number, number, number] = config.colorOrder === 'BGR' ? [2, 1, 0] : [0, 1, 2];
+  const isChannelLast = config.layout === 'NHWC' || config.layout === 'NTHWC';
+
+  if (config.resizeMode === 'nearest') {
+    for (let y = 0; y < dstH; y++) {
+      const sy = dstH === srcHeight ? y : Math.min(srcHeight - 1, Math.floor(((y + 0.5) * srcHeight) / dstH));
+      for (let x = 0; x < dstW; x++) {
+        const sx = dstW === srcWidth ? x : Math.min(srcWidth - 1, Math.floor(((x + 0.5) * srcWidth) / dstW));
+        const srcIdx = (sy * srcWidth + sx) * channels;
+        for (let c = 0; c < 3; c++) {
+          const pix = frame[srcIdx + channelIndices[c]];
+          const norm = (pix * config.scale - config.mean[c]) / config.std[c];
+          if (!isChannelLast) {
+            out[c * dstH * dstW + y * dstW + x] = norm;
+          } else {
+            out[(y * dstW + x) * 3 + c] = norm;
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  for (let y = 0; y < dstH; y++) {
+    const sy = dstH === srcHeight ? y : ((y + 0.5) * srcHeight) / dstH - 0.5;
+    const y0 = Math.max(0, Math.min(srcHeight - 1, Math.floor(sy)));
+    const y1 = Math.max(0, Math.min(srcHeight - 1, y0 + 1));
+    const fy = Math.max(0, Math.min(1, sy - y0));
+
+    for (let x = 0; x < dstW; x++) {
+      const sx = dstW === srcWidth ? x : ((x + 0.5) * srcWidth) / dstW - 0.5;
+      const x0 = Math.max(0, Math.min(srcWidth - 1, Math.floor(sx)));
+      const x1 = Math.max(0, Math.min(srcWidth - 1, x0 + 1));
+      const fx = Math.max(0, Math.min(1, sx - x0));
+
+      const i00 = (y0 * srcWidth + x0) * channels;
+      const i10 = (y0 * srcWidth + x1) * channels;
+      const i01 = (y1 * srcWidth + x0) * channels;
+      const i11 = (y1 * srcWidth + x1) * channels;
+
+      for (let c = 0; c < 3; c++) {
+        const srcC = channelIndices[c];
+        const v00 = frame[i00 + srcC];
+        const v10 = frame[i10 + srcC];
+        const v01 = frame[i01 + srcC];
+        const v11 = frame[i11 + srcC];
+        const top = v00 + (v10 - v00) * fx;
+        const bot = v01 + (v11 - v01) * fx;
+        const pix = top + (bot - top) * fy;
+        const norm = (pix * config.scale - config.mean[c]) / config.std[c];
+        if (!isChannelLast) {
+          out[c * dstH * dstW + y * dstW + x] = norm;
+        } else {
+          out[(y * dstW + x) * 3 + c] = norm;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+export function assembleTemporalClipTensor(
+  frames: ReadonlyArray<Float32Array>,
+  config: VideoEmbeddingPreprocessConfig
+): { data: Float32Array; shape: [number, number, number, number, number] } {
+  const tClip = config.temporalFrames;
+  const h = config.height;
+  const w = config.width;
+  const frameSize = 3 * h * w;
+  if (frames.length !== tClip) {
+    throw new PolicyContractError(
+      'INCOMPLETE_TEMPORAL_CLIP',
+      `Expected ${tClip} temporal frames, got ${frames.length}.`
+    );
+  }
+  const data = new Float32Array(tClip * frameSize);
+  if (config.layout === 'NCTHW') {
+    const planeSize = h * w;
+    for (let t = 0; t < tClip; t++) {
+      const f = frames[t];
+      if (f.length !== frameSize) {
+        throw new PolicyContractError('INVALID_CAMERA_FRAME', `Frame ${t} size ${f.length} !== ${frameSize}.`);
+      }
+      for (let c = 0; c < 3; c++) {
+        const srcOffset = c * planeSize;
+        const dstOffset = (c * tClip + t) * planeSize;
+        data.set(f.subarray(srcOffset, srcOffset + planeSize), dstOffset);
+      }
+    }
+    return { data, shape: [1, 3, tClip, h, w] };
+  }
+
+  for (let t = 0; t < tClip; t++) {
+    const f = frames[t];
+    if (f.length !== frameSize) {
+      throw new PolicyContractError('INVALID_CAMERA_FRAME', `Frame ${t} size ${f.length} !== ${frameSize}.`);
+    }
+    data.set(f, t * frameSize);
+  }
+  if (config.layout === 'NHWC' || config.layout === 'NTHWC') {
+    return { data, shape: [1, tClip, h, w, 3] };
+  }
+  return { data, shape: [1, tClip, 3, h, w] };
+}
+
+export function validateVideoEmbeddingManifest(manifest: unknown): ValidatedVideoEmbeddingManifest {
+  if (!isPlainRecord(manifest)) {
+    throw new PolicyContractError('INVALID_MANIFEST', 'Policy manifest must be a JSON object.');
+  }
+  assertWasmOnnxPolicySupported(manifest);
+
+  if (manifest.format !== 'rebot-onnx-policy/v1') {
+    throw new PolicyContractError(
+      'INVALID_MANIFEST',
+      `Expected policy manifest format 'rebot-onnx-policy/v1', got '${String(manifest.format)}'.`
+    );
+  }
+  if (manifest.action_space !== 'joint_positions') {
+    throw new PolicyContractError(
+      'UNSUPPORTED_ACTION_SPACE',
+      `video_embedding policy requires action_space === 'joint_positions', got '${String(manifest.action_space)}'.`
+    );
+  }
+  if (!isPlainRecord(manifest.vision)) {
+    throw new PolicyContractError('INVALID_MANIFEST', 'video_embedding manifest requires a vision object.');
+  }
+  const vision = manifest.vision;
+  if (vision.source !== 'video_embedding') {
+    throw new PolicyContractError(
+      'INVALID_MANIFEST',
+      `Expected vision.source === 'video_embedding', got '${String(vision.source)}'.`
+    );
+  }
+  if (vision.layout !== 'embedding_v1') {
+    throw new PolicyContractError(
+      'INVALID_MANIFEST',
+      `Expected vision.layout === 'embedding_v1', got '${String(vision.layout)}'.`
+    );
+  }
+
+  const rawEmbeddingDim = readExclusiveVisionField(vision.embedding_dim, manifest.embedding_dim, 'embedding_dim');
+  if (typeof rawEmbeddingDim !== 'number' || !Number.isInteger(rawEmbeddingDim) || rawEmbeddingDim < 1) {
+    throw new PolicyContractError(
+      'INVALID_MANIFEST',
+      `embedding_dim must be an integer >= 1 (got ${String(rawEmbeddingDim)}).`
+    );
+  }
+  const embeddingDim = rawEmbeddingDim;
+
+  const rawHistoryLen = readExclusiveVisionField(vision.history_len, manifest.history_len, 'history_len');
+  if (typeof rawHistoryLen !== 'number' || !Number.isInteger(rawHistoryLen) || rawHistoryLen < 1) {
+    throw new PolicyContractError(
+      'INVALID_MANIFEST',
+      `history_len must be an integer >= 1 (got ${String(rawHistoryLen)}).`
+    );
+  }
+  const historyLen = rawHistoryLen;
+
+  const rawMaxStaleness = readExclusiveVisionField(
+    vision.max_staleness_ms,
+    manifest.max_staleness_ms,
+    'max_staleness_ms'
+  );
+  if (
+    typeof rawMaxStaleness !== 'number' ||
+    !Number.isInteger(rawMaxStaleness) ||
+    rawMaxStaleness < 1 ||
+    rawMaxStaleness > MAX_EMBEDDING_STALENESS_MS
+  ) {
+    throw new PolicyContractError(
+      'INVALID_MANIFEST',
+      `max_staleness_ms must be an integer in 1..=${MAX_EMBEDDING_STALENESS_MS} (got ${String(rawMaxStaleness)}).`
+    );
+  }
+  const maxStalenessMs = rawMaxStaleness;
+
+  const rawFpsStaleness = readExclusiveVisionField(
+    vision.fps_staleness_budget_ms,
+    manifest.fps_staleness_budget_ms,
+    'fps_staleness_budget_ms'
+  );
+  let fpsStalenessBudgetMs: number | null = null;
+  if (rawFpsStaleness !== undefined && rawFpsStaleness !== null) {
+    if (typeof rawFpsStaleness !== 'number' || !Number.isInteger(rawFpsStaleness) || rawFpsStaleness < 1) {
+      throw new PolicyContractError(
+        'INVALID_MANIFEST',
+        `fps_staleness_budget_ms must be an integer >= 1 (got ${String(rawFpsStaleness)}).`
+      );
+    }
+    fpsStalenessBudgetMs = rawFpsStaleness;
+  }
+  const effectiveStalenessMs = Math.min(maxStalenessMs, fpsStalenessBudgetMs ?? maxStalenessMs);
+
+  const rawMaxWindowSpan = readExclusiveVisionField(
+    vision.max_window_span_ms,
+    manifest.max_window_span_ms,
+    'max_window_span_ms'
+  );
+  if (
+    typeof rawMaxWindowSpan !== 'number' ||
+    !Number.isInteger(rawMaxWindowSpan) ||
+    rawMaxWindowSpan < 1 ||
+    rawMaxWindowSpan > MAX_EMBEDDING_WINDOW_SPAN_MS
+  ) {
+    throw new PolicyContractError(
+      'INVALID_MANIFEST',
+      `max_window_span_ms must be an integer in 1..=${MAX_EMBEDDING_WINDOW_SPAN_MS} (got ${String(rawMaxWindowSpan)}).`
+    );
+  }
+  const maxWindowSpanMs = rawMaxWindowSpan;
+  if (historyLen > 1 && maxWindowSpanMs < maxStalenessMs) {
+    throw new PolicyContractError(
+      'INVALID_MANIFEST',
+      `history_len (${historyLen}) > 1 requires max_window_span_ms (${maxWindowSpanMs}) >= max_staleness_ms (${maxStalenessMs}).`
+    );
+  }
+
+  const encoderShaRaw = readExclusiveVisionField(
+    vision.encoder_artifact_sha256,
+    manifest.encoder_artifact_sha256,
+    'encoder_artifact_sha256'
+  );
+  if (typeof encoderShaRaw !== 'string' || !HEX_SHA256_RE.test(encoderShaRaw)) {
+    throw new PolicyContractError(
+      'INVALID_MANIFEST',
+      'encoder_artifact_sha256 must be a 64-character hex SHA-256 digest.'
+    );
+  }
+  const encoderArtifactSha256 = encoderShaRaw.toLowerCase();
+
+  const preprocessShaRaw = readExclusiveVisionField(
+    vision.preprocess_config_sha256,
+    manifest.preprocess_config_sha256,
+    'preprocess_config_sha256'
+  );
+  if (typeof preprocessShaRaw !== 'string' || !HEX_SHA256_RE.test(preprocessShaRaw)) {
+    throw new PolicyContractError(
+      'INVALID_MANIFEST',
+      'preprocess_config_sha256 must be a 64-character hex SHA-256 digest.'
+    );
+  }
+  const preprocessConfigSha256 = preprocessShaRaw.toLowerCase();
+
+  let shapeStateDim: number | undefined;
+  const stateShape = manifest.inputs?.state?.shape;
+  if (stateShape !== undefined) {
+    if (!Array.isArray(stateShape) || stateShape.length === 0) {
+      throw new PolicyContractError('INVALID_MANIFEST', 'inputs.state.shape must be a non-empty array.');
+    }
+    const lastDim = stateShape[stateShape.length - 1];
+    if (typeof lastDim !== 'number' || !Number.isInteger(lastDim) || lastDim < 1) {
+      throw new PolicyContractError('INVALID_MANIFEST', `Invalid inputs.state.shape last dim: ${String(lastDim)}.`);
+    }
+    shapeStateDim = lastDim;
+  }
+
+  let explicitStateDim: number | undefined;
+  if (manifest.state_dim !== undefined) {
+    if (typeof manifest.state_dim !== 'number' || !Number.isInteger(manifest.state_dim) || manifest.state_dim < 1) {
+      throw new PolicyContractError('INVALID_MANIFEST', `state_dim must be an integer >= 1 (got ${String(manifest.state_dim)}).`);
+    }
+    explicitStateDim = manifest.state_dim;
+  }
+
+  if (shapeStateDim !== undefined && explicitStateDim !== undefined && shapeStateDim !== explicitStateDim) {
+    throw new PolicyContractError(
+      'INVALID_MANIFEST',
+      `Conflicting state_dim (${explicitStateDim}) and inputs.state.shape (${shapeStateDim}).`
+    );
+  }
+  const stateDim = explicitStateDim ?? shapeStateDim ?? DEFAULT_POLICY_STATE_DIM;
+
+  let shapeActionDim: number | undefined;
+  const actionOutSpec = manifest.outputs?.joint_positions ?? manifest.outputs?.action;
+  if (isPlainRecord(actionOutSpec) && actionOutSpec.shape !== undefined) {
+    if (!Array.isArray(actionOutSpec.shape) || actionOutSpec.shape.length === 0) {
+      throw new PolicyContractError('INVALID_MANIFEST', 'outputs.joint_positions.shape must be a non-empty array.');
+    }
+    const lastDim = actionOutSpec.shape[actionOutSpec.shape.length - 1];
+    if (typeof lastDim !== 'number' || !Number.isInteger(lastDim) || lastDim < 1) {
+      throw new PolicyContractError('INVALID_MANIFEST', `Invalid output shape last dim: ${String(lastDim)}.`);
+    }
+    shapeActionDim = lastDim;
+  }
+  let explicitActionDim: number | undefined;
+  if (manifest.action_dim !== undefined) {
+    if (typeof manifest.action_dim !== 'number' || !Number.isInteger(manifest.action_dim) || manifest.action_dim < 1) {
+      throw new PolicyContractError('INVALID_MANIFEST', `action_dim must be an integer >= 1 (got ${String(manifest.action_dim)}).`);
+    }
+    explicitActionDim = manifest.action_dim;
+  }
+  if (shapeActionDim !== undefined && explicitActionDim !== undefined && shapeActionDim !== explicitActionDim) {
+    throw new PolicyContractError(
+      'INVALID_MANIFEST',
+      `Conflicting action_dim (${explicitActionDim}) and output shape (${shapeActionDim}).`
+    );
+  }
+  const actionDim = explicitActionDim ?? shapeActionDim ?? stateDim;
+
+  const totalInputWidth = stateDim + embeddingDim * historyLen;
+  if (totalInputWidth > MAX_POLICY_INPUT_WIDTH) {
+    throw new PolicyContractError(
+      'WIDTH_BUDGET_EXCEEDED',
+      `Policy input width ${totalInputWidth} (state_dim=${stateDim} + embedding_dim=${embeddingDim} * history_len=${historyLen}) exceeds WASM budget ${MAX_POLICY_INPUT_WIDTH}.`
+    );
+  }
+
+  const rawEmbeddingNorm = vision.embedding_norm !== undefined ? vision.embedding_norm : manifest.embedding_norm;
+  const embeddingNorm =
+    rawEmbeddingNorm !== undefined && rawEmbeddingNorm !== null
+      ? validateNormSpec(rawEmbeddingNorm, embeddingDim, 'embedding_norm')
+      : null;
+
+  const normObj = isPlainRecord(manifest.normalization) ? manifest.normalization : null;
+  let stateNorm: VectorNormSpec | null = null;
+  if (normObj && (normObj.state_mean !== undefined || normObj.state_std !== undefined)) {
+    stateNorm = validateNormSpec(
+      { mean: normObj.state_mean, std: normObj.state_std },
+      stateDim,
+      'normalization.state_mean/state_std'
+    );
+  } else if (normObj?.state !== undefined) {
+    stateNorm = validateNormSpec(normObj.state, stateDim, 'normalization.state');
+  } else if (manifest.inputs?.state?.mean !== undefined && manifest.inputs?.state?.std !== undefined) {
+    stateNorm = validateNormSpec(
+      { mean: manifest.inputs.state.mean, std: manifest.inputs.state.std },
+      stateDim,
+      'inputs.state'
+    );
+  }
+
+  let actionNorm: VectorNormSpec | null = null;
+  if (normObj && (normObj.action_mean !== undefined || normObj.action_std !== undefined)) {
+    actionNorm = validateNormSpec(
+      { mean: normObj.action_mean, std: normObj.action_std },
+      actionDim,
+      'normalization.action_mean/action_std'
+    );
+  } else if (normObj?.action !== undefined) {
+    actionNorm = validateNormSpec(normObj.action, actionDim, 'normalization.action');
+  }
+
+  const concatInputSpec = manifest.inputs?.observation ?? manifest.inputs?.features ?? manifest.inputs?.policy_input;
+  if (isPlainRecord(concatInputSpec) && Array.isArray(concatInputSpec.shape) && concatInputSpec.shape.length > 0) {
+    const declaredWidth = concatInputSpec.shape[concatInputSpec.shape.length - 1];
+    if (declaredWidth !== totalInputWidth) {
+      throw new PolicyContractError(
+        'INVALID_MANIFEST',
+        `Declared policy input width ${String(declaredWidth)} does not match state_dim + D * T (${totalInputWidth}).`
+      );
+    }
+  }
+
+  const encoderOnnxRel =
+    typeof vision.encoder_onnx_rel === 'string'
+      ? vision.encoder_onnx_rel
+      : typeof vision.encoder_file === 'string'
+        ? vision.encoder_file
+        : typeof manifest.encoder_onnx_rel === 'string'
+          ? manifest.encoder_onnx_rel
+          : null;
+
+  const preprocessConfigRel =
+    typeof vision.preprocess_config_rel === 'string'
+      ? vision.preprocess_config_rel
+      : typeof manifest.preprocess_config_rel === 'string'
+        ? manifest.preprocess_config_rel
+        : null;
+
+  return {
+    format: 'rebot-onnx-policy/v1',
+    name: typeof manifest.name === 'string' && manifest.name.trim() ? manifest.name.trim() : 'video_embedding_policy',
+    stateDim,
+    embeddingDim,
+    historyLen,
+    totalInputWidth,
+    maxStalenessMs,
+    fpsStalenessBudgetMs,
+    effectiveStalenessMs,
+    maxWindowSpanMs,
+    maxFutureLeadMs: MAX_FUTURE_FRAME_LEAD_MS,
+    encoderArtifactSha256,
+    preprocessConfigSha256,
+    stateNorm,
+    actionNorm,
+    embeddingNorm,
+    encoderOnnxRel,
+    encoderInputName: typeof vision.encoder_input_name === 'string' ? vision.encoder_input_name : null,
+    encoderOutputName: typeof vision.encoder_output_name === 'string' ? vision.encoder_output_name : null,
+    preprocessConfigRel,
+    preprocessConfig: null,
+    policyInputName:
+      typeof concatInputSpec?.name === 'string' ? concatInputSpec.name : null,
+    policyStateInputName:
+      typeof manifest.inputs?.state?.name === 'string' ? manifest.inputs.state.name : null,
+    policyEmbeddingInputName:
+      typeof manifest.inputs?.embedding?.name === 'string' ? manifest.inputs.embedding.name : null,
+    policyOutputName:
+      typeof manifest.outputs?.joint_positions?.name === 'string'
+        ? manifest.outputs.joint_positions.name
+        : typeof manifest.outputs?.action?.name === 'string'
+          ? manifest.outputs.action.name
+          : null,
+    actionDim,
+    actionSpace: 'joint_positions',
+    raw: manifest,
+  };
+}
+
+export class EmbeddingWindowBuffer {
+  public readonly embeddingDim: number;
+  public readonly historyLen: number;
+  public readonly maxStalenessMs: number;
+  public readonly fpsStalenessBudgetMs: number | null;
+  public readonly effectiveStalenessMs: number;
+  public readonly maxWindowSpanMs: number;
+  public readonly maxFutureLeadMs: number;
+  private entries: EmbeddingFrameEntry[] = [];
+  private lastFrameId: number | null = null;
+  private lastCapturedAtMs: number | null = null;
+
+  constructor(config: {
+    embeddingDim: number;
+    historyLen: number;
+    maxStalenessMs: number;
+    fpsStalenessBudgetMs?: number | null;
+    maxWindowSpanMs: number;
+    maxFutureLeadMs?: number;
+  }) {
+    if (!Number.isInteger(config.embeddingDim) || config.embeddingDim < 1) {
+      throw new PolicyContractError('INVALID_MANIFEST', `embeddingDim must be >= 1 (got ${config.embeddingDim}).`);
+    }
+    if (!Number.isInteger(config.historyLen) || config.historyLen < 1) {
+      throw new PolicyContractError('INVALID_MANIFEST', `historyLen must be >= 1 (got ${config.historyLen}).`);
+    }
+    if (
+      !Number.isInteger(config.maxStalenessMs) ||
+      config.maxStalenessMs < 1 ||
+      config.maxStalenessMs > MAX_EMBEDDING_STALENESS_MS
+    ) {
+      throw new PolicyContractError(
+        'INVALID_MANIFEST',
+        `maxStalenessMs must be in 1..=${MAX_EMBEDDING_STALENESS_MS} (got ${config.maxStalenessMs}).`
+      );
+    }
+    if (
+      !Number.isInteger(config.maxWindowSpanMs) ||
+      config.maxWindowSpanMs < 1 ||
+      config.maxWindowSpanMs > MAX_EMBEDDING_WINDOW_SPAN_MS
+    ) {
+      throw new PolicyContractError(
+        'INVALID_MANIFEST',
+        `maxWindowSpanMs must be in 1..=${MAX_EMBEDDING_WINDOW_SPAN_MS} (got ${config.maxWindowSpanMs}).`
+      );
+    }
+    if (config.historyLen > 1 && config.maxWindowSpanMs < config.maxStalenessMs) {
+      throw new PolicyContractError(
+        'INVALID_MANIFEST',
+        `historyLen (${config.historyLen}) > 1 requires maxWindowSpanMs (${config.maxWindowSpanMs}) >= maxStalenessMs (${config.maxStalenessMs}).`
+      );
+    }
+    this.embeddingDim = config.embeddingDim;
+    this.historyLen = config.historyLen;
+    this.maxStalenessMs = config.maxStalenessMs;
+    this.fpsStalenessBudgetMs =
+      typeof config.fpsStalenessBudgetMs === 'number' && Number.isInteger(config.fpsStalenessBudgetMs)
+        ? config.fpsStalenessBudgetMs
+        : null;
+    this.effectiveStalenessMs = Math.min(
+      this.maxStalenessMs,
+      this.fpsStalenessBudgetMs ?? this.maxStalenessMs
+    );
+    this.maxWindowSpanMs = config.maxWindowSpanMs;
+    this.maxFutureLeadMs = config.maxFutureLeadMs ?? MAX_FUTURE_FRAME_LEAD_MS;
+  }
+
+  public clear(): void {
+    this.entries = [];
+    this.lastFrameId = null;
+    this.lastCapturedAtMs = null;
+  }
+
+  public size(): number {
+    return this.entries.length;
+  }
+
+  public isReady(): boolean {
+    return this.entries.length === this.historyLen;
+  }
+
+  public push(input: EmbeddingFrameInput, overrideNowMs?: number): EmbeddingFrameEntry {
+    const nowMs = overrideNowMs ?? input.nowMs ?? performance.now();
+    if (typeof nowMs !== 'number' || !Number.isFinite(nowMs)) {
+      throw new PolicyContractError('INVALID_TIMESTAMP', `nowMs must be finite (got ${String(nowMs)}).`);
+    }
+    if (typeof input.frameId !== 'number' || !Number.isInteger(input.frameId) || input.frameId < 0) {
+      throw new PolicyContractError(
+        'INVALID_FRAME_ID',
+        `frameId must be a non-negative integer (got ${String(input.frameId)}).`
+      );
+    }
+    if (typeof input.capturedAtMs !== 'number' || !Number.isFinite(input.capturedAtMs)) {
+      throw new PolicyContractError(
+        'INVALID_TIMESTAMP',
+        `capturedAtMs must be finite (got ${String(input.capturedAtMs)}).`
+      );
+    }
+    if (this.lastFrameId !== null && input.frameId <= this.lastFrameId) {
+      throw new PolicyContractError(
+        'NON_MONOTONIC_FRAME_ID',
+        `frameId ${input.frameId} must be strictly greater than last frameId ${this.lastFrameId}.`
+      );
+    }
+    if (this.lastCapturedAtMs !== null && input.capturedAtMs < this.lastCapturedAtMs) {
+      throw new PolicyContractError(
+        'NON_MONOTONIC_TIMESTAMP',
+        `capturedAtMs ${input.capturedAtMs} preceded previous capturedAtMs ${this.lastCapturedAtMs}.`
+      );
+    }
+    if (input.capturedAtMs > nowMs + this.maxFutureLeadMs) {
+      throw new PolicyContractError(
+        'FUTURE_FRAME_REJECTED',
+        `capturedAtMs ${input.capturedAtMs} exceeds now + ${this.maxFutureLeadMs}ms (${nowMs + this.maxFutureLeadMs}).`
+      );
+    }
+    if (nowMs - input.capturedAtMs > this.effectiveStalenessMs) {
+      throw new PolicyContractError(
+        'STALE_EMBEDDING',
+        `Frame age ${nowMs - input.capturedAtMs}ms exceeds staleness budget (${this.effectiveStalenessMs}ms).`
+      );
+    }
+
+    const rawEmb = input.embedding;
+    if (!rawEmb || typeof rawEmb.length !== 'number' || rawEmb.length !== this.embeddingDim) {
+      throw new PolicyContractError(
+        'INVALID_EMBEDDING_DIM',
+        `Expected embedding length ${this.embeddingDim}, got ${rawEmb?.length ?? 'null'}.`
+      );
+    }
+    const copy = new Float32Array(this.embeddingDim);
+    for (let i = 0; i < this.embeddingDim; i++) {
+      const val = Number(rawEmb[i]);
+      if (!Number.isFinite(val)) {
+        throw new PolicyContractError(
+          'NON_FINITE_EMBEDDING',
+          `Embedding element [${i}] is non-finite (${String(rawEmb[i])}).`
+        );
+      }
+      copy[i] = val;
+      if (!Number.isFinite(copy[i])) {
+        throw new PolicyContractError(
+          'NON_FINITE_EMBEDDING',
+          `Embedding element [${i}] overflowed float32 (${String(rawEmb[i])}).`
+        );
+      }
+    }
+
+    // P13: Evict expired retained frames older than (nowMs - maxWindowSpanMs) before checking span
+    const cutoffMs = nowMs - this.maxWindowSpanMs;
+    let firstValidIdx = 0;
+    while (firstValidIdx < this.entries.length && this.entries[firstValidIdx].capturedAtMs < cutoffMs) {
+      firstValidIdx++;
+    }
+    const retainedCount = this.entries.length - firstValidIdx;
+    const evictForCapacity = Math.max(0, retainedCount - this.historyLen + 1);
+    const totalSkip = firstValidIdx + evictForCapacity;
+
+    const oldestRemainingCapturedAt =
+      totalSkip < this.entries.length ? this.entries[totalSkip].capturedAtMs : input.capturedAtMs;
+    const candidateSpanMs = input.capturedAtMs - oldestRemainingCapturedAt;
+    if (candidateSpanMs > this.maxWindowSpanMs) {
+      throw new PolicyContractError(
+        'WINDOW_SPAN_EXCEEDED',
+        `Candidate window span ${candidateSpanMs}ms exceeds max_window_span_ms (${this.maxWindowSpanMs}ms).`
+      );
+    }
+
+    // Commit atomically only after all validations succeed
+    if (totalSkip > 0) {
+      this.entries.splice(0, totalSkip);
+    }
+    const entry: EmbeddingFrameEntry = {
+      frameId: input.frameId,
+      capturedAtMs: input.capturedAtMs,
+      embedding: copy,
+    };
+    this.entries.push(entry);
+    this.lastFrameId = input.frameId;
+    this.lastCapturedAtMs = input.capturedAtMs;
+
+    return {
+      frameId: entry.frameId,
+      capturedAtMs: entry.capturedAtMs,
+      embedding: new Float32Array(entry.embedding),
+    };
+  }
+
+  public getWindow(nowMs?: number): EmbeddingFrameEntry[] {
+    if (this.entries.length === 0) {
+      throw new PolicyContractError('BUFFER_EMPTY', 'Embedding window buffer is empty.');
+    }
+    if (this.entries.length < this.historyLen) {
+      throw new PolicyContractError(
+        'INCOMPLETE_WINDOW',
+        `Embedding window has ${this.entries.length}/${this.historyLen} frames.`
+      );
+    }
+    const oldest = this.entries[0];
+    const newest = this.entries[this.entries.length - 1];
+    const spanMs = newest.capturedAtMs - oldest.capturedAtMs;
+    if (spanMs > this.maxWindowSpanMs) {
+      throw new PolicyContractError(
+        'WINDOW_SPAN_EXCEEDED',
+        `Window span ${spanMs}ms exceeds max_window_span_ms (${this.maxWindowSpanMs}ms).`
+      );
+    }
+    if (nowMs !== undefined) {
+      if (typeof nowMs !== 'number' || !Number.isFinite(nowMs)) {
+        throw new PolicyContractError('INVALID_TIMESTAMP', `nowMs must be finite (got ${String(nowMs)}).`);
+      }
+      if (newest.capturedAtMs > nowMs + this.maxFutureLeadMs) {
+        throw new PolicyContractError(
+          'FUTURE_FRAME_REJECTED',
+          `Newest frame ${newest.capturedAtMs} exceeds now + ${this.maxFutureLeadMs}ms.`
+        );
+      }
+      if (nowMs - newest.capturedAtMs > this.effectiveStalenessMs) {
+        throw new PolicyContractError(
+          'STALE_EMBEDDING',
+          `Newest frame age ${nowMs - newest.capturedAtMs}ms exceeds staleness budget (${this.effectiveStalenessMs}ms).`
+        );
+      }
+      if (nowMs - oldest.capturedAtMs > this.maxWindowSpanMs) {
+        throw new PolicyContractError(
+          'WINDOW_SPAN_EXCEEDED',
+          `Oldest frame age ${nowMs - oldest.capturedAtMs}ms exceeds max_window_span_ms (${this.maxWindowSpanMs}ms).`
+        );
+      }
+    }
+    return this.entries.map((e) => ({
+      frameId: e.frameId,
+      capturedAtMs: e.capturedAtMs,
+      embedding: new Float32Array(e.embedding),
+    }));
+  }
+
+  public snapshot(): EmbeddingBufferSnapshot {
+    return {
+      size: this.entries.length,
+      capacity: this.historyLen,
+      lastFrameId: this.lastFrameId,
+      lastCapturedAtMs: this.lastCapturedAtMs,
+      entries: this.entries.map((e) => ({
+        frameId: e.frameId,
+        capturedAtMs: e.capturedAtMs,
+        embedding: Array.from(e.embedding),
+      })),
+    };
+  }
+}
+
+export function denormalizePolicyAction(
+  rawAction: Float32Array | readonly number[],
+  manifest: ValidatedVideoEmbeddingManifest
+): Float32Array {
+  if (!rawAction || rawAction.length !== manifest.actionDim) {
+    throw new PolicyContractError(
+      'INVALID_ACTION_DIM',
+      `Expected policy action length ${manifest.actionDim}, got ${rawAction?.length ?? 'null'}.`
+    );
+  }
+  const out = new Float32Array(manifest.actionDim);
+  const { actionNorm } = manifest;
+  for (let i = 0; i < manifest.actionDim; i++) {
+    const raw = Number(rawAction[i]);
+    if (!Number.isFinite(raw)) {
+      throw new PolicyContractError(
+        'NON_FINITE_POLICY_OUTPUT',
+        `policy.onnx output[${i}] is non-finite (${String(rawAction[i])}).`
+      );
+    }
+    const val = actionNorm ? raw * actionNorm.std[i] + actionNorm.mean[i] : raw;
+    out[i] = val;
+    if (!Number.isFinite(out[i])) {
+      throw new PolicyContractError(
+        'NON_FINITE_POLICY_OUTPUT',
+        `Denormalized policy.onnx output[${i}] is non-finite.`
+      );
+    }
+  }
+  return out;
+}
+
+export function assemblePolicyInputWithEmbedding(params: {
+  state: Float32Array | readonly number[];
+  window: EmbeddingWindowBuffer | ReadonlyArray<Float32Array | readonly number[]>;
+  manifest: ValidatedVideoEmbeddingManifest;
+  nowMs?: number;
+}): Float32Array {
+  const { state, window, manifest, nowMs } = params;
+  const { stateDim, embeddingDim, historyLen, totalInputWidth, stateNorm, embeddingNorm } = manifest;
+
+  if (!state || state.length !== stateDim) {
+    throw new PolicyContractError(
+      'INVALID_STATE_DIM',
+      `Expected state length ${stateDim}, got ${state?.length ?? 'null'}.`
+    );
+  }
+  if (totalInputWidth > MAX_POLICY_INPUT_WIDTH) {
+    throw new PolicyContractError(
+      'WIDTH_BUDGET_EXCEEDED',
+      `Policy input width ${totalInputWidth} exceeds ${MAX_POLICY_INPUT_WIDTH}.`
+    );
+  }
+
+  let frames: Array<Float32Array | readonly number[]>;
+  if (window instanceof EmbeddingWindowBuffer) {
+    frames = window.getWindow(nowMs).map((e) => e.embedding);
+  } else {
+    if (!Array.isArray(window) || window.length !== historyLen) {
+      throw new PolicyContractError(
+        'INCOMPLETE_WINDOW',
+        `Expected ${historyLen} embedding frames, got ${Array.isArray(window) ? window.length : 'invalid'}.`
+      );
+    }
+    frames = window as Array<Float32Array | readonly number[]>;
+  }
+
+  const out = new Float32Array(totalInputWidth);
+  for (let i = 0; i < stateDim; i++) {
+    const raw = Number(state[i]);
+    if (!Number.isFinite(raw)) {
+      throw new PolicyContractError('NON_FINITE_STATE', `State element [${i}] is non-finite (${String(state[i])}).`);
+    }
+    const val = stateNorm ? (raw - stateNorm.mean[i]) / stateNorm.std[i] : raw;
+    out[i] = val;
+    if (!Number.isFinite(out[i])) {
+      throw new PolicyContractError('NON_FINITE_STATE', `Normalized state element [${i}] is non-finite.`);
+    }
+  }
+
+  for (let t = 0; t < historyLen; t++) {
+    const emb = frames[t];
+    if (!emb || emb.length !== embeddingDim) {
+      throw new PolicyContractError(
+        'INVALID_EMBEDDING_DIM',
+        `Frame ${t} embedding length ${emb?.length ?? 'null'} !== ${embeddingDim}.`
+      );
+    }
+    const base = stateDim + t * embeddingDim;
+    for (let d = 0; d < embeddingDim; d++) {
+      const raw = Number(emb[d]);
+      if (!Number.isFinite(raw)) {
+        throw new PolicyContractError(
+          'NON_FINITE_EMBEDDING',
+          `Frame ${t} embedding[${d}] is non-finite (${String(emb[d])}).`
+        );
+      }
+      const val = embeddingNorm ? (raw - embeddingNorm.mean[d]) / embeddingNorm.std[d] : raw;
+      out[base + d] = val;
+      if (!Number.isFinite(out[base + d])) {
+        throw new PolicyContractError(
+          'NON_FINITE_EMBEDDING',
+          `Normalized frame ${t} embedding[${d}] is non-finite.`
+        );
+      }
+    }
+  }
+
+  return out;
+}
+
 export class PhysicsEngineWorker {
   private baseUrl = './';
   private mujoco: any = null;
@@ -103,7 +1217,15 @@ export class PhysicsEngineWorker {
   private armdCore: ArmdCoreWasm | null = null;
   private ortPromise: Promise<any> | null = null;
   private policySession: any = null;
+  private encoderSession: any = null;
   private policyModelKey: string | null = null;
+  private validatedVideoEmbeddingManifest: ValidatedVideoEmbeddingManifest | null = null;
+  private embeddingBuffer: EmbeddingWindowBuffer | null = null;
+  private preprocessConfig: VideoEmbeddingPreprocessConfig | null = null;
+  private pendingPreprocessRaw: Uint8Array | string | null = null;
+  private verifiedPreprocessSha256: string | null = null;
+  private temporalClipBuffer: Float32Array[] = [];
+  private nextCameraFrameId = 1;
   private lastSeed = 42;
   private lastResetSeed = 42;
   private rawSceneWorldXml: string | null = null;
@@ -697,6 +1819,54 @@ export class PhysicsEngineWorker {
   }
 
   public async loadBundle(bundle: BundleFile, seed = 42): Promise<void> {
+    assertWasmOnnxPolicySupported(bundle);
+
+    const policyManifest = bundle.policy_manifest;
+    const isVideoEmbeddingPolicy = Boolean(
+      isPlainRecord(policyManifest) &&
+        isPlainRecord(policyManifest.vision) &&
+        (policyManifest.vision.source === 'video_embedding' || policyManifest.vision.layout === 'embedding_v1')
+    );
+    const candidateVideoEmbedding = isVideoEmbeddingPolicy
+      ? validateVideoEmbeddingManifest(policyManifest)
+      : null;
+    const bundleAny = bundle as any;
+    const candidatePreprocessRaw: Uint8Array | string | null =
+      bundleAny.preprocess_config_bytes instanceof Uint8Array
+        ? bundleAny.preprocess_config_bytes
+        : typeof bundleAny.preprocess_config_json === 'string'
+          ? bundleAny.preprocess_config_json
+          : null;
+    if (
+      candidateVideoEmbedding &&
+      (bundleAny.preprocess_config !== undefined ||
+        policyManifest?.vision?.preprocess_config !== undefined ||
+        policyManifest?.preprocess_config !== undefined) &&
+      !candidatePreprocessRaw
+    ) {
+      throw new PolicyContractError(
+        'PREPROCESS_CONFIG_UNVERIFIED',
+        'Unhashed inline preprocess_config override is rejected; provide preprocess_config_rel or verified preprocess_config_bytes/json matching preprocess_config_sha256.'
+      );
+    }
+    let candidatePreprocessConfig: VideoEmbeddingPreprocessConfig | null = null;
+    let candidatePreprocessSha: string | null = null;
+    if (candidateVideoEmbedding && candidatePreprocessRaw !== null) {
+      const rawBytes =
+        typeof candidatePreprocessRaw === 'string'
+          ? new TextEncoder().encode(candidatePreprocessRaw)
+          : candidatePreprocessRaw;
+      const actualSha = await this.computeSha256Hex(rawBytes);
+      if (actualSha !== candidateVideoEmbedding.preprocessConfigSha256) {
+        throw new PolicyContractError(
+          'ARTIFACT_SHA256_MISMATCH',
+          `preprocess.json SHA-256 mismatch (expected ${candidateVideoEmbedding.preprocessConfigSha256}, got ${actualSha}).`
+        );
+      }
+      candidatePreprocessConfig = parsePreprocessConfig(JSON.parse(dec.decode(rawBytes)));
+      candidatePreprocessSha = actualSha;
+    }
+
     const sm = bundle.scene_manifest || {};
     const tm = bundle.tool_manifest || {};
     const rawKeepoutBoxes = Array.isArray(sm.keepout_boxes) ? sm.keepout_boxes : [];
@@ -708,7 +1878,7 @@ export class PhysicsEngineWorker {
     const candidateBaseKeepouts = this.cloneKeepoutBoxes(rawKeepoutBoxes);
     const candidateTemplatePatchedKeepouts = this.cloneKeepoutBoxes(rawKeepoutBoxes);
     const candidateTemplateId = this.resolveActiveTemplateId(bundle, null);
-    const newPolicyKey = `${bundle.bundle_id}:${bundle.model_onnx_rel ?? ''}:${bundle.mjcf_xml?.length ?? 0}:${JSON.stringify(bundle.policy_manifest ?? null)}`;
+    const newPolicyKey = `${bundle.bundle_id}:${bundle.model_onnx_rel ?? ''}:${candidateVideoEmbedding?.encoderOnnxRel ?? ''}:${bundle.mjcf_xml?.length ?? 0}:${JSON.stringify(bundle.policy_manifest ?? null)}`;
 
     const candidateInputChannels = new Set<string>();
     for (const ioItem of [...(sm.io || []), ...(tm.io || [])]) {
@@ -794,12 +1964,21 @@ export class PhysicsEngineWorker {
       }
     }
 
-    // Release previous policy session ONLY after candidate scene & keepouts succeed
+    // Release previous policy & encoder sessions ONLY after candidate scene & keepouts succeed
     if (this.policySession && (this.policyModelKey !== newPolicyKey || !bundle.model_onnx_rel)) {
       try {
         await this.policySession.release?.();
       } catch (_) {}
       this.policySession = null;
+    }
+    if (
+      this.encoderSession &&
+      (this.policyModelKey !== newPolicyKey || !candidateVideoEmbedding?.encoderOnnxRel)
+    ) {
+      try {
+        await this.encoderSession.release?.();
+      } catch (_) {}
+      this.encoderSession = null;
     }
 
     // Dispose old MuJoCo model/data handles ONLY after all candidate checks succeed
@@ -823,6 +2002,13 @@ export class PhysicsEngineWorker {
     this.activeJitterOffset = [0, 0];
     this.baseBodyPositions.clear();
     this.policyModelKey = newPolicyKey;
+    this.validatedVideoEmbeddingManifest = candidateVideoEmbedding;
+    this.embeddingBuffer = candidateVideoEmbedding ? new EmbeddingWindowBuffer(candidateVideoEmbedding) : null;
+    this.preprocessConfig = candidatePreprocessConfig;
+    this.pendingPreprocessRaw = candidatePreprocessRaw;
+    this.verifiedPreprocessSha256 = candidatePreprocessSha;
+    this.temporalClipBuffer = [];
+    this.nextCameraFrameId = 1;
     this.inputChannels = candidateInputChannels;
     this.baseKeepouts = candidateBaseKeepouts;
     this.templatePatchedKeepouts = candidateTemplatePatchedKeepouts;
@@ -879,6 +2065,9 @@ export class PhysicsEngineWorker {
 
     this.simGeneration++;
     this.activeRunAborted = true;
+    this.embeddingBuffer?.clear();
+    this.temporalClipBuffer = [];
+    this.nextCameraFrameId = 1;
 
     // Reset all velocities, accelerations, and simulation internal states
     if (typeof this.mujoco.mj_resetData === 'function') {
@@ -2197,6 +3386,76 @@ export class PhysicsEngineWorker {
               return this.finalizeResult(result, startSimTime, startTimeMs, programId);
             }
           }
+        } else if (this.validatedVideoEmbeddingManifest && this.embeddingBuffer) {
+          // Mode 3b: video_embedding closed-loop joint-space policy execution
+          this.io.recamera_scan = true;
+          this.io.servo_tracking = true;
+          if (onProgress) onProgress(this.getSnapshot());
+
+          const manifest = this.validatedVideoEmbeddingManifest;
+          const hasLocalEncoder = Boolean(this.encoderSession || manifest.encoderOnnxRel);
+          const temporalFrames = this.preprocessConfig?.temporalFrames ?? 1;
+          // P-R2-5: Warmup budget >= max(historyLen, temporalFrames) + 2
+          const maxSteps = Math.max(
+            Math.max(manifest.historyLen, temporalFrames) + 2,
+            manifest.historyLen + temporalFrames + 2
+          );
+
+          let executedJointStep = false;
+          for (let stepIdx = 0; stepIdx < maxSteps; stepIdx++) {
+            let framePayload: { frame: Uint8Array; width: number; height: number } | undefined;
+            if (!hasLocalEncoder && this.embeddingBuffer.isReady()) {
+              // P-R2-4: Skip requestCameraFrameWithMeta when injected embedding window is ready and no local encoder exists
+              framePayload = undefined;
+            } else if (hasLocalEncoder) {
+              // P-R2-7 & P-R2-8: Always capture fresh frame when local encoder exists; fail with CAMERA_FRAME_TIMEOUT on timeout/null
+              const camRes = await this.requestCameraFrameWithMeta();
+              if (!camRes) {
+                this.io.recamera_scan = false;
+                this.io.servo_tracking = false;
+                result.code = 'TIMEOUT';
+                result.message = 'CAMERA_FRAME_TIMEOUT: Timed out waiting for camera frame for video_embedding encoder.';
+                return this.finalizeResult(result, startSimTime, startTimeMs, programId);
+              }
+              framePayload = camRes;
+            }
+
+            const stepRes = await this.runVideoEmbeddingPolicyStep({
+              ...(framePayload ?? {}),
+              applyJointAction: true,
+            });
+            if (stepRes.status === 'warming_up') {
+              if (onProgress) onProgress(this.getSnapshot());
+              if (!fastForward) await new Promise((r) => setTimeout(r, 10));
+              continue;
+            }
+            executedJointStep = true;
+            if (onProgress) onProgress(this.getSnapshot());
+            if (!fastForward) await new Promise((r) => setTimeout(r, 10));
+          }
+          this.io.recamera_scan = false;
+          this.io.servo_tracking = false;
+          if (!executedJointStep) {
+            result.code = 'NOT_HOLDING';
+            result.message = 'video_embedding policy remained in warming_up without completing a joint step.';
+            return this.finalizeResult(result, startSimTime, startTimeMs, programId);
+          }
+
+          result.stagesCompleted.policy_joint_step = true;
+          // P-R2-9: Evaluate actual task/goal completion rather than marking task_completed solely on joint execution
+          let goalReached = Boolean(this.io.task_completed);
+          if (pcbObj && this.data) {
+            const px = this.data.xpos[pcbObj.bid * 3];
+            const py = this.data.xpos[pcbObj.bid * 3 + 1];
+            goalReached = Math.hypot(px - 0.23, py - 0.15) <= 0.065;
+          }
+          result.stagesCompleted.task_completed = goalReached;
+          result.success = goalReached;
+          if (!goalReached) {
+            result.code = 'NOT_HOLDING';
+            result.message = 'video_embedding joint-space policy steps executed, but task goal was not completed.';
+          }
+          return this.finalizeResult(result, startSimTime, startTimeMs, programId);
         } else {
           // Mode 3: Closed-loop visual policy servoing via real camera / model.onnx
           this.io.recamera_scan = true;
@@ -4847,7 +6106,30 @@ export class PhysicsEngineWorker {
     return computePreviewGhostTrajectory(levelId, config);
   }
 
-  private requestCameraFrameFromMain(): Promise<Uint8Array | null> {
+  private inferRgbaDimensions(frame: Uint8Array, explicitW?: number, explicitH?: number): { width: number; height: number } {
+    if (
+      typeof explicitW === 'number' &&
+      Number.isInteger(explicitW) &&
+      explicitW >= 1 &&
+      typeof explicitH === 'number' &&
+      Number.isInteger(explicitH) &&
+      explicitH >= 1
+    ) {
+      return { width: explicitW, height: explicitH };
+    }
+    if (frame.length >= 4 && frame.length % 4 === 0) {
+      const side = Math.round(Math.sqrt(frame.length / 4));
+      if (side >= 1 && side * side * 4 === frame.length) {
+        return { width: side, height: side };
+      }
+    }
+    throw new PolicyContractError(
+      'INVALID_CAMERA_FRAME',
+      `Camera frame byte length ${frame.length} requires explicit source width and height.`
+    );
+  }
+
+  private requestCameraFrameWithMeta(): Promise<{ frame: Uint8Array; width: number; height: number } | null> {
     return new Promise((resolve) => {
       if (typeof self === 'undefined' || typeof (self as any).postMessage !== 'function') {
         resolve(null);
@@ -4857,7 +6139,17 @@ export class PhysicsEngineWorker {
       const handler = (e: MessageEvent) => {
         if (e.data?.type === 'cameraFrame' && e.data?.requestId === requestId) {
           self.removeEventListener('message', handler);
-          resolve(e.data.frame || null);
+          const frame = e.data.frame || null;
+          if (!frame) {
+            resolve(null);
+            return;
+          }
+          try {
+            const dims = this.inferRgbaDimensions(frame, e.data.width, e.data.height);
+            resolve({ frame, width: dims.width, height: dims.height });
+          } catch (_) {
+            resolve(null);
+          }
         }
       };
       self.addEventListener('message', handler);
@@ -4869,12 +6161,465 @@ export class PhysicsEngineWorker {
     });
   }
 
+  private async requestCameraFrameFromMain(): Promise<Uint8Array | null> {
+    const res = await this.requestCameraFrameWithMeta();
+    return res ? res.frame : null;
+  }
+
+  public configureVideoEmbeddingPolicy(
+    manifest: unknown,
+    preprocessRaw?: unknown
+  ): ValidatedVideoEmbeddingManifest {
+    const validated = validateVideoEmbeddingManifest(manifest);
+    const manifestAny = manifest as Record<string, any>;
+    const hasUnhashedInline =
+      manifestAny?.vision?.preprocess_config !== undefined ||
+      manifestAny?.preprocess_config !== undefined;
+
+    let pendingPreprocessRaw: Uint8Array | string | null = null;
+    let parsedPreprocess: VideoEmbeddingPreprocessConfig | null = null;
+    if (preprocessRaw !== undefined && preprocessRaw !== null) {
+      if (preprocessRaw instanceof Uint8Array || typeof preprocessRaw === 'string') {
+        pendingPreprocessRaw = preprocessRaw;
+        const jsonStr = typeof preprocessRaw === 'string' ? preprocessRaw : dec.decode(preprocessRaw);
+        parsedPreprocess = parsePreprocessConfig(JSON.parse(jsonStr));
+      } else {
+        throw new PolicyContractError(
+          'PREPROCESS_CONFIG_UNVERIFIED',
+          'Unhashed inline preprocess_config object is forbidden; pass raw JSON string or Uint8Array matching preprocess_config_sha256.'
+        );
+      }
+    } else if (hasUnhashedInline) {
+      throw new PolicyContractError(
+        'PREPROCESS_CONFIG_UNVERIFIED',
+        'Unhashed inline preprocess_config in manifest is forbidden; pass verified bytes matching preprocess_config_sha256.'
+      );
+    }
+
+    this.validatedVideoEmbeddingManifest = validated;
+    this.embeddingBuffer = new EmbeddingWindowBuffer(validated);
+    this.preprocessConfig = parsedPreprocess;
+    this.pendingPreprocessRaw = pendingPreprocessRaw;
+    this.verifiedPreprocessSha256 = null;
+    this.temporalClipBuffer = [];
+    this.nextCameraFrameId = 1;
+    return validated;
+  }
+
+  public getEmbeddingBuffer(): EmbeddingWindowBuffer | null {
+    return this.embeddingBuffer;
+  }
+
+  public getValidatedVideoEmbeddingManifest(): ValidatedVideoEmbeddingManifest | null {
+    return this.validatedVideoEmbeddingManifest;
+  }
+
+  public getNextCameraFrameId(): number {
+    return this.nextCameraFrameId;
+  }
+
+  public injectEmbedding(input: EmbeddingFrameInput): EmbeddingBufferSnapshot {
+    if (!this.embeddingBuffer || !this.validatedVideoEmbeddingManifest) {
+      throw new PolicyContractError(
+        'POLICY_NOT_CONFIGURED',
+        'Cannot inject embedding before a video_embedding policy manifest is configured.'
+      );
+    }
+    this.embeddingBuffer.push(input);
+    this.nextCameraFrameId = Math.max(this.nextCameraFrameId, input.frameId + 1);
+    return this.embeddingBuffer.snapshot();
+  }
+
+  private async computeSha256Hex(bytes: Uint8Array): Promise<string> {
+    if (typeof globalThis.crypto?.subtle?.digest === 'function') {
+      const exact = new Uint8Array(bytes);
+      const digest = await globalThis.crypto.subtle.digest('SHA-256', exact);
+      return Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    }
+    if (typeof process !== 'undefined' && process.versions?.node) {
+      const cryptoMod = 'node:crypto';
+      const nodeCrypto = await import(/* @vite-ignore */ cryptoMod);
+      return nodeCrypto.createHash('sha256').update(bytes).digest('hex');
+    }
+    throw new PolicyContractError('SHA256_UNAVAILABLE', 'No SHA-256 implementation available in worker.');
+  }
+
+  private async loadArtifactBytes(relPath: string, fallbackCandidates: string[] = []): Promise<Uint8Array> {
+    assertWasmOnnxPolicySupported(relPath);
+    if (typeof process !== 'undefined' && process.versions?.node) {
+      try {
+        const pathMod = 'node:path';
+        const fsMod = 'node:fs';
+        const path = await import(/* @vite-ignore */ pathMod);
+        const fs = await import(/* @vite-ignore */ fsMod);
+        const candidates = [
+          ...fallbackCandidates,
+          path.resolve(process.cwd(), 'public', relPath.replace(/^\/+/, '')),
+          path.resolve(process.cwd(), relPath.replace(/^\/+/, '')),
+        ];
+        for (const c of candidates) {
+          if (fs.existsSync(c)) {
+            return fs.readFileSync(c);
+          }
+        }
+      } catch (_) {}
+    }
+
+    let resolvedPath = relPath;
+    try {
+      if (this.currentBundle?.bundle_url && !this.currentBundle.bundle_url.startsWith('/')) {
+        resolvedPath = new URL(relPath, this.currentBundle.bundle_url).href;
+      }
+    } catch (_) {}
+    return this.loadBytes(resolvedPath);
+  }
+
+  private async loadOnnxSessionFromRelPath(
+    relPath: string,
+    expectedSha256?: string,
+    fallbackCandidates: string[] = []
+  ): Promise<any> {
+    assertWasmOnnxPolicySupported(relPath);
+    const ort = await this.ensureOrt();
+    const bytes = await this.loadArtifactBytes(relPath, fallbackCandidates);
+    const exactBytes = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (expectedSha256) {
+      const actualSha = await this.computeSha256Hex(exactBytes);
+      if (actualSha !== expectedSha256.toLowerCase()) {
+        throw new PolicyContractError(
+          'ARTIFACT_SHA256_MISMATCH',
+          `Artifact '${relPath}' SHA-256 mismatch (expected ${expectedSha256}, got ${actualSha}).`
+        );
+      }
+    }
+    return ort.InferenceSession.create(exactBytes, {
+      executionProviders: ['wasm'],
+    });
+  }
+
+  private async ensureVerifiedPreprocessConfig(
+    manifest: ValidatedVideoEmbeddingManifest
+  ): Promise<VideoEmbeddingPreprocessConfig> {
+    if (
+      this.preprocessConfig &&
+      this.verifiedPreprocessSha256 === manifest.preprocessConfigSha256
+    ) {
+      return this.preprocessConfig;
+    }
+
+    let rawBytes: Uint8Array | null = null;
+    if (this.pendingPreprocessRaw !== null) {
+      rawBytes =
+        typeof this.pendingPreprocessRaw === 'string'
+          ? new TextEncoder().encode(this.pendingPreprocessRaw)
+          : this.pendingPreprocessRaw;
+    } else if (manifest.preprocessConfigRel) {
+      rawBytes = await this.loadArtifactBytes(manifest.preprocessConfigRel);
+    }
+
+    if (!rawBytes) {
+      throw new PolicyContractError(
+        'PREPROCESS_CONFIG_UNVERIFIED',
+        'Missing verified preprocess.json bytes matching preprocess_config_sha256; synthesized defaults are forbidden.'
+      );
+    }
+
+    const actualSha = await this.computeSha256Hex(rawBytes);
+    if (actualSha !== manifest.preprocessConfigSha256) {
+      throw new PolicyContractError(
+        'ARTIFACT_SHA256_MISMATCH',
+        `preprocess.json SHA-256 mismatch (expected ${manifest.preprocessConfigSha256}, got ${actualSha}).`
+      );
+    }
+
+    const parsed = parsePreprocessConfig(JSON.parse(dec.decode(rawBytes)));
+    this.preprocessConfig = parsed;
+    this.verifiedPreprocessSha256 = actualSha;
+    return parsed;
+  }
+
+  public applyPolicyJointPositions(jointPositions: Float32Array | readonly number[]): void {
+    const manifest = this.validatedVideoEmbeddingManifest;
+    if (manifest && jointPositions.length !== manifest.actionDim) {
+      throw new PolicyContractError(
+        'INVALID_ACTION_DIM',
+        `Expected ${manifest.actionDim} joint positions, got ${jointPositions.length}.`
+      );
+    }
+    if (this.model && this.data && this.idx) {
+      this.stepSimulation(Array.from(jointPositions), 0.016);
+    }
+  }
+
+  public async runVideoEmbeddingPolicyStep(options?: {
+    frame?: Uint8Array;
+    width?: number;
+    height?: number;
+    frameId?: number;
+    capturedAtMs?: number;
+    nowMs?: number;
+    state?: Float32Array | readonly number[];
+    applyJointAction?: boolean;
+  }): Promise<
+    | {
+        status: 'warming_up';
+        frames: number;
+        required: number;
+        jointPositions: null;
+        assembledInput: null;
+      }
+    | {
+        status: 'ok';
+        frames: number;
+        required: number;
+        jointPositions: Float32Array;
+        assembledInput: Float32Array;
+      }
+  > {
+    const manifest = this.validatedVideoEmbeddingManifest;
+    const buffer = this.embeddingBuffer;
+    if (!manifest || !buffer) {
+      throw new PolicyContractError(
+        'POLICY_NOT_CONFIGURED',
+        'No active video_embedding policy manifest configured.'
+      );
+    }
+    assertWasmOnnxPolicySupported(this.currentBundle ?? manifest.raw);
+
+    const ort = await this.ensureOrt();
+    if (!this.policySession) {
+      const rel = this.currentBundle?.model_onnx_rel ?? manifest.raw?.model_onnx_rel ?? manifest.raw?.model_file;
+      if (!rel || typeof rel !== 'string') {
+        throw new PolicyContractError('POLICY_MODEL_MISSING', 'Missing policy.onnx path for video_embedding policy.');
+      }
+      this.policySession = await this.loadOnnxSessionFromRelPath(rel);
+    }
+
+    const hasLocalEncoder = Boolean(this.encoderSession || manifest.encoderOnnxRel);
+    // P-R2-7: When a local encoder is configured, always capture and encode a fresh frame on every step
+    const shouldEncodeFrame = Boolean(options?.frame || hasLocalEncoder);
+
+    let postEncodeNowMs: number | undefined;
+    if (shouldEncodeFrame) {
+      if (!this.encoderSession) {
+        if (!manifest.encoderOnnxRel) {
+          throw new PolicyContractError(
+            'ENCODER_MODEL_MISSING',
+            'Cannot encode camera frame: no encoderSession or encoder_onnx_rel configured.'
+          );
+        }
+        this.encoderSession = await this.loadOnnxSessionFromRelPath(
+          manifest.encoderOnnxRel,
+          manifest.encoderArtifactSha256
+        );
+      }
+
+      const ppCfg = await this.ensureVerifiedPreprocessConfig(manifest);
+
+      let rawFrame: Uint8Array;
+      let srcW: number;
+      let srcH: number;
+      if (options?.frame) {
+        rawFrame = options.frame;
+        const dims = this.inferRgbaDimensions(rawFrame, options.width, options.height);
+        srcW = dims.width;
+        srcH = dims.height;
+      } else {
+        const cam = await this.requestCameraFrameWithMeta();
+        if (!cam) {
+          // P-R2-8: Fail cleanly with CAMERA_FRAME_TIMEOUT instead of synthesizing a uniform gray image
+          throw new PolicyContractError(
+            'CAMERA_FRAME_TIMEOUT',
+            'Timed out waiting for camera frame for video_embedding encoder.onnx.'
+          );
+        }
+        rawFrame = cam.frame;
+        srcW = cam.width;
+        srcH = cam.height;
+      }
+
+      // Stamp capture time before running encoder.onnx (P9)
+      const capturedAtMs = options?.capturedAtMs ?? performance.now();
+      const spatialFrame = preprocessFrameForEncoder(rawFrame, srcW, srcH, ppCfg);
+
+      const encoderInputName =
+        manifest.encoderInputName ??
+        this.encoderSession.inputNames?.[0] ??
+        'image';
+      let encoderTensorData: Float32Array;
+      let encoderInputShape: number[];
+
+      if (ppCfg.temporalFrames > 1) {
+        this.temporalClipBuffer.push(spatialFrame);
+        if (this.temporalClipBuffer.length > ppCfg.temporalFrames) {
+          this.temporalClipBuffer.splice(0, this.temporalClipBuffer.length - ppCfg.temporalFrames);
+        }
+        if (this.temporalClipBuffer.length < ppCfg.temporalFrames) {
+          return {
+            status: 'warming_up',
+            frames: this.temporalClipBuffer.length,
+            required: ppCfg.temporalFrames,
+            jointPositions: null,
+            assembledInput: null,
+          };
+        }
+        const clip = assembleTemporalClipTensor(this.temporalClipBuffer, ppCfg);
+        encoderTensorData = clip.data;
+        encoderInputShape = clip.shape;
+      } else {
+        encoderTensorData = spatialFrame;
+        encoderInputShape =
+          ppCfg.layout === 'NHWC' || ppCfg.layout === 'NTHWC'
+            ? [1, ppCfg.height, ppCfg.width, 3]
+            : [1, 3, ppCfg.height, ppCfg.width];
+      }
+
+      const encOut = await this.encoderSession.run({
+        [encoderInputName]: new ort.Tensor('float32', encoderTensorData, encoderInputShape),
+      });
+
+      // P9: Re-sample clock AFTER encoderSession.run resolves
+      postEncodeNowMs = options?.nowMs ?? performance.now();
+
+      const encOutputName =
+        manifest.encoderOutputName ??
+        this.encoderSession.outputNames?.[0] ??
+        Object.keys(encOut)[0];
+      const embTensor = encOut[encOutputName];
+      if (!embTensor?.data) {
+        throw new PolicyContractError('ENCODER_OUTPUT_MISSING', 'encoder.onnx produced no embedding tensor.');
+      }
+      const embVec = new Float32Array(manifest.embeddingDim);
+      if (embTensor.data.length !== manifest.embeddingDim) {
+        throw new PolicyContractError(
+          'INVALID_EMBEDDING_DIM',
+          `encoder.onnx output length ${embTensor.data.length} !== embedding_dim ${manifest.embeddingDim}.`
+        );
+      }
+      for (let i = 0; i < manifest.embeddingDim; i++) {
+        embVec[i] = Number(embTensor.data[i]);
+      }
+
+      // P-R2-16: Only advance nextCameraFrameId AFTER embeddingBuffer.push succeeds
+      const frameId = options?.frameId ?? this.nextCameraFrameId;
+      buffer.push({ frameId, capturedAtMs, embedding: embVec }, postEncodeNowMs);
+      this.nextCameraFrameId = Math.max(this.nextCameraFrameId, frameId + 1);
+    }
+
+    // P2: Warm-up gracefully during T > 1 startup instead of aborting with INCOMPLETE_WINDOW
+    if (!buffer.isReady()) {
+      return {
+        status: 'warming_up',
+        frames: buffer.size(),
+        required: manifest.historyLen,
+        jointPositions: null,
+        assembledInput: null,
+      };
+    }
+
+    const inferenceNowMs = postEncodeNowMs ?? options?.nowMs ?? performance.now();
+
+    const stateVec = new Float32Array(manifest.stateDim);
+    if (options?.state) {
+      if (options.state.length !== manifest.stateDim) {
+        throw new PolicyContractError(
+          'INVALID_STATE_DIM',
+          `Expected state length ${manifest.stateDim}, got ${options.state.length}.`
+        );
+      }
+      for (let i = 0; i < manifest.stateDim; i++) {
+        stateVec[i] = Number(options.state[i]);
+      }
+    } else {
+      for (let i = 0; i < Math.min(manifest.stateDim, this.positions.length); i++) {
+        stateVec[i] = this.positions[i];
+      }
+    }
+
+    const assembledInput = assemblePolicyInputWithEmbedding({
+      state: stateVec,
+      window: buffer,
+      manifest,
+      nowMs: inferenceNowMs,
+    });
+
+    const inputNames: string[] = Array.isArray(this.policySession.inputNames)
+      ? this.policySession.inputNames
+      : [];
+    const feeds: Record<string, any> = {};
+    if (
+      inputNames.length >= 2 &&
+      manifest.policyStateInputName &&
+      manifest.policyEmbeddingInputName
+    ) {
+      const stateSlice = assembledInput.subarray(0, manifest.stateDim);
+      const embSlice = assembledInput.subarray(manifest.stateDim);
+      feeds[manifest.policyStateInputName] = new ort.Tensor('float32', stateSlice, [1, manifest.stateDim]);
+      feeds[manifest.policyEmbeddingInputName] = new ort.Tensor(
+        'float32',
+        embSlice,
+        [1, manifest.embeddingDim * manifest.historyLen]
+      );
+    } else {
+      const policyInName = manifest.policyInputName ?? inputNames[0] ?? 'observation';
+      feeds[policyInName] = new ort.Tensor('float32', assembledInput, [1, manifest.totalInputWidth]);
+    }
+
+    const out = await this.policySession.run(feeds);
+
+    // P-R2-14: Re-check window freshness after await policySession.run(...) before applying joints
+    const postPolicyNowMs = options?.nowMs ?? performance.now();
+    buffer.getWindow(postPolicyNowMs);
+
+    // P-R2-3: Require explicit joint_positions / action output tensor (never fall back to arbitrary first output)
+    const outName =
+      manifest.policyOutputName ??
+      (out.joint_positions !== undefined
+        ? 'joint_positions'
+        : out.action !== undefined
+          ? 'action'
+          : undefined);
+    const outTensor = outName ? out[outName] : undefined;
+    if (!outTensor?.data) {
+      throw new PolicyContractError(
+        'POLICY_OUTPUT_MISSING',
+        "policy.onnx must declare or emit 'joint_positions' or 'action' output tensor."
+      );
+    }
+
+    // P1 & P3: Validate action_dim and denormalize model output (a * action_std + action_mean)
+    const jointPositions = denormalizePolicyAction(outTensor.data, manifest);
+
+    if (options?.applyJointAction) {
+      this.applyPolicyJointPositions(jointPositions);
+    }
+
+    return {
+      status: 'ok',
+      frames: manifest.historyLen,
+      required: manifest.historyLen,
+      jointPositions,
+      assembledInput,
+    };
+  }
+
   private async runPolicyOnCameraFrame(stepNum = 1): Promise<[number, number] | null> {
     if (!this.currentBundle) return null;
+    assertWasmOnnxPolicySupported(this.currentBundle);
+
     const pcbObj = this.objects.find((o) => o.name.includes('pcb') || o.name.includes('board'));
     const pcbBid = pcbObj ? pcbObj.bid : -1;
     const actualX = pcbBid >= 0 && this.data ? this.data.xpos[pcbBid * 3] : 0.23;
     const actualY = pcbBid >= 0 && this.data ? this.data.xpos[pcbBid * 3 + 1] : -0.14;
+
+    if (this.validatedVideoEmbeddingManifest) {
+      throw new PolicyContractError(
+        'UNSUPPORTED_ACTION_SPACE',
+        'video_embedding joint_positions policies cannot be routed through the legacy Cartesian XY camera-frame helper.'
+      );
+    }
 
     // 1. Get camera frame
     let frame = await this.requestCameraFrameFromMain();
@@ -6391,9 +8136,10 @@ export class PhysicsEngineWorker {
 // ---------------------------------------------------------------------------
 // Worker Message Dispatcher
 // ---------------------------------------------------------------------------
-const engine = new PhysicsEngineWorker();
-
-if (typeof self !== 'undefined' && typeof (self as any).postMessage === 'function') {
+export function createWorkerMessageHandler(
+  engineInstance: PhysicsEngineWorker,
+  postReply: (msg: any) => void
+): (e: { data?: any }) => Promise<void> {
   let workerOpChain: Promise<void> = Promise.resolve();
   const enqueueWorkerMutation = (fn: () => Promise<void>): Promise<void> => {
     const next = workerOpChain.then(fn, fn);
@@ -6401,70 +8147,86 @@ if (typeof self !== 'undefined' && typeof (self as any).postMessage === 'functio
     return next;
   };
 
-  self.onmessage = async (e: MessageEvent) => {
-    const { id, type, payload } = e.data || {};
+  return async (e: { data?: any }) => {
+    const raw = e.data || {};
+    const { id, type, payload } = raw;
     if (type === 'cameraFrame') return;
 
     const dispatch = async () => {
       switch (type) {
         case 'init': {
-          await engine.init(payload.baseUrl);
-          self.postMessage({ id, ok: true });
+          await engineInstance.init(payload.baseUrl);
+          postReply({ id, ok: true });
           break;
         }
         case 'loadBundle': {
-          await engine.loadBundle(payload.bundle, payload.seed);
-          self.postMessage({ id, ok: true });
+          await engineInstance.loadBundle(payload.bundle, payload.seed);
+          postReply({ id, ok: true });
           break;
         }
         case 'reset': {
-          engine.resetScene(payload?.seed);
-          self.postMessage({ id, ok: true });
+          engineInstance.resetScene(payload?.seed);
+          postReply({ id, ok: true });
           break;
         }
         case 'setConfig': {
-          await engine.setConfig(payload.config);
-          self.postMessage({ id, ok: true });
+          await engineInstance.setConfig(payload.config);
+          postReply({ id, ok: true });
           break;
         }
         case 'setIo': {
-          engine.setIo(payload.channel, payload.value);
-          self.postMessage({ id, ok: true });
+          engineInstance.setIo(payload.channel, payload.value);
+          postReply({ id, ok: true });
+          break;
+        }
+        case 'inject_embedding': {
+          const msg = payload ?? raw;
+          const snapshot = engineInstance.injectEmbedding({
+            frameId: msg.frameId,
+            capturedAtMs: msg.capturedAtMs,
+            embedding: msg.embedding,
+            nowMs: msg.nowMs,
+          });
+          if (id !== undefined) {
+            postReply({ id, ok: true, data: snapshot });
+          } else {
+            postReply({ type: 'inject_embedding_ack', ok: true, data: snapshot });
+          }
           break;
         }
         case 'getSnapshot': {
-          const snap = engine.getSnapshot();
-          self.postMessage({ id, ok: true, data: snap });
+          const snap = engineInstance.getSnapshot();
+          postReply({ id, ok: true, data: snap });
           break;
         }
         case 'getGeomMetas': {
-          const metas = engine.getGeomMetas();
-          self.postMessage({ id, ok: true, data: metas });
+          const metas = engineInstance.getGeomMetas();
+          postReply({ id, ok: true, data: metas });
           break;
         }
         case 'getGhostTrajectory': {
-          const traj = engine.getGhostTrajectory(payload.config);
-          self.postMessage({ id, ok: true, data: traj });
+          const traj = engineInstance.getGhostTrajectory(payload.config);
+          postReply({ id, ok: true, data: traj });
           break;
         }
         case 'stop': {
-          engine.stop();
-          self.postMessage({ id, ok: true });
+          engineInstance.stop();
+          postReply({ id, ok: true });
           break;
         }
         case 'runJobProgram': {
-          const res = await engine.runJobProgram(
+          const res = await engineInstance.runJobProgram(
             payload.config,
             (progressSnap) => {
-              self.postMessage({ type: 'cycleProgress', snapshot: progressSnap });
+              postReply({ type: 'cycleProgress', snapshot: progressSnap });
             },
             payload.fastForward
           );
-          self.postMessage({ id, ok: true, data: res });
+          postReply({ id, ok: true, data: res });
           break;
         }
         default:
-          self.postMessage({ id, ok: false, error: `Unknown worker message type: ${type}` });
+          postReply({ id, ok: false, error: `Unknown worker message type: ${type}` });
       }
     };
 
@@ -6475,6 +8237,7 @@ if (typeof self !== 'undefined' && typeof (self as any).postMessage === 'functio
         type === 'reset' ||
         type === 'setConfig' ||
         type === 'setIo' ||
+        type === 'inject_embedding' ||
         type === 'runJobProgram';
       if (mutating) {
         await enqueueWorkerMutation(dispatch);
@@ -6482,12 +8245,18 @@ if (typeof self !== 'undefined' && typeof (self as any).postMessage === 'functio
         await dispatch();
       }
     } catch (err: any) {
-      self.postMessage({
-        id,
+      postReply({
+        ...(id !== undefined ? { id } : { type: `${String(type || 'worker')}_error` }),
         ok: false,
         error: err.message || String(err),
-        code: err.message,
+        code: err.code || err.message,
       });
     }
   };
+}
+
+const engine = new PhysicsEngineWorker();
+
+if (typeof self !== 'undefined' && typeof (self as any).postMessage === 'function') {
+  self.onmessage = createWorkerMessageHandler(engine, (msg) => self.postMessage(msg));
 }

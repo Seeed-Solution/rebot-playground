@@ -1,11 +1,23 @@
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { strFromU8, unzipSync } from 'fflate';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import { ArmdLiveAdapter } from '../src/adapters/ArmdLiveAdapter.ts';
-import { PhysicsEngineWorker } from '../src/engine/physics.worker.ts';
+import {
+  assemblePolicyInputWithEmbedding,
+  assembleTemporalClipTensor,
+  assertWasmOnnxPolicySupported,
+  createWorkerMessageHandler,
+  denormalizePolicyAction,
+  EmbeddingWindowBuffer,
+  parsePreprocessConfig,
+  PhysicsEngineWorker,
+  preprocessFrameForEncoder,
+  validateVideoEmbeddingManifest,
+} from '../src/engine/physics.worker.ts';
 import { StaticWasmAdapter } from '../src/adapters/StaticWasmAdapter.ts';
 import type {
   EpisodeRunResult,
@@ -4865,5 +4877,1302 @@ describe('Sandbox workbench, bridge, spec & Python 3.8 exporter', () => {
       toolId: 'suction',
     });
     expect(pySuction).toContain('REQUIRED_HARDWARE_IO = ["vacuum"]');
+  });
+});
+
+describe('Contract C: WASM video_embedding Policy Pipeline & Exporter Parity', () => {
+  const ENCODER_SHA = 'a'.repeat(64);
+  const PREPROCESS_SHA = 'b'.repeat(64);
+
+  function makeVideoEmbeddingManifest(overrides: Record<string, any> = {}) {
+    const base = {
+      format: 'rebot-onnx-policy/v1',
+      name: 'pcb_video_emb_policy',
+      robot: 'b601dm',
+      action_space: 'joint_positions',
+      action_dim: 7,
+      state_dim: 7,
+      model_file: 'policy.onnx',
+      inputs: {
+        state: { name: 'observation.state', shape: [1, 7], dtype: 'float32' },
+        observation: { name: 'observation', shape: [1, 7 + 4 * 4], dtype: 'float32' },
+      },
+      outputs: {
+        joint_positions: { name: 'joint_positions', shape: [1, 7], dtype: 'float32' },
+      },
+      vision: {
+        source: 'video_embedding',
+        layout: 'embedding_v1',
+        embedding_dim: 4,
+        history_len: 4,
+        max_staleness_ms: 300,
+        max_window_span_ms: 700,
+        encoder_artifact_sha256: ENCODER_SHA,
+        preprocess_config_sha256: PREPROCESS_SHA,
+      },
+    };
+    const mergedVision = { ...base.vision, ...(overrides.vision || {}) };
+    const merged: Record<string, any> = {
+      ...base,
+      ...overrides,
+      vision: mergedVision,
+    };
+    if (!overrides.inputs) {
+      merged.inputs = {
+        state: { name: 'observation.state', shape: [1, merged.state_dim], dtype: 'float32' },
+        observation: {
+          name: 'observation',
+          shape: [1, merged.state_dim + mergedVision.embedding_dim * mergedVision.history_len],
+          dtype: 'float32',
+        },
+      };
+    }
+    return merged;
+  }
+
+  it('T=4 (10 Hz, max_staleness_ms=300, max_window_span_ms=700): concatenates [state_norm, emb_0..emb_3] and applies optional normalization', () => {
+    const manifest = validateVideoEmbeddingManifest(
+      makeVideoEmbeddingManifest({
+        normalization: {
+          state: {
+            mean: [1, 2, 3, 4, 5, 6, 7],
+            std: [2, 2, 2, 2, 2, 2, 2],
+          },
+        },
+        vision: {
+          embedding_dim: 3,
+          history_len: 4,
+          max_staleness_ms: 300,
+          max_window_span_ms: 700,
+          embedding_norm: {
+            mean: [10, 20, 30],
+            std: [2, 4, 5],
+          },
+        },
+      })
+    );
+
+    const buffer = new EmbeddingWindowBuffer(manifest);
+    buffer.push({ frameId: 1, capturedAtMs: 1000, embedding: [12, 24, 35] }, 1050);
+    buffer.push({ frameId: 2, capturedAtMs: 1100, embedding: [14, 28, 40] }, 1150);
+    buffer.push({ frameId: 3, capturedAtMs: 1200, embedding: [16, 32, 45] }, 1250);
+    buffer.push({ frameId: 4, capturedAtMs: 1300, embedding: [18, 36, 50] }, 1400);
+
+    const state = [3, 4, 5, 6, 7, 8, 9];
+    const assembled = assemblePolicyInputWithEmbedding({
+      state,
+      window: buffer,
+      manifest,
+      nowMs: 1500, // 1500 - 1300 = 200 <= 300ms
+    });
+
+    expect(assembled).toBeInstanceOf(Float32Array);
+    expect(assembled).toHaveLength(7 + 3 * 4);
+    expect(Array.from(assembled)).toEqual([
+      // state_norm = (state - [1..7]) / 2 = [1, 1, 1, 1, 1, 1, 1]
+      1, 1, 1, 1, 1, 1, 1,
+      // emb_0 norm = ([12,24,35] - [10,20,30]) / [2,4,5] = [1, 1, 1]
+      1, 1, 1,
+      // emb_1 norm = [2, 2, 2]
+      2, 2, 2,
+      // emb_2 norm = [3, 3, 3]
+      3, 3, 3,
+      // emb_3 norm = [4, 4, 4]
+      4, 4, 4,
+    ]);
+
+    // Ring buffer eviction on 5th frame shifts window to frames 2..5
+    buffer.push({ frameId: 5, capturedAtMs: 1400, embedding: [20, 40, 55] }, 1450);
+    const shifted = assemblePolicyInputWithEmbedding({
+      state: [1, 2, 3, 4, 5, 6, 7],
+      window: buffer,
+      manifest,
+      nowMs: 1500,
+    });
+    expect(Array.from(shifted)).toEqual([
+      0, 0, 0, 0, 0, 0, 0,
+      2, 2, 2,
+      3, 3, 3,
+      4, 4, 4,
+      5, 5, 5,
+    ]);
+  });
+
+  it('T=1 video-model self-aggregated single vector mode produces [state_norm, emb_0]', () => {
+    const manifest = validateVideoEmbeddingManifest(
+      makeVideoEmbeddingManifest({
+        state_dim: 6,
+        vision: {
+          embedding_dim: 4,
+          history_len: 1,
+          max_staleness_ms: 250,
+          max_window_span_ms: 500,
+        },
+      })
+    );
+
+    const buffer = new EmbeddingWindowBuffer(manifest);
+    buffer.push({ frameId: 10, capturedAtMs: 2000, embedding: [0.25, -0.5, 1.5, 2.0] }, 2050);
+
+    const assembled = assemblePolicyInputWithEmbedding({
+      state: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+      window: buffer,
+      manifest,
+      nowMs: 2150,
+    });
+
+    expect(assembled).toBeInstanceOf(Float32Array);
+    expect(assembled).toHaveLength(10);
+    expect(assembled[0]).toBeCloseTo(0.1, 5);
+    expect(assembled[5]).toBeCloseTo(0.6, 5);
+    expect(assembled[6]).toBeCloseTo(0.25, 5);
+    expect(assembled[7]).toBeCloseTo(-0.5, 5);
+    expect(assembled[8]).toBeCloseTo(1.5, 5);
+    expect(assembled[9]).toBeCloseTo(2.0, 5);
+  });
+
+  it('rejects width budget state_dim + D * T > 1024 and accepts exact 1024 boundary', () => {
+    // Boundary accepted: 4 + 255 * 4 = 1024
+    const exactOk = validateVideoEmbeddingManifest(
+      makeVideoEmbeddingManifest({
+        state_dim: 4,
+        vision: {
+          embedding_dim: 255,
+          history_len: 4,
+        },
+      })
+    );
+    expect(exactOk.totalInputWidth).toBe(1024);
+
+    // Exceeds budget: 7 + 256 * 4 = 1031 > 1024
+    expect(() =>
+      validateVideoEmbeddingManifest(
+        makeVideoEmbeddingManifest({
+          state_dim: 7,
+          vision: {
+            embedding_dim: 256,
+            history_len: 4,
+          },
+        })
+      )
+    ).toThrow(/WIDTH_BUDGET_EXCEEDED/);
+
+    // Also validates bounds on staleness, window span, SHA-256, and embedding_norm
+    expect(() =>
+      validateVideoEmbeddingManifest(
+        makeVideoEmbeddingManifest({ vision: { max_staleness_ms: 501 } })
+      )
+    ).toThrow(/max_staleness_ms/);
+    expect(() =>
+      validateVideoEmbeddingManifest(
+        makeVideoEmbeddingManifest({ vision: { max_window_span_ms: 2001 } })
+      )
+    ).toThrow(/max_window_span_ms/);
+    expect(() =>
+      validateVideoEmbeddingManifest(
+        makeVideoEmbeddingManifest({ vision: { encoder_artifact_sha256: 'deadbeef' } })
+      )
+    ).toThrow(/encoder_artifact_sha256/);
+    expect(() =>
+      validateVideoEmbeddingManifest(
+        makeVideoEmbeddingManifest({ vision: { preprocess_config_sha256: 'z'.repeat(64) } })
+      )
+    ).toThrow(/preprocess_config_sha256/);
+  });
+
+  it('explicitly rejects .rmlp policies in WASM with WASM_RMLP_UNSUPPORTED', async () => {
+    expect(() => assertWasmOnnxPolicySupported('policies/arm_policy.rmlp')).toThrow(
+      /WASM_RMLP_UNSUPPORTED/
+    );
+    expect(() =>
+      validateVideoEmbeddingManifest(
+        makeVideoEmbeddingManifest({ model_file: 'policies/arm_policy.rmlp' })
+      )
+    ).toThrow(/WASM_RMLP_UNSUPPORTED/);
+    expect(() =>
+      validateVideoEmbeddingManifest(
+        makeVideoEmbeddingManifest({ format: 'rebot-rmlp/v1' })
+      )
+    ).toThrow(/WASM_RMLP_UNSUPPORTED/);
+
+    const worker = new PhysicsEngineWorker();
+    expect(() =>
+      worker.configureVideoEmbeddingPolicy(
+        makeVideoEmbeddingManifest({ model_onnx_rel: './arm_policy.rmlp' })
+      )
+    ).toThrow(/WASM_RMLP_UNSUPPORTED/);
+
+    await expect(
+      worker.loadBundle({
+        format: 'rebot-playground-bundle/v1',
+        bundle_id: 'rmlp_rejected',
+        robot: 'b601dm',
+        scene_id: 'level5_policy',
+        tool_id: 'suction',
+        mjcf_xml: '<mujoco/>',
+        scene_manifest: {},
+        tool_manifest: {},
+        model_onnx_rel: './live_only.rmlp',
+      })
+    ).rejects.toThrow(/WASM_RMLP_UNSUPPORTED/);
+  });
+
+  it('rejects future-ahead (> now + 25ms), stale, expired window span, non-monotonic frameId, and NaN/Inf embeddings without mutating ring buffer', () => {
+    const manifest = validateVideoEmbeddingManifest(
+      makeVideoEmbeddingManifest({
+        vision: {
+          embedding_dim: 2,
+          history_len: 4,
+          max_staleness_ms: 300,
+          max_window_span_ms: 700,
+        },
+      })
+    );
+    const buffer = new EmbeddingWindowBuffer(manifest);
+    buffer.push({ frameId: 10, capturedAtMs: 1000, embedding: [1, 2] }, 1020);
+    buffer.push({ frameId: 11, capturedAtMs: 1100, embedding: [3, 4] }, 1120);
+    buffer.push({ frameId: 12, capturedAtMs: 1200, embedding: [5, 6] }, 1220);
+
+    const beforeSnap = buffer.snapshot();
+
+    // 1. Future-ahead frame (> now + 25ms)
+    expect(() =>
+      buffer.push({ frameId: 13, capturedAtMs: 1326, embedding: [7, 8] }, 1300)
+    ).toThrow(/FUTURE_FRAME_REJECTED/);
+    expect(buffer.snapshot()).toEqual(beforeSnap);
+
+    // 2. Stale frame (> max_staleness_ms = 300)
+    expect(() =>
+      buffer.push({ frameId: 13, capturedAtMs: 1250, embedding: [7, 8] }, 1551)
+    ).toThrow(/STALE_EMBEDDING/);
+    expect(buffer.snapshot()).toEqual(beforeSnap);
+
+    // 3. Expired window span (> max_window_span_ms = 700; nowMs=1700 retains 1000, capturedAtMs=1710 -> span 710 > 700)
+    expect(() =>
+      buffer.push({ frameId: 13, capturedAtMs: 1710, embedding: [7, 8] }, 1700)
+    ).toThrow(/WINDOW_SPAN_EXCEEDED/);
+    expect(buffer.snapshot()).toEqual(beforeSnap);
+
+    // 4. Non-monotonic frameId (<= 12)
+    expect(() =>
+      buffer.push({ frameId: 12, capturedAtMs: 1300, embedding: [7, 8] }, 1310)
+    ).toThrow(/NON_MONOTONIC_FRAME_ID/);
+    expect(() =>
+      buffer.push({ frameId: 9, capturedAtMs: 1300, embedding: [7, 8] }, 1310)
+    ).toThrow(/NON_MONOTONIC_FRAME_ID/);
+    expect(buffer.snapshot()).toEqual(beforeSnap);
+
+    // 5. NaN / Inf / -Inf / wrong-length embeddings
+    expect(() =>
+      buffer.push({ frameId: 13, capturedAtMs: 1300, embedding: [Number.NaN, 8] }, 1310)
+    ).toThrow(/NON_FINITE_EMBEDDING/);
+    expect(() =>
+      buffer.push({ frameId: 13, capturedAtMs: 1300, embedding: [7, Number.POSITIVE_INFINITY] }, 1310)
+    ).toThrow(/NON_FINITE_EMBEDDING/);
+    expect(() =>
+      buffer.push({ frameId: 13, capturedAtMs: 1300, embedding: [7, Number.NEGATIVE_INFINITY] }, 1310)
+    ).toThrow(/NON_FINITE_EMBEDDING/);
+    expect(() =>
+      buffer.push({ frameId: 13, capturedAtMs: 1300, embedding: [7] }, 1310)
+    ).toThrow(/INVALID_EMBEDDING_DIM/);
+    expect(buffer.snapshot()).toEqual(beforeSnap);
+
+    // Valid 4th frame at 1300ms succeeds after all rejections
+    buffer.push({ frameId: 13, capturedAtMs: 1300, embedding: [7, 8] }, 1310);
+    expect(buffer.isReady()).toBe(true);
+    expect(buffer.getWindow(1400).map((e) => e.frameId)).toEqual([10, 11, 12, 13]);
+  });
+
+  it('handles worker inject_embedding messages and chained encoder.onnx -> ring buffer -> policy.onnx execution', async () => {
+    const worker = new PhysicsEngineWorker();
+    const preprocessJson = JSON.stringify({
+      width: 2,
+      height: 2,
+      mean: [0, 0, 0],
+      std: [1, 1, 1],
+      scale: 1 / 255,
+      layout: 'NCHW',
+      color_order: 'RGB',
+    });
+    const preprocessSha = crypto.createHash('sha256').update(preprocessJson).digest('hex');
+    const preprocess = parsePreprocessConfig(JSON.parse(preprocessJson));
+    const manifest = makeVideoEmbeddingManifest({
+      state_dim: 3,
+      action_dim: 3,
+      inputs: {
+        state: { name: 'observation.state', shape: [1, 3], dtype: 'float32' },
+        observation: { name: 'observation', shape: [1, 3 + 2 * 2], dtype: 'float32' },
+      },
+      outputs: {
+        joint_positions: { name: 'joint_positions', shape: [1, 3], dtype: 'float32' },
+      },
+      vision: {
+        source: 'video_embedding',
+        layout: 'embedding_v1',
+        embedding_dim: 2,
+        history_len: 2,
+        max_staleness_ms: 300,
+        max_window_span_ms: 700,
+        encoder_artifact_sha256: ENCODER_SHA,
+        preprocess_config_sha256: preprocessSha,
+      },
+    });
+    worker.configureVideoEmbeddingPolicy(manifest, preprocessJson);
+
+    // 1. Worker inject_embedding message dispatcher
+    const replies: any[] = [];
+    const handler = createWorkerMessageHandler(worker, (msg) => replies.push(msg));
+    await handler({
+      data: {
+        id: 1,
+        type: 'inject_embedding',
+        frameId: 1,
+        capturedAtMs: 5000,
+        nowMs: 5020,
+        embedding: [0.2, 0.4],
+      },
+    });
+    await handler({
+      data: {
+        id: 2,
+        type: 'inject_embedding',
+        frameId: 1, // non-monotonic -> rejected without mutating
+        capturedAtMs: 5100,
+        nowMs: 5120,
+        embedding: [9.9, 9.9],
+      },
+    });
+    expect(replies[0].ok).toBe(true);
+    expect(replies[0].data.size).toBe(1);
+    expect(replies[1].ok).toBe(false);
+    expect(replies[1].code).toBe('NON_MONOTONIC_FRAME_ID');
+    expect(worker.getEmbeddingBuffer()!.snapshot().entries.map((e) => e.frameId)).toEqual([1]);
+
+    // 2. Chained encoder.onnx -> ring buffer -> policy.onnx via mocked ort sessions
+    class MockTensor {
+      constructor(public type: string, public data: Float32Array, public dims: number[]) {}
+    }
+    (worker as any).ortPromise = Promise.resolve({ Tensor: MockTensor });
+
+    const seenEncoderInputs: number[][] = [];
+    (worker as any).encoderSession = {
+      inputNames: ['image'],
+      outputNames: ['embedding'],
+      run: async (feeds: Record<string, any>) => {
+        seenEncoderInputs.push(Array.from(feeds.image.data));
+        return { embedding: { data: new Float32Array([0.6, 0.8]) } };
+      },
+    };
+
+    const seenPolicyInputs: number[][] = [];
+    (worker as any).policySession = {
+      inputNames: ['observation'],
+      outputNames: ['joint_positions'],
+      run: async (feeds: Record<string, any>) => {
+        seenPolicyInputs.push(Array.from(feeds.observation.data));
+        return { joint_positions: { data: new Float32Array([0.11, -0.22, 0.33]) } };
+      },
+    };
+
+    // 2x2 RGBA frame (all [255, 0, 127.5->128, 255])
+    const rgbaFrame = new Uint8Array([
+      255, 0, 0, 255,
+      255, 0, 0, 255,
+      255, 0, 0, 255,
+      255, 0, 0, 255,
+    ]);
+    const ppOut = preprocessFrameForEncoder(rgbaFrame, 2, 2, preprocess);
+    expect(ppOut).toHaveLength(12);
+    expect(ppOut[0]).toBeCloseTo(1.0, 5);
+    expect(ppOut[4]).toBeCloseTo(0.0, 5);
+
+    const stepOut = await worker.runVideoEmbeddingPolicyStep({
+      frame: rgbaFrame,
+      width: 2,
+      height: 2,
+      frameId: 2,
+      capturedAtMs: 5100,
+      nowMs: 5120,
+      state: [0.5, -0.5, 0.25],
+    });
+
+    expect(stepOut.status).toBe('ok');
+    expect(seenEncoderInputs).toHaveLength(1);
+    expect(seenPolicyInputs).toHaveLength(1);
+    expect(seenPolicyInputs[0]).toHaveLength(7);
+    expect(seenPolicyInputs[0][0]).toBeCloseTo(0.5, 5);
+    expect(seenPolicyInputs[0][1]).toBeCloseTo(-0.5, 5);
+    expect(seenPolicyInputs[0][2]).toBeCloseTo(0.25, 5);
+    expect(seenPolicyInputs[0][3]).toBeCloseTo(0.2, 5);
+    expect(seenPolicyInputs[0][4]).toBeCloseTo(0.4, 5);
+    expect(seenPolicyInputs[0][5]).toBeCloseTo(0.6, 5);
+    expect(seenPolicyInputs[0][6]).toBeCloseTo(0.8, 5);
+    expect(Array.from(stepOut.jointPositions!).map((v) => Number(v.toFixed(2)))).toEqual([
+      0.11, -0.22, 0.33,
+    ]);
+  });
+
+  it('preserves video_embedding metadata and live_gated boundary in exported deploy_profile.json, main.py, and docs', () => {
+    const lvl5 = getLevel(5)!;
+    const cfg5: JobRunConfig = {
+      toolId: 'suction',
+      speedScale: 0.3,
+      linearSpeedMps: 0.04,
+      keepoutActive: true,
+      policyEnabled: true,
+    };
+    const veManifest = makeVideoEmbeddingManifest({
+      vision: {
+        source: 'video_embedding',
+        layout: 'embedding_v1',
+        embedding_dim: 64,
+        history_len: 4,
+        max_staleness_ms: 300,
+        max_window_span_ms: 700,
+        encoder_artifact_sha256: ENCODER_SHA,
+        preprocess_config_sha256: PREPROCESS_SHA,
+      },
+    });
+    const fakeBundle: any = {
+      format: 'rebot-playground-bundle/v1',
+      bundle_id: 'level5_video_emb',
+      robot: 'b601dm',
+      scene_id: 'level5_policy',
+      tool_id: 'suction',
+      mjcf_xml: '<mujoco/>',
+      scene_manifest: { keepout_boxes: [] },
+      tool_manifest: {},
+      model_onnx_rel: './policy.onnx',
+      policy_manifest: veManifest,
+    };
+
+    const profile = buildDeployProfileJson(cfg5, lvl5, undefined, fakeBundle);
+    expect(profile.vision.source).toBe('video_embedding');
+    expect(profile.vision.layout).toBe('embedding_v1');
+    expect(profile.vision.action_space).toBe('joint_positions');
+    expect(profile.vision.embedding_dim).toBe(64);
+    expect(profile.vision.history_len).toBe(4);
+    expect(profile.vision.encoder_artifact_sha256).toBe(ENCODER_SHA);
+    expect(profile.vision.preprocess_config_sha256).toBe(PREPROCESS_SHA);
+    expect(profile.vision.live_execution_mode).toBe('live_gated');
+    expect(profile.vision.wasm_note).toContain('live_gated');
+
+    const py = buildPython38MainPy(profile);
+    expect(py).toContain('"source": "video_embedding"');
+    expect(py).toContain('"layout": "embedding_v1"');
+    expect(py).toContain('"embedding_dim": 64');
+    expect(py).toContain('"history_len": 4');
+    expect(py).toContain(ENCODER_SHA);
+    expect(py).toContain(PREPROCESS_SHA);
+    expect(py).toContain('live_gated');
+    expect(py).toContain('never from browser WASM');
+    // P12 & P-R2-1: must NOT emit scripted scan/pick fallback moves, PC rebot-policy, or arm.enable()/home()/park()
+    expect(py).not.toContain('rebot-policy --policy');
+    expect(py).not.toContain('arm.move_to((0.23, -0.14');
+    expect(py).not.toContain('arm.detect(');
+    expect(py).not.toContain('arm.enable(');
+    expect(py).not.toContain('arm.home(');
+    expect(py).not.toContain('arm.park(');
+
+    // Sandbox template path also omits arm.enable()/arm.home()/arm.park()
+    const pcbTpl = getTemplate('template_pcb')!;
+    const sandboxVeProfile = buildDeployProfileJson(
+      { ...pcbTpl.initialConfig, sandboxBlocks: defaultBlocksForTemplate('template_pcb') },
+      pcbTpl,
+      undefined,
+      { ...fakeBundle, scene_id: 'template_pcb' }
+    );
+    const sandboxPy = buildPython38MainPy(sandboxVeProfile);
+    expect(sandboxPy).toContain('"source": "video_embedding"');
+    expect(sandboxPy).not.toContain('arm.enable(');
+    expect(sandboxPy).not.toContain('arm.home(');
+    expect(sandboxPy).not.toContain('arm.park(');
+    execFileSync('python3', ['-c', 'import ast, sys; ast.parse(sys.stdin.read())'], {
+      input: sandboxPy,
+      encoding: 'utf8',
+    });
+
+    // Verify generated main.py passes Python 3.8 AST syntax validation
+    execFileSync('python3', ['-c', 'import ast, sys; ast.parse(sys.stdin.read())'], {
+      input: py,
+      encoding: 'utf8',
+    });
+
+    const summary = computeFeasibilityAndBom(
+      cfg5,
+      {
+        success: true,
+        code: null,
+        cycleTimeS: 10.0,
+        simTimeS: 10.0,
+        stagesCompleted: { task_completed: true },
+        collisionOccurred: false,
+        torqueHoldOccurred: false,
+        finalIo: {},
+      },
+      lvl5
+    );
+    const zipped = unzipSync(createJobBundleZip(profile, summary));
+    const reportMd = strFromU8(zipped['feasibility_report.md']);
+    const readmeMd = strFromU8(zipped['README_DEPLOY.md']);
+    const parsedProfile = JSON.parse(strFromU8(zipped['deploy_profile.json']));
+
+    expect(parsedProfile.vision.source).toBe('video_embedding');
+    expect(parsedProfile.vision.layout).toBe('embedding_v1');
+    expect(parsedProfile.vision.embedding_dim).toBe(64);
+    expect(parsedProfile.vision.history_len).toBe(4);
+    expect(parsedProfile.vision.encoder_artifact_sha256).toBe(ENCODER_SHA);
+    expect(parsedProfile.vision.preprocess_config_sha256).toBe(PREPROCESS_SHA);
+    expect(reportMd).toContain('video_embedding');
+    expect(reportMd).toContain('live_gated');
+    expect(readmeMd).toContain('embedding_v1');
+    expect(readmeMd).toContain('live_gated');
+    expect(readmeMd).toContain('never from browser WASM');
+    expect(readmeMd).toContain('mock');
+  });
+
+  it('P1 & P4: rejects unsupported action_space, validates actionDim output length, and applies joint-space actuation without Cartesian XY slicing', async () => {
+    expect(() =>
+      validateVideoEmbeddingManifest(
+        makeVideoEmbeddingManifest({ action_space: 'cartesian_xy_target' })
+      )
+    ).toThrow(/UNSUPPORTED_ACTION_SPACE/);
+    expect(() =>
+      validateVideoEmbeddingManifest(
+        makeVideoEmbeddingManifest({ action_space: undefined })
+      )
+    ).toThrow(/UNSUPPORTED_ACTION_SPACE/);
+
+    const worker = new PhysicsEngineWorker();
+    const manifest = makeVideoEmbeddingManifest({
+      state_dim: 7,
+      action_dim: 7,
+      vision: {
+        embedding_dim: 2,
+        history_len: 1,
+        max_staleness_ms: 300,
+        max_window_span_ms: 700,
+      },
+    });
+    worker.configureVideoEmbeddingPolicy(manifest);
+    worker.injectEmbedding({ frameId: 1, capturedAtMs: 1000, nowMs: 1010, embedding: [0.1, 0.2] });
+
+    class MockTensor {
+      constructor(public type: string, public data: Float32Array, public dims: number[]) {}
+    }
+    (worker as any).ortPromise = Promise.resolve({ Tensor: MockTensor });
+
+    // Mismatched output length (2 instead of 7) rejected
+    (worker as any).policySession = {
+      inputNames: ['observation'],
+      outputNames: ['joint_positions'],
+      run: async () => ({ joint_positions: { data: new Float32Array([0.1, 0.2]) } }),
+    };
+    await expect(
+      worker.runVideoEmbeddingPolicyStep({ nowMs: 1020, state: [0, 0, 0, 0, 0, 0, 0] })
+    ).rejects.toThrow(/INVALID_ACTION_DIM/);
+
+    // Valid 7-DOF output applied directly via stepSimulation in joint space (no Cartesian slicing)
+    const targetJoints = [0.1, -0.2, 0.3, -0.4, 0.5, 1.2, -0.3];
+    (worker as any).policySession = {
+      inputNames: ['observation'],
+      outputNames: ['joint_positions'],
+      run: async () => ({ joint_positions: { data: new Float32Array(targetJoints) } }),
+    };
+    const steppedTargets: number[][] = [];
+    (worker as any).model = {};
+    (worker as any).data = {};
+    (worker as any).idx = { dof: 7 };
+    (worker as any).stepSimulation = (q: number[]) => {
+      steppedTargets.push(q);
+    };
+
+    const res = await worker.runVideoEmbeddingPolicyStep({
+      nowMs: 1020,
+      state: [0, 0, 0, 0, 0, 0, 0],
+      applyJointAction: true,
+    });
+    expect(res.status).toBe('ok');
+    expect(steppedTargets).toHaveLength(1);
+    expect(steppedTargets[0].map((v) => Number(v.toFixed(2)))).toEqual(targetJoints);
+  });
+
+  it('P2 & P13: returns warming_up during T>1 startup and recovers after long capture gaps by evicting expired frames', async () => {
+    const worker = new PhysicsEngineWorker();
+    const manifest = makeVideoEmbeddingManifest({
+      state_dim: 2,
+      action_dim: 2,
+      inputs: {
+        state: { name: 'observation.state', shape: [1, 2], dtype: 'float32' },
+        observation: { name: 'observation', shape: [1, 2 + 2 * 4], dtype: 'float32' },
+      },
+      outputs: {
+        joint_positions: { name: 'joint_positions', shape: [1, 2], dtype: 'float32' },
+      },
+      vision: {
+        embedding_dim: 2,
+        history_len: 4,
+        max_staleness_ms: 300,
+        max_window_span_ms: 700,
+      },
+    });
+    worker.configureVideoEmbeddingPolicy(manifest);
+    class MockTensor {
+      constructor(public type: string, public data: Float32Array, public dims: number[]) {}
+    }
+    (worker as any).ortPromise = Promise.resolve({ Tensor: MockTensor });
+    (worker as any).policySession = {
+      inputNames: ['observation'],
+      outputNames: ['joint_positions'],
+      run: async () => ({ joint_positions: { data: new Float32Array([0.4, -0.4]) } }),
+    };
+
+    // P2: 2 of 4 frames -> warming_up without throwing INCOMPLETE_WINDOW
+    worker.injectEmbedding({ frameId: 1, capturedAtMs: 1000, nowMs: 1010, embedding: [1, 1] });
+    worker.injectEmbedding({ frameId: 2, capturedAtMs: 1100, nowMs: 1110, embedding: [2, 2] });
+    const warm1 = await worker.runVideoEmbeddingPolicyStep({ nowMs: 1120, state: [0, 0] });
+    expect(warm1.status).toBe('warming_up');
+    expect(warm1.frames).toBe(2);
+    expect(warm1.required).toBe(4);
+    expect(warm1.jointPositions).toBeNull();
+
+    // Finish initial warm-up
+    worker.injectEmbedding({ frameId: 3, capturedAtMs: 1200, nowMs: 1210, embedding: [3, 3] });
+    worker.injectEmbedding({ frameId: 4, capturedAtMs: 1300, nowMs: 1310, embedding: [4, 4] });
+    const ok1 = await worker.runVideoEmbeddingPolicyStep({ nowMs: 1320, state: [0, 0] });
+    expect(ok1.status).toBe('ok');
+
+    // P13: Long 3-second capture outage -> fresh frame arrives at 4300ms (evicts stale 1000..1300)
+    worker.injectEmbedding({ frameId: 5, capturedAtMs: 4300, nowMs: 4310, embedding: [5, 5] });
+    expect(worker.getEmbeddingBuffer()!.size()).toBe(1);
+    const rewarm = await worker.runVideoEmbeddingPolicyStep({ nowMs: 4320, state: [0, 0] });
+    expect(rewarm.status).toBe('warming_up');
+    expect(rewarm.frames).toBe(1);
+
+    worker.injectEmbedding({ frameId: 6, capturedAtMs: 4400, nowMs: 4410, embedding: [6, 6] });
+    worker.injectEmbedding({ frameId: 7, capturedAtMs: 4500, nowMs: 4510, embedding: [7, 7] });
+    worker.injectEmbedding({ frameId: 8, capturedAtMs: 4600, nowMs: 4610, embedding: [8, 8] });
+    const recovered = await worker.runVideoEmbeddingPolicyStep({ nowMs: 4620, state: [0, 0] });
+    expect(recovered.status).toBe('ok');
+    expect(Array.from(recovered.assembledInput!).slice(2)).toEqual([5, 5, 6, 6, 7, 7, 8, 8]);
+  });
+
+  it('P3: honors canonical normalization.state_mean/state_std and action_mean/action_std', async () => {
+    const manifest = validateVideoEmbeddingManifest(
+      makeVideoEmbeddingManifest({
+        state_dim: 2,
+        action_dim: 2,
+        inputs: {
+          state: { name: 'observation.state', shape: [1, 2], dtype: 'float32' },
+          observation: { name: 'observation', shape: [1, 4], dtype: 'float32' },
+        },
+        outputs: {
+          joint_positions: { name: 'joint_positions', shape: [1, 2], dtype: 'float32' },
+        },
+        normalization: {
+          state_mean: [1.0, -2.0],
+          state_std: [0.5, 4.0],
+          action_mean: [0.5, -1.0],
+          action_std: [2.0, 0.25],
+        },
+        vision: {
+          embedding_dim: 2,
+          history_len: 1,
+          max_staleness_ms: 300,
+          max_window_span_ms: 700,
+        },
+      })
+    );
+
+    const assembled = assemblePolicyInputWithEmbedding({
+      state: [2.0, 2.0], // [(2-1)/0.5, (2-(-2))/4] = [2.0, 1.0]
+      window: [[0.3, 0.4]],
+      manifest,
+    });
+    expect(Array.from(assembled).map((v) => Number(v.toFixed(4)))).toEqual([2.0, 1.0, 0.3, 0.4]);
+
+    const denorm = denormalizePolicyAction([1.5, -4.0], manifest);
+    // [1.5*2.0 + 0.5, -4.0*0.25 + (-1.0)] = [3.5, -2.0]
+    expect(Array.from(denorm).map((v) => Number(v.toFixed(4)))).toEqual([3.5, -2.0]);
+  });
+
+  it('P5, P6, P14, P15: enforces preprocess SHA-256, uses actual source dims, buffers 5D temporal clips, and supports nearest-neighbor resize', async () => {
+    // P5: unhashed inline preprocess_config rejected
+    const worker = new PhysicsEngineWorker();
+    expect(() =>
+      worker.configureVideoEmbeddingPolicy(
+        makeVideoEmbeddingManifest({
+          vision: {
+            preprocess_config: { width: 4, height: 4 },
+          },
+        })
+      )
+    ).toThrow(/PREPROCESS_CONFIG_UNVERIFIED/);
+    expect(() =>
+      worker.configureVideoEmbeddingPolicy(makeVideoEmbeddingManifest(), { width: 4, height: 4 })
+    ).toThrow(/PREPROCESS_CONFIG_UNVERIFIED/);
+
+    // P5: mismatched SHA-256 rejected during encoder verification
+    const badJson = JSON.stringify({ width: 4, height: 4 });
+    worker.configureVideoEmbeddingPolicy(
+      makeVideoEmbeddingManifest({
+        state_dim: 2,
+        action_dim: 2,
+        inputs: {
+          state: { name: 'observation.state', shape: [1, 2], dtype: 'float32' },
+          observation: { name: 'observation', shape: [1, 4], dtype: 'float32' },
+        },
+        outputs: { joint_positions: { name: 'joint_positions', shape: [1, 2], dtype: 'float32' } },
+        vision: { embedding_dim: 2, history_len: 1, preprocess_config_sha256: 'c'.repeat(64) },
+      }),
+      badJson
+    );
+    class MockTensor {
+      constructor(public type: string, public data: Float32Array, public dims: number[]) {}
+    }
+    (worker as any).ortPromise = Promise.resolve({ Tensor: MockTensor });
+    (worker as any).encoderSession = {
+      inputNames: ['image'],
+      outputNames: ['embedding'],
+      run: async () => ({ embedding: { data: new Float32Array([1, 2]) } }),
+    };
+    (worker as any).policySession = {
+      inputNames: ['observation'],
+      outputNames: ['joint_positions'],
+      run: async () => ({ joint_positions: { data: new Float32Array([0, 0]) } }),
+    };
+    await expect(
+      worker.runVideoEmbeddingPolicyStep({
+        frame: new Uint8Array(64 * 64 * 4),
+        width: 64,
+        height: 64,
+        nowMs: 1000,
+        capturedAtMs: 990,
+      })
+    ).rejects.toThrow(/ARTIFACT_SHA256_MISMATCH/);
+
+    // P15: nearest vs bilinear resize produces exact nearest-neighbor pixels
+    const src2x2 = new Uint8Array([
+      0, 0, 0, 255,   255, 0, 0, 255,
+      0, 255, 0, 255, 0, 0, 255, 255,
+    ]);
+    const nearestCfg = parsePreprocessConfig({
+      width: 4,
+      height: 4,
+      mean: [0, 0, 0],
+      std: [1, 1, 1],
+      scale: 1 / 255,
+      layout: 'NCHW',
+      resize_mode: 'nearest',
+    });
+    const bilinearCfg = parsePreprocessConfig({
+      width: 4,
+      height: 4,
+      mean: [0, 0, 0],
+      std: [1, 1, 1],
+      scale: 1 / 255,
+      layout: 'NCHW',
+      resize_mode: 'bilinear',
+    });
+    const nearestOut = preprocessFrameForEncoder(src2x2, 2, 2, nearestCfg);
+    const bilinearOut = preprocessFrameForEncoder(src2x2, 2, 2, bilinearCfg);
+    // Nearest pixel (0, 1) snaps sharply to 0.0 (col 0) whereas bilinear blends 0.25
+    expect(nearestOut[1]).toBe(0);
+    expect(bilinearOut[1]).toBeCloseTo(0.25, 5);
+
+    // P6 + P14: 64x64 RGBA source frame resized to 224x224 with temporal_frames=3 -> 5D [1, 3, 3, 224, 224]
+    const clipPpJson = JSON.stringify({
+      width: 224,
+      height: 224,
+      mean: [0, 0, 0],
+      std: [1, 1, 1],
+      scale: 1 / 255,
+      layout: 'NTCHW',
+      temporal_frames: 3,
+      resize_mode: 'nearest',
+    });
+    const clipPpSha = crypto.createHash('sha256').update(clipPpJson).digest('hex');
+    const clipWorker = new PhysicsEngineWorker();
+    clipWorker.configureVideoEmbeddingPolicy(
+      makeVideoEmbeddingManifest({
+        state_dim: 2,
+        action_dim: 2,
+        inputs: {
+          state: { name: 'observation.state', shape: [1, 2], dtype: 'float32' },
+          observation: { name: 'observation', shape: [1, 4], dtype: 'float32' },
+        },
+        outputs: { joint_positions: { name: 'joint_positions', shape: [1, 2], dtype: 'float32' } },
+        vision: {
+          embedding_dim: 2,
+          history_len: 1,
+          preprocess_config_sha256: clipPpSha,
+        },
+      }),
+      clipPpJson
+    );
+    (clipWorker as any).ortPromise = Promise.resolve({ Tensor: MockTensor });
+    const seenClipDims: number[][] = [];
+    (clipWorker as any).encoderSession = {
+      inputNames: ['clip'],
+      outputNames: ['embedding'],
+      run: async (feeds: Record<string, any>) => {
+        seenClipDims.push(feeds.clip.dims);
+        return { embedding: { data: new Float32Array([0.9, 0.1]) } };
+      },
+    };
+    (clipWorker as any).policySession = {
+      inputNames: ['observation'],
+      outputNames: ['joint_positions'],
+      run: async () => ({ joint_positions: { data: new Float32Array([0.5, -0.5]) } }),
+    };
+
+    // Pass 64x64 RGBA buffer without explicit width/height (like Viewport3D) -> infers 64x64, NOT 224x224!
+    const rgba64 = new Uint8Array(64 * 64 * 4);
+    const w1 = await clipWorker.runVideoEmbeddingPolicyStep({ frame: rgba64, capturedAtMs: 100, nowMs: 110, state: [0, 0] });
+    const w2 = await clipWorker.runVideoEmbeddingPolicyStep({ frame: rgba64, capturedAtMs: 200, nowMs: 210, state: [0, 0] });
+    expect(w1.status).toBe('warming_up');
+    expect(w1.frames).toBe(1);
+    expect(w2.status).toBe('warming_up');
+    expect(w2.frames).toBe(2);
+    expect(seenClipDims).toHaveLength(0);
+
+    const w3 = await clipWorker.runVideoEmbeddingPolicyStep({ frame: rgba64, capturedAtMs: 300, nowMs: 310, state: [0, 0] });
+    expect(w3.status).toBe('ok');
+    expect(seenClipDims).toEqual([[1, 3, 3, 224, 224]]);
+
+    // NCTHW layout produces [1, 3, T_clip, H, W]
+    const ncthwCfg = parsePreprocessConfig({ width: 2, height: 2, layout: 'NCTHW', temporal_frames: 2 });
+    const ncthwClip = assembleTemporalClipTensor(
+      [new Float32Array(12).fill(1), new Float32Array(12).fill(2)],
+      ncthwCfg
+    );
+    expect(ncthwClip.shape).toEqual([1, 3, 2, 2, 2]);
+  });
+
+  it('P7, P9, P10, P11: enforces oldest-frame age + fps_staleness_budget_ms, post-encoder clock sample, encoderless injected execution, and monotonic frameId advance', async () => {
+    // P7: oldest-frame age & fps_staleness_budget_ms
+    const p7Manifest = validateVideoEmbeddingManifest(
+      makeVideoEmbeddingManifest({
+        vision: {
+          embedding_dim: 2,
+          history_len: 2,
+          max_staleness_ms: 300,
+          fps_staleness_budget_ms: 150,
+          max_window_span_ms: 700,
+        },
+      })
+    );
+    const p7Buf = new EmbeddingWindowBuffer(p7Manifest);
+    p7Buf.push({ frameId: 1, capturedAtMs: 1000, embedding: [1, 1] }, 1050);
+    p7Buf.push({ frameId: 2, capturedAtMs: 1550, embedding: [2, 2] }, 1600);
+    // At nowMs=1680: newest age = 130 <= 150, BUT oldest age = 680 <= 700 (ok)
+    expect(p7Buf.getWindow(1680)).toHaveLength(2);
+    // At nowMs=1701: newest age = 151 > fps_staleness_budget_ms (150) -> STALE_EMBEDDING
+    expect(() => p7Buf.getWindow(1701)).toThrow(/STALE_EMBEDDING/);
+
+    // Oldest frame age > max_window_span_ms even when newest is within fps_staleness_budget_ms:
+    const p7BufSpan = new EmbeddingWindowBuffer(
+      validateVideoEmbeddingManifest(
+        makeVideoEmbeddingManifest({
+          vision: {
+            embedding_dim: 2,
+            history_len: 2,
+            max_staleness_ms: 300,
+            fps_staleness_budget_ms: 250,
+            max_window_span_ms: 700,
+          },
+        })
+      )
+    );
+    p7BufSpan.push({ frameId: 1, capturedAtMs: 1000, embedding: [1, 1] }, 1050);
+    p7BufSpan.push({ frameId: 2, capturedAtMs: 1600, embedding: [2, 2] }, 1650);
+    // At nowMs=1750: newest age = 150 <= 250, span(1600-1000)=600 <= 700, BUT nowMs - oldest = 750 > 700!
+    expect(() => p7BufSpan.getWindow(1750)).toThrow(/WINDOW_SPAN_EXCEEDED/);
+
+    // P9: Post-encoder clock re-sample catches encoder latency exceeding staleness budget
+    const ppJson = JSON.stringify({ width: 2, height: 2, layout: 'NCHW' });
+    const ppSha = crypto.createHash('sha256').update(ppJson).digest('hex');
+    const p9Worker = new PhysicsEngineWorker();
+    p9Worker.configureVideoEmbeddingPolicy(
+      makeVideoEmbeddingManifest({
+        state_dim: 2,
+        action_dim: 2,
+        inputs: {
+          state: { name: 'observation.state', shape: [1, 2], dtype: 'float32' },
+          observation: { name: 'observation', shape: [1, 4], dtype: 'float32' },
+        },
+        outputs: { joint_positions: { name: 'joint_positions', shape: [1, 2], dtype: 'float32' } },
+        vision: {
+          embedding_dim: 2,
+          history_len: 1,
+          max_staleness_ms: 100,
+          max_window_span_ms: 700,
+          preprocess_config_sha256: ppSha,
+        },
+      }),
+      ppJson
+    );
+    class MockTensor {
+      constructor(public type: string, public data: Float32Array, public dims: number[]) {}
+    }
+    (p9Worker as any).ortPromise = Promise.resolve({ Tensor: MockTensor });
+    let fakeClock = 2000;
+    const perfSpy = vi.spyOn(performance, 'now').mockImplementation(() => fakeClock);
+    try {
+      (p9Worker as any).encoderSession = {
+        inputNames: ['image'],
+        outputNames: ['embedding'],
+        run: async () => {
+          fakeClock += 250; // encoder took 250ms > max_staleness_ms=100ms
+          return { embedding: { data: new Float32Array([0.1, 0.2]) } };
+        },
+      };
+      (p9Worker as any).policySession = {
+        inputNames: ['observation'],
+        outputNames: ['joint_positions'],
+        run: async () => ({ joint_positions: { data: new Float32Array([0, 0]) } }),
+      };
+      await expect(
+        p9Worker.runVideoEmbeddingPolicyStep({
+          frame: new Uint8Array(2 * 2 * 4),
+          width: 2,
+          height: 2,
+          state: [0, 0],
+        })
+      ).rejects.toThrow(/STALE_EMBEDDING/);
+    } finally {
+      perfSpy.mockRestore();
+    }
+
+    // P10 & P11: Encoderless injected-feature execution + monotonic frameId advance
+    const p10Worker = new PhysicsEngineWorker();
+    p10Worker.configureVideoEmbeddingPolicy(
+      makeVideoEmbeddingManifest({
+        state_dim: 2,
+        action_dim: 2,
+        inputs: {
+          state: { name: 'observation.state', shape: [1, 2], dtype: 'float32' },
+          observation: { name: 'observation', shape: [1, 4], dtype: 'float32' },
+        },
+        outputs: { joint_positions: { name: 'joint_positions', shape: [1, 2], dtype: 'float32' } },
+        vision: {
+          embedding_dim: 2,
+          history_len: 1,
+          max_staleness_ms: 300,
+          max_window_span_ms: 700,
+        },
+      })
+    );
+    (p10Worker as any).ortPromise = Promise.resolve({ Tensor: MockTensor });
+    (p10Worker as any).policySession = {
+      inputNames: ['observation'],
+      outputNames: ['joint_positions'],
+      run: async () => ({ joint_positions: { data: new Float32Array([0.7, -0.7]) } }),
+    };
+
+    p10Worker.injectEmbedding({ frameId: 42, capturedAtMs: 3000, nowMs: 3010, embedding: [0.3, 0.4] });
+    // P11: nextCameraFrameId advanced past injected frameId
+    expect(p10Worker.getNextCameraFrameId()).toBe(43);
+
+    // P10: runs policy.onnx directly from injected window without encoderSession
+    const p10Res = await p10Worker.runVideoEmbeddingPolicyStep({ nowMs: 3020, state: [0, 0] });
+    expect(p10Res.status).toBe('ok');
+    expect(Array.from(p10Res.jointPositions!).map((v) => Number(v.toFixed(1)))).toEqual([0.7, -0.7]);
+  });
+
+  it('P8: exporter validates width budget, staleness/window bounds, action_space, SHA-256 digests, and rejects .rmlp', () => {
+    const lvl5 = getLevel(5)!;
+    const cfg5: JobRunConfig = {
+      toolId: 'suction',
+      speedScale: 0.3,
+      linearSpeedMps: 0.04,
+      keepoutActive: true,
+      policyEnabled: true,
+    };
+    const makeExportBundle = (manifestOverrides: Record<string, any> = {}, bundleOverrides: Record<string, any> = {}) => ({
+      format: 'rebot-playground-bundle/v1' as const,
+      bundle_id: 'export_check',
+      robot: 'b601dm' as const,
+      scene_id: 'level5_policy',
+      tool_id: 'suction',
+      mjcf_xml: '<mujoco/>',
+      scene_manifest: { keepout_boxes: [] },
+      tool_manifest: {},
+      model_onnx_rel: './policy.onnx',
+      policy_manifest: makeVideoEmbeddingManifest(manifestOverrides),
+      ...bundleOverrides,
+    });
+
+    expect(() =>
+      buildDeployProfileJson(cfg5, lvl5, undefined, makeExportBundle({ vision: { embedding_dim: 256, history_len: 4 } }))
+    ).toThrow(/WIDTH_BUDGET_EXCEEDED/);
+    expect(() =>
+      buildDeployProfileJson(cfg5, lvl5, undefined, makeExportBundle({ vision: { max_staleness_ms: 501 } }))
+    ).toThrow(/max_staleness_ms/);
+    expect(() =>
+      buildDeployProfileJson(cfg5, lvl5, undefined, makeExportBundle({ vision: { max_window_span_ms: 2001 } }))
+    ).toThrow(/max_window_span_ms/);
+    expect(() =>
+      buildDeployProfileJson(cfg5, lvl5, undefined, makeExportBundle({ vision: { encoder_artifact_sha256: 'bad' } }))
+    ).toThrow(/encoder_artifact_sha256/);
+    expect(() =>
+      buildDeployProfileJson(cfg5, lvl5, undefined, makeExportBundle({ action_space: 'cartesian_xy_target' }))
+    ).toThrow(/UNSUPPORTED_ACTION_SPACE/);
+    expect(() =>
+      buildDeployProfileJson(cfg5, lvl5, undefined, makeExportBundle({}, { model_onnx_rel: './arm.rmlp' }))
+    ).toThrow(/WASM_RMLP_UNSUPPORTED/);
+    // P-R2-10: reject non-integer fps_staleness_budget_ms and history_len > 1 with max_window_span_ms < max_staleness_ms
+    expect(() =>
+      buildDeployProfileJson(
+        cfg5,
+        lvl5,
+        undefined,
+        makeExportBundle({ vision: { fps_staleness_budget_ms: 120.5 } })
+      )
+    ).toThrow(/fps_staleness_budget_ms/);
+    expect(() =>
+      buildDeployProfileJson(
+        cfg5,
+        lvl5,
+        undefined,
+        makeExportBundle({ vision: { history_len: 4, max_staleness_ms: 400, max_window_span_ms: 300 } })
+      )
+    ).toThrow(/max_window_span_ms/);
+
+    const fpsProfile = buildDeployProfileJson(
+      cfg5,
+      lvl5,
+      undefined,
+      makeExportBundle({ vision: { fps_staleness_budget_ms: 150 } })
+    );
+    expect(fpsProfile.vision.fps_staleness_budget_ms).toBe(150);
+    expect(buildPython38MainPy(fpsProfile)).toContain('"fps_staleness_budget_ms": 150');
+  });
+
+  it('P-R2-3, P-R2-4, P-R2-5, P-R2-7, P-R2-8, P-R2-9, P-R2-10, P-R2-11, P-R2-12, P-R2-14, P-R2-16: enforces strict output names, continuous encoder capture, CAMERA_FRAME_TIMEOUT, goal-driven completion, preprocess aliases, post-policy freshness, and atomic frameId', async () => {
+    class MockTensor {
+      constructor(public type: string, public data: Float32Array, public dims: number[]) {}
+    }
+
+    // P-R2-10 in worker: reject non-integer fps_staleness_budget_ms and history_len > 1 with max_window_span_ms < max_staleness_ms
+    expect(() =>
+      validateVideoEmbeddingManifest(
+        makeVideoEmbeddingManifest({ vision: { fps_staleness_budget_ms: 123.4 } })
+      )
+    ).toThrow(/fps_staleness_budget_ms/);
+    expect(() =>
+      validateVideoEmbeddingManifest(
+        makeVideoEmbeddingManifest({
+          vision: { history_len: 3, max_staleness_ms: 400, max_window_span_ms: 300 },
+        })
+      )
+    ).toThrow(/max_window_span_ms/);
+
+    // P-R2-11 & P-R2-12: resize_method / interpolation / clip_len aliases + aligned nearest sampling
+    const aliasCfg = parsePreprocessConfig({
+      width: 4,
+      height: 4,
+      resize_method: 'nearest',
+      interpolation: 'nearest',
+      clip_len: 3,
+      layout: 'NTCHW',
+    });
+    expect(aliasCfg.resizeMode).toBe('nearest');
+    expect(aliasCfg.temporalFrames).toBe(3);
+
+    // 4x2 source -> 2x2 nearest aligned center: x=0 -> floor((0.5)*4/2)=1, x=1 -> floor((1.5)*4/2)=3
+    const src4x2 = new Uint8Array([
+      10, 0, 0,  20, 0, 0,  30, 0, 0,  40, 0, 0,
+      50, 0, 0,  60, 0, 0,  70, 0, 0,  80, 0, 0,
+    ]);
+    const alignedCfg = parsePreprocessConfig({
+      width: 2,
+      height: 2,
+      mean: [0, 0, 0],
+      std: [1, 1, 1],
+      scale: 1.0,
+      interpolation: 'nearest',
+      layout: 'NCHW',
+    });
+    const alignedOut = preprocessFrameForEncoder(src4x2, 4, 2, alignedCfg);
+    expect(Array.from(alignedOut.subarray(0, 4))).toEqual([20, 40, 60, 80]);
+
+    // P-R2-3: reject policy output lacking joint_positions / action
+    const p3Worker = new PhysicsEngineWorker();
+    p3Worker.configureVideoEmbeddingPolicy(
+      makeVideoEmbeddingManifest({
+        state_dim: 2,
+        action_dim: 2,
+        inputs: {
+          state: { name: 'observation.state', shape: [1, 2], dtype: 'float32' },
+          observation: { name: 'observation', shape: [1, 4], dtype: 'float32' },
+        },
+        outputs: {},
+        vision: { embedding_dim: 2, history_len: 1, max_staleness_ms: 300, max_window_span_ms: 700 },
+      })
+    );
+    p3Worker.injectEmbedding({ frameId: 1, capturedAtMs: 1000, nowMs: 1010, embedding: [0.1, 0.2] });
+    (p3Worker as any).ortPromise = Promise.resolve({ Tensor: MockTensor });
+    (p3Worker as any).policySession = {
+      inputNames: ['observation'],
+      outputNames: ['confidence'],
+      run: async () => ({ confidence: { data: new Float32Array([0.9, 0.8]) } }),
+    };
+    await expect(
+      p3Worker.runVideoEmbeddingPolicyStep({ nowMs: 1020, state: [0, 0] })
+    ).rejects.toThrow(/POLICY_OUTPUT_MISSING/);
+
+    // P-R2-7 + P-R2-8 + P-R2-14 + P-R2-16
+    const ppJson = JSON.stringify({ width: 2, height: 2, layout: 'NCHW' });
+    const ppSha = crypto.createHash('sha256').update(ppJson).digest('hex');
+    const encWorker = new PhysicsEngineWorker();
+    encWorker.configureVideoEmbeddingPolicy(
+      makeVideoEmbeddingManifest({
+        state_dim: 2,
+        action_dim: 2,
+        inputs: {
+          state: { name: 'observation.state', shape: [1, 2], dtype: 'float32' },
+          observation: { name: 'observation', shape: [1, 4], dtype: 'float32' },
+        },
+        outputs: { joint_positions: { name: 'joint_positions', shape: [1, 2], dtype: 'float32' } },
+        vision: {
+          embedding_dim: 2,
+          history_len: 1,
+          max_staleness_ms: 150,
+          max_window_span_ms: 700,
+          preprocess_config_sha256: ppSha,
+        },
+      }),
+      ppJson
+    );
+    (encWorker as any).ortPromise = Promise.resolve({ Tensor: MockTensor });
+
+    let encCalls = 0;
+    (encWorker as any).encoderSession = {
+      inputNames: ['image'],
+      outputNames: ['embedding'],
+      run: async () => {
+        encCalls += 1;
+        return { embedding: { data: new Float32Array([encCalls, encCalls * 2]) } };
+      },
+    };
+    (encWorker as any).policySession = {
+      inputNames: ['observation'],
+      outputNames: ['joint_positions'],
+      run: async () => ({ joint_positions: { data: new Float32Array([0.1, 0.2]) } }),
+    };
+
+    // P-R2-16: failed push (stale) does NOT advance nextCameraFrameId
+    await expect(
+      encWorker.runVideoEmbeddingPolicyStep({
+        frame: new Uint8Array(2 * 2 * 4),
+        width: 2,
+        height: 2,
+        capturedAtMs: 1000,
+        nowMs: 1500, // stale > 150ms
+        state: [0, 0],
+      })
+    ).rejects.toThrow(/STALE_EMBEDDING/);
+    expect(encWorker.getNextCameraFrameId()).toBe(1);
+
+    // P-R2-7 & P-R2-8: With local encoder, step without options.frame requests camera frame even when buffer.isReady() is true, and throws CAMERA_FRAME_TIMEOUT when camera returns null
+    let camRequestCount = 0;
+    (encWorker as any).requestCameraFrameWithMeta = async () => {
+      camRequestCount += 1;
+      if (camRequestCount === 1) {
+        return { frame: new Uint8Array(2 * 2 * 4), width: 2, height: 2 };
+      }
+      return null;
+    };
+    const step1 = await encWorker.runVideoEmbeddingPolicyStep({
+      capturedAtMs: 2000,
+      nowMs: 2010,
+      state: [0, 0],
+    });
+    expect(step1.status).toBe('ok');
+    expect(encWorker.getNextCameraFrameId()).toBe(2);
+    expect(encWorker.getEmbeddingBuffer()!.isReady()).toBe(true);
+    // Second step STILL tries to capture fresh frame and rejects with CAMERA_FRAME_TIMEOUT on null
+    await expect(
+      encWorker.runVideoEmbeddingPolicyStep({ capturedAtMs: 2050, nowMs: 2060, state: [0, 0] })
+    ).rejects.toThrow(/CAMERA_FRAME_TIMEOUT/);
+    expect(camRequestCount).toBe(2);
+
+    // P-R2-14: Re-checks window freshness after await policySession.run(...) before applying joints
+    let p14Clock = 5000;
+    const p14Spy = vi.spyOn(performance, 'now').mockImplementation(() => p14Clock);
+    let appliedJoints = 0;
+    try {
+      (encWorker as any).encoderSession = null;
+      (encWorker as any).requestCameraFrameWithMeta = async () => null;
+      encWorker.injectEmbedding({ frameId: 50, capturedAtMs: 5000, nowMs: 5000, embedding: [1, 1] });
+      (encWorker as any).policySession = {
+        inputNames: ['observation'],
+        outputNames: ['joint_positions'],
+        run: async () => {
+          p14Clock += 300; // policy inference exceeded max_staleness_ms=150
+          return { joint_positions: { data: new Float32Array([0.5, 0.5]) } };
+        },
+      };
+      (encWorker as any).applyPolicyJointPositions = () => {
+        appliedJoints += 1;
+      };
+      await expect(
+        encWorker.runVideoEmbeddingPolicyStep({ state: [0, 0], applyJointAction: true })
+      ).rejects.toThrow(/STALE_EMBEDDING/);
+      expect(appliedJoints).toBe(0);
+    } finally {
+      p14Spy.mockRestore();
+    }
+
+    // P-R2-4 & P-R2-9: Injected-ready window skips requestCameraFrameWithMeta and does NOT force task_completed=true when goal is unmet
+    const progWorker = new PhysicsEngineWorker();
+    await progWorker.init('./public');
+    const l5Bundle = JSON.parse(
+      fs.readFileSync(path.resolve(process.cwd(), 'public/bundles/level5_policy/bundle.json'), 'utf8')
+    );
+    l5Bundle.bundle_url = path.resolve(process.cwd(), 'public/bundles/level5_policy') + '/';
+    l5Bundle.policy_manifest = makeVideoEmbeddingManifest({
+      state_dim: 7,
+      action_dim: 7,
+      inputs: {
+        state: { name: 'observation.state', shape: [1, 7], dtype: 'float32' },
+        observation: { name: 'observation', shape: [1, 7 + 2 * 2], dtype: 'float32' },
+      },
+      outputs: { joint_positions: { name: 'joint_positions', shape: [1, 7], dtype: 'float32' } },
+      vision: { embedding_dim: 2, history_len: 2, max_staleness_ms: 500, max_window_span_ms: 1000 },
+    });
+    await progWorker.loadBundle(l5Bundle, 42);
+    // Inject after loadBundle (since loadBundle resets buffer)
+    const nowReal = performance.now();
+    progWorker.injectEmbedding({ frameId: 1, capturedAtMs: nowReal - 50, nowMs: nowReal, embedding: [0.1, 0.2] });
+    progWorker.injectEmbedding({ frameId: 2, capturedAtMs: nowReal - 10, nowMs: nowReal, embedding: [0.3, 0.4] });
+    (progWorker as any).ortPromise = Promise.resolve({ Tensor: MockTensor });
+    (progWorker as any).policySession = {
+      inputNames: ['observation'],
+      outputNames: ['joint_positions'],
+      run: async () => ({
+        joint_positions: { data: new Float32Array([0.0, -1.167, -1.565, 1.88, 0.0, Math.PI / 2, 0.0]) },
+      }),
+    };
+    let camCalledInMode3b = 0;
+    (progWorker as any).requestCameraFrameWithMeta = async () => {
+      camCalledInMode3b += 1;
+      return null;
+    };
+    const l5Cfg: JobRunConfig = {
+      ...getLevel(5)!.recommendedConfig,
+      toolId: 'suction',
+      speedScale: 0.35,
+      linearSpeedMps: 0.04,
+      keepoutActive: true,
+      policyEnabled: true,
+    };
+    await progWorker.setConfig(l5Cfg);
+    const runRes = await progWorker.runJobProgram(l5Cfg, undefined, true);
+    expect(camCalledInMode3b).toBe(0);
+    expect(runRes.stagesCompleted.policy_joint_step).toBe(true);
+    expect(runRes.stagesCompleted.task_completed).toBe(false);
+    expect(runRes.success).toBe(false);
   });
 });

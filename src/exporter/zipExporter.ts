@@ -83,6 +83,19 @@ export interface DeployProfileV1 {
     onnx_servo: boolean;
     ion_budget_mb: number;
     ion_limit_mb: number;
+    source?: 'video_embedding';
+    layout?: 'embedding_v1';
+    action_space?: 'joint_positions';
+    state_dim?: number;
+    embedding_dim?: number;
+    history_len?: number;
+    max_staleness_ms?: number;
+    fps_staleness_budget_ms?: number;
+    max_window_span_ms?: number;
+    encoder_artifact_sha256?: string;
+    preprocess_config_sha256?: string;
+    live_execution_mode?: 'live_gated';
+    wasm_note?: string;
   };
   program: {
     cycles?: number;
@@ -99,6 +112,180 @@ export interface DeployProfileV1 {
     workflow?: SandboxWorkflowSpec;
     sandbox_scene?: SandboxSceneSpec;
     sandbox_blocks?: SandboxBlock[];
+  };
+}
+
+const HEX_SHA256_RE = /^[0-9a-fA-F]{64}$/;
+const MAX_WASM_POLICY_INPUT_WIDTH = 1024;
+const MAX_EMBEDDING_STALENESS_MS = 500;
+const MAX_EMBEDDING_WINDOW_SPAN_MS = 2000;
+const DEFAULT_POLICY_STATE_DIM = 7;
+
+interface VideoEmbeddingDeployMeta {
+  source: 'video_embedding';
+  layout: 'embedding_v1';
+  action_space: 'joint_positions';
+  state_dim: number;
+  embedding_dim: number;
+  history_len: number;
+  max_staleness_ms: number;
+  fps_staleness_budget_ms?: number;
+  max_window_span_ms: number;
+  encoder_artifact_sha256: string;
+  preprocess_config_sha256: string;
+  live_execution_mode: 'live_gated';
+  wasm_note: string;
+}
+
+function isRmlpExportReference(value: unknown): boolean {
+  if (typeof value !== 'string') return false;
+  const clean = value.trim().split(/[?#]/)[0].toLowerCase();
+  return clean.endsWith('.rmlp') || clean === 'rmlp' || clean.startsWith('rebot-rmlp');
+}
+
+function extractVideoEmbeddingProfileMeta(
+  config: JobRunConfig,
+  bundle?: BundleFile
+): VideoEmbeddingDeployMeta | null {
+  const manifest =
+    bundle?.policy_manifest ??
+    (config as unknown as { policyManifest?: any; policy_manifest?: any }).policyManifest ??
+    (config as unknown as { policy_manifest?: any }).policy_manifest;
+
+  const rmlpCandidates = [
+    bundle?.model_onnx_rel,
+    (bundle as any)?.model_file,
+    (manifest as any)?.model_onnx_rel,
+    (manifest as any)?.model_file,
+    (manifest as any)?.format,
+    (manifest as any)?.model_format,
+    (manifest as any)?.policy_type,
+    (manifest as any)?.vision?.source,
+  ];
+  for (const cand of rmlpCandidates) {
+    if (isRmlpExportReference(cand)) {
+      throw new Error(
+        `WASM_RMLP_UNSUPPORTED: Browser WASM and playground exporter reject .rmlp policy references (${String(cand)}).`
+      );
+    }
+  }
+
+  if (!manifest || typeof manifest !== 'object') return null;
+  const vision = (manifest as any).vision;
+  if (!vision || typeof vision !== 'object' || vision.source !== 'video_embedding') {
+    return null;
+  }
+
+  if ((manifest as any).format !== 'rebot-onnx-policy/v1') {
+    throw new Error(
+      `INVALID_MANIFEST: expected format 'rebot-onnx-policy/v1', got '${String((manifest as any).format)}'`
+    );
+  }
+  if ((manifest as any).action_space !== 'joint_positions') {
+    throw new Error(
+      `UNSUPPORTED_ACTION_SPACE: video_embedding policy requires action_space === 'joint_positions', got '${String((manifest as any).action_space)}'`
+    );
+  }
+
+  const layout = vision.layout;
+  const embeddingDim = vision.embedding_dim ?? (manifest as any).embedding_dim;
+  const historyLen = vision.history_len ?? (manifest as any).history_len;
+  const encoderSha = vision.encoder_artifact_sha256 ?? (manifest as any).encoder_artifact_sha256;
+  const preprocessSha = vision.preprocess_config_sha256 ?? (manifest as any).preprocess_config_sha256;
+  const maxStaleness = vision.max_staleness_ms ?? (manifest as any).max_staleness_ms;
+  const fpsStaleness = vision.fps_staleness_budget_ms ?? (manifest as any).fps_staleness_budget_ms;
+  const maxWindowSpan = vision.max_window_span_ms ?? (manifest as any).max_window_span_ms;
+
+  let shapeStateDim: number | undefined;
+  const stateShape = (manifest as any).inputs?.state?.shape;
+  if (stateShape !== undefined) {
+    if (!Array.isArray(stateShape) || stateShape.length === 0) {
+      throw new Error('INVALID_MANIFEST: inputs.state.shape must be a non-empty array');
+    }
+    const lastDim = stateShape[stateShape.length - 1];
+    if (!Number.isInteger(lastDim) || lastDim < 1) {
+      throw new Error(`INVALID_MANIFEST: invalid inputs.state.shape last dim '${String(lastDim)}'`);
+    }
+    shapeStateDim = lastDim;
+  }
+  const explicitStateDim = (manifest as any).state_dim;
+  if (explicitStateDim !== undefined && (!Number.isInteger(explicitStateDim) || explicitStateDim < 1)) {
+    throw new Error(`INVALID_MANIFEST: state_dim must be an integer >= 1, got '${String(explicitStateDim)}'`);
+  }
+  if (shapeStateDim !== undefined && explicitStateDim !== undefined && shapeStateDim !== explicitStateDim) {
+    throw new Error(
+      `INVALID_MANIFEST: conflicting state_dim (${explicitStateDim}) and inputs.state.shape (${shapeStateDim})`
+    );
+  }
+  const stateDim: number = explicitStateDim ?? shapeStateDim ?? DEFAULT_POLICY_STATE_DIM;
+
+  if (layout !== 'embedding_v1') {
+    throw new Error(`INVALID_MANIFEST: video_embedding layout must be 'embedding_v1', got '${String(layout)}'`);
+  }
+  if (!Number.isInteger(embeddingDim) || embeddingDim < 1) {
+    throw new Error(`INVALID_MANIFEST: embedding_dim must be >= 1, got '${String(embeddingDim)}'`);
+  }
+  if (!Number.isInteger(historyLen) || historyLen < 1) {
+    throw new Error(`INVALID_MANIFEST: history_len must be >= 1, got '${String(historyLen)}'`);
+  }
+  const totalWidth = stateDim + embeddingDim * historyLen;
+  if (totalWidth > MAX_WASM_POLICY_INPUT_WIDTH) {
+    throw new Error(
+      `WIDTH_BUDGET_EXCEEDED: state_dim (${stateDim}) + embedding_dim (${embeddingDim}) * history_len (${historyLen}) = ${totalWidth} exceeds ${MAX_WASM_POLICY_INPUT_WIDTH}`
+    );
+  }
+  if (
+    !Number.isInteger(maxStaleness) ||
+    maxStaleness < 1 ||
+    maxStaleness > MAX_EMBEDDING_STALENESS_MS
+  ) {
+    throw new Error(
+      `INVALID_MANIFEST: max_staleness_ms must be an integer in 1..=${MAX_EMBEDDING_STALENESS_MS}, got '${String(maxStaleness)}'`
+    );
+  }
+  if (fpsStaleness !== undefined && fpsStaleness !== null) {
+    if (!Number.isInteger(fpsStaleness) || fpsStaleness < 1) {
+      throw new Error(
+        `INVALID_MANIFEST: fps_staleness_budget_ms must be an integer >= 1, got '${String(fpsStaleness)}'`
+      );
+    }
+  }
+  if (
+    !Number.isInteger(maxWindowSpan) ||
+    maxWindowSpan < 1 ||
+    maxWindowSpan > MAX_EMBEDDING_WINDOW_SPAN_MS
+  ) {
+    throw new Error(
+      `INVALID_MANIFEST: max_window_span_ms must be an integer in 1..=${MAX_EMBEDDING_WINDOW_SPAN_MS}, got '${String(maxWindowSpan)}'`
+    );
+  }
+  if (historyLen > 1 && maxWindowSpan < maxStaleness) {
+    throw new Error(
+      `INVALID_MANIFEST: history_len (${historyLen}) > 1 requires max_window_span_ms (${maxWindowSpan}) >= max_staleness_ms (${maxStaleness})`
+    );
+  }
+  if (typeof encoderSha !== 'string' || !HEX_SHA256_RE.test(encoderSha)) {
+    throw new Error('INVALID_MANIFEST: encoder_artifact_sha256 must be a 64-char hex string');
+  }
+  if (typeof preprocessSha !== 'string' || !HEX_SHA256_RE.test(preprocessSha)) {
+    throw new Error('INVALID_MANIFEST: preprocess_config_sha256 must be a 64-char hex string');
+  }
+
+  return {
+    source: 'video_embedding',
+    layout: 'embedding_v1',
+    action_space: 'joint_positions',
+    state_dim: stateDim,
+    embedding_dim: embeddingDim,
+    history_len: historyLen,
+    max_staleness_ms: maxStaleness,
+    ...(typeof fpsStaleness === 'number' ? { fps_staleness_budget_ms: fpsStaleness } : {}),
+    max_window_span_ms: maxWindowSpan,
+    encoder_artifact_sha256: encoderSha.toLowerCase(),
+    preprocess_config_sha256: preprocessSha.toLowerCase(),
+    live_execution_mode: 'live_gated',
+    wasm_note:
+      'Real-arm live runs on armd onboard live_gated, never from browser WASM; PC rebot-policy is mock/sim/shadow only.',
   };
 }
 
@@ -218,12 +405,13 @@ export function buildDeployProfileJson(
     Object.entries(rawPoses).map(([k, v]) => [k, Array.isArray(v) ? [...v] : []])
   );
 
+  const videoEmbeddingMeta = extractVideoEmbeddingProfileMeta(config, bundle);
   const visionPipe = resolveVisionPipeline(config);
   const ion = computeVisionIonBudget(visionPipe);
   const derivedVision =
     config.sandboxWorkflow?.pickVision ?? derivePickVisionFromConfig(config);
   const visionPreset =
-    config.visionPreset ?? (config.policyEnabled ? 'closed_loop' : derivedVision);
+    config.visionPreset ?? (config.policyEnabled || videoEmbeddingMeta ? 'closed_loop' : derivedVision);
   const explicitTargetLabel =
     config.sandboxBlocks?.find((b) => b.kind === 'detect')?.targetLabel?.trim() ||
     customAsset?.targetLabel?.trim() ||
@@ -258,16 +446,17 @@ export function buildDeployProfileJson(
       detector: visionPipe.detector,
       depth: visionPipe.depth,
       mask_focus: visionPipe.maskFocus,
-      onnx_servo: visionPipe.onnxServo,
+      onnx_servo: Boolean(visionPipe.onnxServo || videoEmbeddingMeta),
       ion_budget_mb: ion.usedMb,
       ion_limit_mb: ion.totalMb,
+      ...(videoEmbeddingMeta ? videoEmbeddingMeta : {}),
     },
     program: {
       cycles: 10,
       via_point_z: finiteOr(config.viaPointZ, 0.11),
       dwell_s: finiteOr(config.dwellS, 1.5),
       ng_sorting: config.ngSorting ?? false,
-      policy_enabled: config.policyEnabled ?? false,
+      policy_enabled: Boolean(config.policyEnabled || videoEmbeddingMeta),
       ...(explicitTargetLabel ? { target_label: explicitTargetLabel } : {}),
       ...(customAsset
         ? {
@@ -614,6 +803,7 @@ function renderSandboxPython38Script(params: {
   blocks: SandboxBlock[];
   requiredHardwareIo?: string[];
   poseBindings?: Record<string, ArmdPoseBinding> | ReadonlyArray<ArmdPoseBinding> | null;
+  videoEmbedding?: VideoEmbeddingDeployMeta | null;
 }): string {
   const {
     templateId,
@@ -930,61 +1120,37 @@ function renderSandboxPython38Script(params: {
   scriptPoseNames.push(resolveCanonicalPoseName('home'));
   const normalizedBindings = normalizePoseBindingsMap(params.poseBindings);
   const requiredPoseEntries = buildRequiredPosesList(scriptPoseNames, normalizedBindings);
+  const ve = params.videoEmbedding ?? null;
+  const veFpsLine =
+    ve && typeof ve.fps_staleness_budget_ms === 'number'
+      ? `\n        "fps_staleness_budget_ms": ${ve.fps_staleness_budget_ms},`
+      : '';
+  const veConfigBlock = ve
+    ? `\n    "video_embedding": {\n        "source": ${pyStr(ve.source)},\n        "layout": ${pyStr(ve.layout)},\n        "action_space": ${pyStr(ve.action_space)},\n        "state_dim": ${ve.state_dim},\n        "embedding_dim": ${ve.embedding_dim},\n        "history_len": ${ve.history_len},\n        "max_staleness_ms": ${ve.max_staleness_ms},${veFpsLine}\n        "max_window_span_ms": ${ve.max_window_span_ms},\n        "encoder_artifact_sha256": ${pyStr(ve.encoder_artifact_sha256)},\n        "preprocess_config_sha256": ${pyStr(ve.preprocess_config_sha256)},\n        "live_execution_mode": "live_gated",\n    },`
+    : '';
+  const veBannerNote = ve
+    ? `\n# NOTE: Real-arm live inference for video_embedding runs on armd onboard live_gated, never from browser WASM.\n# PC rebot-policy is strictly mock/sim/shadow only.`
+    : '';
+  const sandboxMainFn = ve
+    ? `def main() -> int:
+    print(f"=== reBot Video-Embedding Live-Gated Handoff [{SCENE_ID}] ===")
+    armd_base_url = _resolve_armd_base_url()
+    try:
+        verify_poses_preflight(REQUIRED_POSES, base_url=armd_base_url)
+    except Exception as exc:
+        print(f"[PREFLIGHT_PHASE1_FAILED] {exc}", file=sys.stderr)
+        return 3
 
-  return `#!/usr/bin/env python3
-"""Auto-generated sandbox deployment script for reBot companion arm.
-Generated by reBot Cyclops Sandbox (${safeTemplateComment}). Compatible with Python 3.8+ stdlib and rebot SDK only.
-"""
-from __future__ import annotations
-
-import json
-import os
-import sys
-import time
-from typing import Any, Dict, List, Optional
-import urllib.error
-import urllib.parse
-import urllib.request
-from rebot import ActionFailed, Arm, ArmFaultError, RebotError
-
-SCENE_ID = ${pyStr(templateId)}
-TOOL_ID = ${pyStr(toolId)}
-ROBOT = ${pyStr(robot)}
-REQUIRED_HARDWARE_IO = ${ioListLiteral}
-${renderRequiredPosesPy(requiredPoseEntries)}
-
-# Beginner-friendly configuration: edit values here before running on the real arm.
-CONFIG = {
-    "speed_scale": ${speedScale.toFixed(2)},          # Joint speed scale (keep <= 0.5 for first real runs)
-    "linear_speed_mps": ${linearSpeedMps.toFixed(3)},   # Cartesian speed in metres/second
-    "via_point_z": ${viaPointZ.toFixed(3)},        # Default transit clearance Z (m)
-    "dwell_s": ${dwellS.toFixed(2)},             # Station dwell duration (s)
-    "ng_sorting": ${ngSorting ? 'True' : 'False'},         # Route defective parts to bin_ng
-    "max_cycles": ${cycles},               # Bounded loop cycle limit
-    "guard_timeout_s": ${guardTimeoutS.toFixed(1)},         # Watchdog timeout; arm.feed() refreshes each cycle
-    "scene": {
-        "divider_height_mm": ${scene.dividerHeightMm},
-        "aoi_column_enabled": ${scene.aoiColumnEnabled ? 'True' : 'False'},
-        "shuttle_mode": ${pyStr(scene.shuttleMode)},
-        "jitter_mm": ${scene.jitterMm},
-        "ng_rate_pct": ${scene.ngRatePct},
-    },
-    "poses": {
-        "pick_xyz": ${fmtTuple(pickXyz)},
-        "station_xyz": ${fmtTuple(stationXyz)},
-        "primary_xyz": ${fmtTuple(primaryXyz)},
-        "bin_ng_xyz": ${fmtTuple(ngBinXyz)},
-    },
-    "blocks": [
-${blocksConfigLiteral}
-    ],
-}
-
-
-${SANDBOX_RUNTIME_HELPERS_PY}
-
-
-def run_single_cycle(arm: Arm) -> bool:
+    ve_cfg = CONFIG["video_embedding"]
+    print("[LIVE_GATED] Read-only preflight passed. No torque enabled and no motion executed from PC.")
+    print(f"[LIVE_GATED] encoder_artifact_sha256={ve_cfg['encoder_artifact_sha256']}")
+    print(f"[LIVE_GATED] preprocess_config_sha256={ve_cfg['preprocess_config_sha256']}")
+    print(
+        "[LIVE_GATED] Activate and run this video_embedding policy onboard armd (live_gated). "
+        "Browser WASM never drives real-arm servos, and PC rebot-policy is mock/sim/shadow only."
+    )
+    return 0`
+    : `def run_single_cycle(arm: Arm) -> bool:
     """Execute one complete sandbox block cycle for ${safeTemplateComment}."""
     speed_scale = CONFIG["speed_scale"]
     linear_speed = CONFIG["linear_speed_mps"]
@@ -1038,7 +1204,62 @@ def main() -> int:
             arm.park()
 
     print("\\n=== All planned sandbox cycles completed safely. Arm parked. ===")
-    return 0
+    return 0`;
+
+  return `#!/usr/bin/env python3
+"""Auto-generated sandbox deployment script for reBot companion arm.
+Generated by reBot Cyclops Sandbox (${safeTemplateComment}). Compatible with Python 3.8+ stdlib and rebot SDK only.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from typing import Any, Dict, List, Optional
+import urllib.error
+import urllib.parse
+import urllib.request
+from rebot import ActionFailed, Arm, ArmFaultError, RebotError
+
+SCENE_ID = ${pyStr(templateId)}
+TOOL_ID = ${pyStr(toolId)}
+ROBOT = ${pyStr(robot)}
+REQUIRED_HARDWARE_IO = ${ioListLiteral}
+${renderRequiredPosesPy(requiredPoseEntries)}${veBannerNote}
+
+# Beginner-friendly configuration: edit values here before running on the real arm.
+CONFIG = {
+    "speed_scale": ${speedScale.toFixed(2)},          # Joint speed scale (keep <= 0.5 for first real runs)
+    "linear_speed_mps": ${linearSpeedMps.toFixed(3)},   # Cartesian speed in metres/second
+    "via_point_z": ${viaPointZ.toFixed(3)},        # Default transit clearance Z (m)
+    "dwell_s": ${dwellS.toFixed(2)},             # Station dwell duration (s)
+    "ng_sorting": ${ngSorting ? 'True' : 'False'},         # Route defective parts to bin_ng
+    "max_cycles": ${cycles},               # Bounded loop cycle limit
+    "guard_timeout_s": ${guardTimeoutS.toFixed(1)},         # Watchdog timeout; arm.feed() refreshes each cycle
+    "scene": {
+        "divider_height_mm": ${scene.dividerHeightMm},
+        "aoi_column_enabled": ${scene.aoiColumnEnabled ? 'True' : 'False'},
+        "shuttle_mode": ${pyStr(scene.shuttleMode)},
+        "jitter_mm": ${scene.jitterMm},
+        "ng_rate_pct": ${scene.ngRatePct},
+    },
+    "poses": {
+        "pick_xyz": ${fmtTuple(pickXyz)},
+        "station_xyz": ${fmtTuple(stationXyz)},
+        "primary_xyz": ${fmtTuple(primaryXyz)},
+        "bin_ng_xyz": ${fmtTuple(ngBinXyz)},
+    },${veConfigBlock}
+    "blocks": [
+${blocksConfigLiteral}
+    ],
+}
+
+
+${SANDBOX_RUNTIME_HELPERS_PY}
+
+
+${sandboxMainFn}
 
 
 if __name__ == "__main__":
@@ -1083,6 +1304,34 @@ export function generateSandboxPythonScript(
 
 export function buildPython38MainPy(profile: DeployProfileV1): string {
   const sceneId = profile.scene_id || '';
+  const profileVideoEmbedding: VideoEmbeddingDeployMeta | null =
+    profile.vision?.source === 'video_embedding' &&
+    profile.vision.layout === 'embedding_v1' &&
+    typeof profile.vision.embedding_dim === 'number' &&
+    typeof profile.vision.history_len === 'number' &&
+    typeof profile.vision.encoder_artifact_sha256 === 'string' &&
+    typeof profile.vision.preprocess_config_sha256 === 'string'
+      ? {
+          source: 'video_embedding',
+          layout: 'embedding_v1',
+          action_space: profile.vision.action_space ?? 'joint_positions',
+          state_dim: profile.vision.state_dim ?? DEFAULT_POLICY_STATE_DIM,
+          embedding_dim: profile.vision.embedding_dim,
+          history_len: profile.vision.history_len,
+          max_staleness_ms: profile.vision.max_staleness_ms ?? 300,
+          ...(typeof profile.vision.fps_staleness_budget_ms === 'number'
+            ? { fps_staleness_budget_ms: profile.vision.fps_staleness_budget_ms }
+            : {}),
+          max_window_span_ms: profile.vision.max_window_span_ms ?? 700,
+          encoder_artifact_sha256: profile.vision.encoder_artifact_sha256,
+          preprocess_config_sha256: profile.vision.preprocess_config_sha256,
+          live_execution_mode: 'live_gated',
+          wasm_note:
+            profile.vision.wasm_note ??
+            'Real-arm live runs on armd onboard live_gated, never from browser WASM; PC rebot-policy is mock/sim/shadow only.',
+        }
+      : null;
+
   if (
     isSandboxTemplateId(sceneId) &&
     profile.program.sandbox_blocks &&
@@ -1101,6 +1350,7 @@ export function buildPython38MainPy(profile: DeployProfileV1): string {
       scene: normalizeSandboxSceneForTemplate(sceneId, profile.program.sandbox_scene),
       blocks: profile.program.sandbox_blocks.map((b) => ({ ...b })),
       poseBindings: profile.pose_bindings,
+      videoEmbedding: profileVideoEmbedding,
     });
   }
 
@@ -1392,54 +1642,36 @@ ${skipStation ? `    # Station bypassed (stationMode='skip_station')` : `    run
     resolveCanonicalPoseName('home'),
   ];
   const requiredPoseEntries = buildRequiredPosesList(defaultNonSandboxPoses, normalizedBindings);
+  const veFpsLine =
+    profileVideoEmbedding && typeof profileVideoEmbedding.fps_staleness_budget_ms === 'number'
+      ? `\n        "fps_staleness_budget_ms": ${profileVideoEmbedding.fps_staleness_budget_ms},`
+      : '';
+  const veConfigBlock = profileVideoEmbedding
+    ? `\n    "video_embedding": {\n        "source": ${pyStr(profileVideoEmbedding.source)},\n        "layout": ${pyStr(profileVideoEmbedding.layout)},\n        "action_space": ${pyStr(profileVideoEmbedding.action_space)},\n        "state_dim": ${profileVideoEmbedding.state_dim},\n        "embedding_dim": ${profileVideoEmbedding.embedding_dim},\n        "history_len": ${profileVideoEmbedding.history_len},\n        "max_staleness_ms": ${profileVideoEmbedding.max_staleness_ms},${veFpsLine}\n        "max_window_span_ms": ${profileVideoEmbedding.max_window_span_ms},\n        "encoder_artifact_sha256": ${pyStr(profileVideoEmbedding.encoder_artifact_sha256)},\n        "preprocess_config_sha256": ${pyStr(profileVideoEmbedding.preprocess_config_sha256)},\n        "live_execution_mode": "live_gated",\n    },`
+    : '';
+  const veBannerNote = profileVideoEmbedding
+    ? `\n# NOTE: Real-arm live inference for video_embedding runs on armd onboard live_gated, never from browser WASM.\n# PC rebot-policy is strictly mock/sim/shadow only.`
+    : '';
+  const companionBodyFn = profileVideoEmbedding
+    ? `def main() -> int:
+    print(f"=== reBot Video-Embedding Live-Gated Handoff [{SCENE_ID}] ===")
+    armd_base_url = _resolve_armd_base_url()
+    try:
+        verify_poses_preflight(REQUIRED_POSES, base_url=armd_base_url)
+    except Exception as exc:
+        print(f"[PREFLIGHT_PHASE1_FAILED] {exc}", file=sys.stderr)
+        return 3
 
-  return `#!/usr/bin/env python3
-"""Auto-generated deployment script for reBot companion arm.
-Generated by reBot Cyclops. Compatible with Python 3.8+ stdlib and rebot SDK only.
-"""
-from __future__ import annotations
-
-import json
-import os
-import sys
-import time
-from typing import Any, Dict, List, Optional
-import urllib.error
-import urllib.parse
-import urllib.request
-from rebot import ActionFailed, Arm, ArmFaultError, RebotError
-
-SCENE_ID = ${pyStr(sceneId)}
-TOOL_ID = ${pyStr(toolId)}
-ROBOT = ${pyStr(profile.robot)}
-REQUIRED_HARDWARE_IO = []
-${renderRequiredPosesPy(requiredPoseEntries)}
-
-CONFIG = {
-    "speed_scale": ${speedScale.toFixed(2)},
-    "linear_speed_mps": ${linearSpeed.toFixed(3)},
-    "via_point_z": ${viaPointZ.toFixed(3)},
-    "dwell_s": ${dwellS.toFixed(2)},
-    "ng_sorting": ${ngSorting ? 'True' : 'False'},
-    "max_cycles": ${maxCycles},
-    "guard_timeout_s": 15.0,
-    "vision_preset": ${pyStr(activeVisionPreset)},
-    "vision_mode": ${pyStr(wfPickVision)},
-    "ion_budget_mb": ${ionBudgetMb},
-    "workflow": {
-        "pick_vision": ${pyStr(wfPickVision)},
-        "station_mode": ${pyStr(wfStationMode)},
-        "route_mode": ${pyStr(wfRouteMode)},
-    },
-}
-
-WORKFLOW = CONFIG["workflow"]
-
-
-${SANDBOX_RUNTIME_HELPERS_PY}
-
-
-def run_single_cycle(arm: Arm) -> bool:
+    ve_cfg = CONFIG["video_embedding"]
+    print("[LIVE_GATED] Read-only preflight passed. No torque enabled and no motion executed from PC.")
+    print(f"[LIVE_GATED] encoder_artifact_sha256={ve_cfg['encoder_artifact_sha256']}")
+    print(f"[LIVE_GATED] preprocess_config_sha256={ve_cfg['preprocess_config_sha256']}")
+    print(
+        "[LIVE_GATED] Activate and run this video_embedding policy onboard armd (live_gated). "
+        "Browser WASM never drives real-arm servos, and PC rebot-policy is mock/sim/shadow only."
+    )
+    return 0`
+    : `def run_single_cycle(arm: Arm) -> bool:
     """Execute one complete cycle for scene ${commentSafe(sceneId).replace(/"""/g, '\\"\\"\\"')}."""
     speed_scale = CONFIG["speed_scale"]
     linear_speed = CONFIG["linear_speed_mps"]
@@ -1496,7 +1728,55 @@ def main() -> int:
             arm.park()
 
     print("\\n=== All planned cycles completed safely. Arm parked. ===")
-    return 0
+    return 0`;
+
+  return `#!/usr/bin/env python3
+"""Auto-generated deployment script for reBot companion arm.
+Generated by reBot Cyclops. Compatible with Python 3.8+ stdlib and rebot SDK only.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import time
+from typing import Any, Dict, List, Optional
+import urllib.error
+import urllib.parse
+import urllib.request
+from rebot import ActionFailed, Arm, ArmFaultError, RebotError
+
+SCENE_ID = ${pyStr(sceneId)}
+TOOL_ID = ${pyStr(toolId)}
+ROBOT = ${pyStr(profile.robot)}
+REQUIRED_HARDWARE_IO = []
+${renderRequiredPosesPy(requiredPoseEntries)}${veBannerNote}
+
+CONFIG = {
+    "speed_scale": ${speedScale.toFixed(2)},
+    "linear_speed_mps": ${linearSpeed.toFixed(3)},
+    "via_point_z": ${viaPointZ.toFixed(3)},
+    "dwell_s": ${dwellS.toFixed(2)},
+    "ng_sorting": ${ngSorting ? 'True' : 'False'},
+    "max_cycles": ${maxCycles},
+    "guard_timeout_s": 15.0,
+    "vision_preset": ${pyStr(activeVisionPreset)},
+    "vision_mode": ${pyStr(wfPickVision)},
+    "ion_budget_mb": ${ionBudgetMb},${veConfigBlock}
+    "workflow": {
+        "pick_vision": ${pyStr(wfPickVision)},
+        "station_mode": ${pyStr(wfStationMode)},
+        "route_mode": ${pyStr(wfRouteMode)},
+    },
+}
+
+WORKFLOW = CONFIG["workflow"]
+
+
+${SANDBOX_RUNTIME_HELPERS_PY}
+
+
+${companionBodyFn}
 
 
 if __name__ == "__main__":
@@ -1534,7 +1814,7 @@ export function buildFeasibilityReportMd(
 - **Collision Guard:** \`${profile.safety.collision_guard_enabled ? 'Active in simulation (medium sensitivity; enable in Cockpit for physical arm)' : 'Disabled'}\`
 - **Onboard Edge Compute:** \`Seeed reCamera 2002w (SG2002 RISC-V + 1 TOPS INT8 NPU — runs armd 50Hz & rebot-vision onboard)\`
 - **reCamera Vision & ION Budget:** \`${profile.vision?.detector ?? 'none'}\` (${profile.vision?.ion_budget_mb ?? 29.5} MB / ${profile.vision?.ion_limit_mb ?? 62.9} MB) [Preset: \`${profile.vision?.preset ?? 'blind'}\`]
-
+${profile.vision?.source === 'video_embedding' ? `- **Video Embedding Policy:** \`source=${profile.vision.source}\`, \`layout=${profile.vision.layout ?? 'embedding_v1'}\`, \`embedding_dim=${profile.vision.embedding_dim}\`, \`history_len=${profile.vision.history_len}\`, \`encoder_artifact_sha256=${profile.vision.encoder_artifact_sha256}\`, \`preprocess_config_sha256=${profile.vision.preprocess_config_sha256}\` (real-arm \`live\` runs on \`armd\` onboard \`live_gated\`, never from browser WASM)\n` : ''}
 ---
 
 ## 2. Engineering Recommendations
@@ -1576,6 +1856,10 @@ export function buildReadmeDeployMd(profile: DeployProfileV1): string {
   const poseSection = req
     ? `\n### Required Named Poses\nVerify or teach these poses in the armd cockpit before running:\n${req.requiredPoses.map((p) => `- \`${p.name}\`: ${p.labelEn} / ${p.labelZh}`).join('\n')}\n`
     : '';
+  const videoEmbeddingSection =
+    profile.vision?.source === 'video_embedding'
+      ? `\n### Video Embedding Policy (\`${profile.vision.layout ?? 'embedding_v1'}\`)\n- **Vision Source:** \`${profile.vision.source}\`\n- **Layout:** \`${profile.vision.layout ?? 'embedding_v1'}\`\n- **Action Space:** \`${profile.vision.action_space ?? 'joint_positions'}\`\n- **Embedding Dim / History Len:** \`${profile.vision.embedding_dim}\` x \`${profile.vision.history_len}\`${typeof profile.vision.fps_staleness_budget_ms === 'number' ? `\n- **FPS Staleness Budget (ms):** \`${profile.vision.fps_staleness_budget_ms}\`` : ''}\n- **Encoder Artifact SHA-256:** \`${profile.vision.encoder_artifact_sha256}\`\n- **Preprocess Config SHA-256:** \`${profile.vision.preprocess_config_sha256}\`\n- **Execution Boundary:** Real-arm \`live\` runs on \`armd\` onboard \`live_gated\`, never from browser WASM. PC \`rebot-policy\` is strictly \`mock\`/\`sim\`/\`shadow\` only.\n`
+      : '';
 
   return `# Deployment Guide: \`${profile.profile_id}\`
 
@@ -1586,7 +1870,7 @@ This archive contains the production deployment profile and execution script gen
 2. \`main.py\`: Python 3.8+ stdlib and \`rebot\` SDK compatible execution runner.
 3. \`feasibility_report.md\`: Verified cycle time, UPH throughput, and hardware BOM list.
 4. \`README_DEPLOY.md\`: This guide.
-${poseSection}
+${poseSection}${videoEmbeddingSection}
 ## Quick Start on Real Arm
 
 ### Step 1: Apply Profile on Device
