@@ -1495,3 +1495,1482 @@ export function validateSandboxPatch(
 
   return { ok: true, patch: out };
 }
+
+// ---------------------------------------------------------------------------
+// P1-2 (Contract B.3): WASM Sandbox Security, Geometry & Path Validator
+// ---------------------------------------------------------------------------
+
+export const SANDBOX_PACK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+export const FULL_SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
+export const MAX_SANDBOX_XML_BYTES = 512 * 1024; // 524_288
+export const MAX_SANDBOX_XML_DEPTH = 32;
+export const MAX_TOTAL_PACK_BYTES = 10 * 1024 * 1024; // 10 MiB
+export const MAX_SINGLE_MESH_BYTES = 4 * 1024 * 1024; // 4 MiB
+export const MAX_PACK_MESH_COUNT = 16;
+export const MAX_PACK_TOTAL_VERTICES = 150_000;
+
+export type PackValidationErrorCode =
+  | 'INVALID_PACK_ID'
+  | 'UNSUPPORTED_FORMAT'
+  | 'XML_BUDGET_EXCEEDED'
+  | 'INVALID_XML'
+  | 'FORBIDDEN_XML'
+  | 'PATH_TRAVERSAL'
+  | 'PACK_BUDGET_EXCEEDED'
+  | 'MESH_BUDGET_EXCEEDED'
+  | 'VERTEX_BUDGET_EXCEEDED'
+  | 'INVALID_MESH'
+  | 'DANGLING_ASSET_REF'
+  | 'ASSET_SHA256_MISMATCH'
+  | 'PACK_DIGEST_CONFLICT'
+  | 'INVALID_DIGEST'
+  | 'WASM_NOT_INITIALIZED';
+
+export class PackValidationError extends Error {
+  public readonly code: PackValidationErrorCode;
+
+  constructor(code: PackValidationErrorCode, message: string) {
+    super(`${code}: ${message}`);
+    this.name = 'PackValidationError';
+    this.code = code;
+  }
+}
+
+const textEncoder = new TextEncoder();
+
+// FIPS 180-4 SHA-256 constants for pure-JS fallback when crypto.subtle is unavailable (e.g. HTTP LAN).
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+/** Pure-JS FIPS 180-4 SHA-256 digest returning 64-char lowercase hex. */
+export function sha256HexPureJs(bytes: Uint8Array): string {
+  const bitLenHi = Math.floor((bytes.length * 8) / 0x100000000);
+  const bitLenLo = (bytes.length * 8) >>> 0;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, bitLenHi, false);
+  view.setUint32(paddedLen - 4, bitLenLo, false);
+
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const w = new Uint32Array(64);
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 =
+        ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^
+        ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^
+        (w[i - 15] >>> 3);
+      const s1 =
+        ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^
+        ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^
+        (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  const out = [h0, h1, h2, h3, h4, h5, h6, h7];
+  return out.map((v) => v.toString(16).padStart(8, '0')).join('');
+}
+
+/** Compute full 64-char lowercase hex SHA-256 using WebCrypto when available, else pure-JS fallback. */
+export async function computeSha256HexWithFallback(bytes: Uint8Array): Promise<string> {
+  if (typeof globalThis.crypto?.subtle?.digest === 'function') {
+    const exact = new Uint8Array(bytes);
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', exact);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  return sha256HexPureJs(bytes);
+}
+
+/** Validate a sandbox pack ID strictly against `/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/`. */
+export function validatePackId(id: unknown, label = 'packId'): string {
+  if (typeof id !== 'string' || !SANDBOX_PACK_ID_RE.test(id)) {
+    throw new PackValidationError(
+      'INVALID_PACK_ID',
+      `${label} must match /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/ (got ${JSON.stringify(id)}).`
+    );
+  }
+  return id;
+}
+
+/** Validate and normalize a full 64-char hex SHA-256 digest (never truncated). */
+export function validateFullSha256Hex(digest: unknown, label = 'digest'): string {
+  if (typeof digest !== 'string' || !FULL_SHA256_HEX_RE.test(digest)) {
+    throw new PackValidationError(
+      'INVALID_DIGEST',
+      `${label} must be a full 64-character hex SHA-256 string (got ${JSON.stringify(digest)}).`
+    );
+  }
+  return digest.toLowerCase();
+}
+
+/** Compute canonical SHA-256 digest for a sorted map of `{ path -> sha256 }` pack entries. */
+export async function computeCanonicalPackDigest(
+  fileDigests: ReadonlyMap<string, string> | Record<string, string>
+): Promise<string> {
+  const entries =
+    fileDigests instanceof Map ? Array.from(fileDigests.entries()) : Object.entries(fileDigests);
+  entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const canonical = entries
+    .map(([p, sha]) => `${p}\0${validateFullSha256Hex(sha, `file[${p}].sha256`)}\n`)
+    .join('');
+  return computeSha256HexWithFallback(textEncoder.encode(canonical));
+}
+
+/**
+ * Compute length-prefixed SHA-256 pack digest matching armd & rebot-sim:
+ * sorted by `rel`: `utf8(rel) + 0x00 + uint64_le(bytes.length) + bytes`.
+ */
+export async function computeFramedPackDigest(
+  files:
+    | ReadonlyMap<string, Uint8Array>
+    | Record<string, Uint8Array>
+    | ReadonlyArray<{ path: string; bytes: Uint8Array }>
+): Promise<string> {
+  const entries: Array<[string, Uint8Array]> = Array.isArray(files)
+    ? files.map((f) => [f.path, f.bytes])
+    : files instanceof Map
+      ? Array.from(files.entries())
+      : Object.entries(files);
+  entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+
+  const chunks: Array<{ relBytes: Uint8Array; bytes: Uint8Array }> = [];
+  let totalLen = 0;
+  for (const [rel, bytes] of entries) {
+    const cleanRel = validateSafePackRelativePath(rel, { fieldName: 'digest.path' });
+    const relBytes = textEncoder.encode(cleanRel);
+    chunks.push({ relBytes, bytes });
+    totalLen += relBytes.byteLength + 1 + 8 + bytes.byteLength;
+  }
+
+  const framed = new Uint8Array(totalLen);
+  const dv = new DataView(framed.buffer);
+  let offset = 0;
+  for (const { relBytes, bytes } of chunks) {
+    framed.set(relBytes, offset);
+    offset += relBytes.byteLength;
+    framed[offset++] = 0x00;
+    const len = bytes.byteLength;
+    dv.setUint32(offset, len >>> 0, true);
+    dv.setUint32(offset + 4, Math.floor(len / 0x100000000), true);
+    offset += 8;
+    framed.set(bytes, offset);
+    offset += len;
+  }
+  return computeSha256HexWithFallback(framed);
+}
+
+const MAX_PACK_PATH_SEGMENTS = 8;
+const SAFE_PACK_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/**
+ * Validate a relative path inside a sandbox pack, rejecting absolute paths, backslashes,
+ * URI schemes, `..` traversal, `.` segments, empty segments, hidden `.` segments,
+ * > 8 segments, disallowed characters (like spaces), and `.urdf`.
+ */
+export function validateSafePackRelativePath(
+  rawPath: unknown,
+  opts: { allowTrailingSlash?: boolean; allowEmpty?: boolean; fieldName?: string } = {}
+): string {
+  const field = opts.fieldName ?? 'path';
+  if (typeof rawPath !== 'string') {
+    throw new PackValidationError('PATH_TRAVERSAL', `${field} must be a string.`);
+  }
+  if (rawPath !== rawPath.trim()) {
+    throw new PackValidationError('PATH_TRAVERSAL', `${field} must not have leading or trailing whitespace.`);
+  }
+  if (rawPath.length === 0) {
+    if (opts.allowEmpty) return '';
+    throw new PackValidationError('PATH_TRAVERSAL', `${field} must not be empty.`);
+  }
+  if (/[\x00-\x1f\x7f]/.test(rawPath)) {
+    throw new PackValidationError('PATH_TRAVERSAL', `${field} contains forbidden control characters.`);
+  }
+  if (rawPath.includes('\\')) {
+    throw new PackValidationError('PATH_TRAVERSAL', `${field} must not contain backslashes ('\\').`);
+  }
+  if (rawPath.startsWith('/') || rawPath.startsWith('~')) {
+    throw new PackValidationError('PATH_TRAVERSAL', `${field} must be a relative path (got '${rawPath}').`);
+  }
+  if (/^[A-Za-z]:/.test(rawPath) || /^[A-Za-z][A-Za-z0-9+.-]*:/.test(rawPath)) {
+    throw new PackValidationError('PATH_TRAVERSAL', `${field} must not contain a drive or URI scheme ('${rawPath}').`);
+  }
+
+  let normalized = rawPath;
+  if (opts.allowTrailingSlash && normalized.endsWith('/')) {
+    normalized = normalized.slice(0, -1);
+    if (normalized.length === 0) {
+      throw new PackValidationError('PATH_TRAVERSAL', `${field} cannot be '/'.`);
+    }
+  }
+
+  const segments = normalized.split('/');
+  if (segments.length > MAX_PACK_PATH_SEGMENTS) {
+    throw new PackValidationError(
+      'PATH_TRAVERSAL',
+      `${field} depth ${segments.length} exceeds maximum of ${MAX_PACK_PATH_SEGMENTS} segments ('${rawPath}').`
+    );
+  }
+  for (const seg of segments) {
+    if (seg.length === 0) {
+      throw new PackValidationError('PATH_TRAVERSAL', `${field} contains empty path segment ('${rawPath}').`);
+    }
+    if (seg === '.' || seg === '..' || seg.startsWith('.')) {
+      throw new PackValidationError(
+        'PATH_TRAVERSAL',
+        `${field} contains forbidden traversal or hidden segment '${seg}' in '${rawPath}'.`
+      );
+    }
+    if (!SAFE_PACK_SEGMENT_RE.test(seg)) {
+      throw new PackValidationError(
+        'PATH_TRAVERSAL',
+        `${field} segment '${seg}' contains disallowed characters in '${rawPath}' (allowed: [A-Za-z0-9._-]).`
+      );
+    }
+  }
+
+  if (normalized.toLowerCase().endsWith('.urdf')) {
+    throw new PackValidationError(
+      'UNSUPPORTED_FORMAT',
+      `URDF files are not supported in browser WASM sandbox (${rawPath}).`
+    );
+  }
+
+  return normalized;
+}
+
+function joinValidatedRelativePath(dir: string, file: string, fieldName: string): string {
+  const cleanFile = validateSafePackRelativePath(file, { fieldName });
+  if (!dir) return cleanFile;
+  const cleanDir = validateSafePackRelativePath(dir, { allowTrailingSlash: true, allowEmpty: true, fieldName: 'dir' });
+  return cleanDir ? `${cleanDir}/${cleanFile}` : cleanFile;
+}
+
+const CUBEMAP_FACE_ATTRS = ['fileup', 'filedown', 'fileleft', 'fileright', 'filefront', 'fileback'] as const;
+const PATH_ATTR_SET = new Set<string>([
+  'file',
+  'meshdir',
+  'texturedir',
+  'assetdir',
+  ...CUBEMAP_FACE_ATTRS,
+]);
+const FORBIDDEN_XML_ELEMENTS = new Set<string>(['include', 'plugin', 'custom', 'extension']);
+
+const F32_MAX = 3.4028234663852886e38;
+
+export interface MjcfAssetReference {
+  tag: 'mesh' | 'texture' | 'hfield' | 'skin' | 'model' | 'flexcomp';
+  attr: string;
+  nameAttr?: string;
+  rawPath: string;
+  resolvedPath: string;
+}
+
+export interface ValidatedMjcfXmlInfo {
+  byteLength: number;
+  maxDepth: number;
+  meshCount: number;
+  inlineMeshCount: number;
+  inlineVertexCount: number;
+  meshdir: string;
+  texturedir: string;
+  assetdir: string;
+  assetRefs: MjcfAssetReference[];
+}
+
+function parseStrictFiniteFloat(token: string, context: string): number {
+  if (!/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(token)) {
+    throw new PackValidationError('INVALID_MESH', `${context}: invalid numeric token '${token}'.`);
+  }
+  const n = Number(token);
+  if (!Number.isFinite(n)) {
+    throw new PackValidationError('INVALID_MESH', `${context}: non-finite number '${token}'.`);
+  }
+  if (Math.abs(n) > F32_MAX) {
+    throw new PackValidationError('INVALID_MESH', `${context}: value '${token}' overflows float32.`);
+  }
+  return n;
+}
+
+function parseStrictIntToken(token: string, context: string): number {
+  if (!/^[+-]?\d+$/.test(token)) {
+    throw new PackValidationError('INVALID_MESH', `${context}: invalid integer token '${token}'.`);
+  }
+  const n = Number(token);
+  if (!Number.isSafeInteger(n)) {
+    throw new PackValidationError('INVALID_MESH', `${context}: integer out of safe range '${token}'.`);
+  }
+  return n;
+}
+
+function stripXmlCommentsStrict(xml: string): string {
+  let out = '';
+  let i = 0;
+  while (i < xml.length) {
+    const start = xml.indexOf('<!--', i);
+    if (start < 0) {
+      out += xml.slice(i);
+      break;
+    }
+    out += xml.slice(i, start);
+    const end = xml.indexOf('-->', start + 4);
+    if (end < 0) {
+      throw new PackValidationError('INVALID_XML', 'Unclosed XML comment.');
+    }
+    i = end + 3;
+  }
+  return out;
+}
+
+interface ParsedXmlTag {
+  tagName: string;
+  isClosing: boolean;
+  isSelfClosing: boolean;
+  attrs: Array<{ name: string; value: string; nameStart: number; valueStart: number; valueEnd: number; quote: string }>;
+  start: number;
+  end: number;
+}
+
+function parseXmlTagsStrict(xmlNoComments: string): ParsedXmlTag[] {
+  const tags: ParsedXmlTag[] = [];
+  const len = xmlNoComments.length;
+  let i = 0;
+
+  while (i < len) {
+    const lt = xmlNoComments.indexOf('<', i);
+    if (lt < 0) break;
+
+    if (xmlNoComments.startsWith('<?', lt)) {
+      const closePi = xmlNoComments.indexOf('?>', lt + 2);
+      if (closePi < 0) {
+        throw new PackValidationError('INVALID_XML', 'Unclosed XML processing instruction.');
+      }
+      const piHead = xmlNoComments.slice(lt + 2, closePi).trim().split(/\s+/)[0]?.toLowerCase() ?? '';
+      if (piHead !== 'xml') {
+        throw new PackValidationError('FORBIDDEN_XML', `Forbidden XML processing instruction '<?${piHead}'.`);
+      }
+      i = closePi + 2;
+      continue;
+    }
+
+    if (xmlNoComments.startsWith('<!', lt)) {
+      throw new PackValidationError('FORBIDDEN_XML', 'Forbidden XML declaration or <! construct.');
+    }
+
+    let pos = lt + 1;
+    let isClosing = false;
+    if (pos < len && xmlNoComments[pos] === '/') {
+      isClosing = true;
+      pos += 1;
+    }
+
+    const nameMatch = xmlNoComments.slice(pos).match(/^([A-Za-z_][A-Za-z0-9_.:-]*)/);
+    if (!nameMatch) {
+      throw new PackValidationError('INVALID_XML', `Malformed XML tag near offset ${lt}.`);
+    }
+    const tagName = nameMatch[1];
+    pos += tagName.length;
+
+    const attrs: ParsedXmlTag['attrs'] = [];
+    let isSelfClosing = false;
+    let closed = false;
+
+    while (pos < len) {
+      while (pos < len && /\s/.test(xmlNoComments[pos])) pos++;
+      if (pos >= len) break;
+
+      if (xmlNoComments[pos] === '>') {
+        pos += 1;
+        closed = true;
+        break;
+      }
+      if (xmlNoComments[pos] === '/' && xmlNoComments[pos + 1] === '>') {
+        if (isClosing) {
+          throw new PackValidationError('INVALID_XML', `Closing tag </${tagName}> cannot be self-closing.`);
+        }
+        isSelfClosing = true;
+        pos += 2;
+        closed = true;
+        break;
+      }
+      if (isClosing) {
+        throw new PackValidationError('INVALID_XML', `Unexpected tokens inside closing tag </${tagName}>.`);
+      }
+
+      const attrNameStart = pos;
+      const attrMatch = xmlNoComments.slice(pos).match(/^([A-Za-z_][A-Za-z0-9_.:-]*)/);
+      if (!attrMatch) {
+        throw new PackValidationError('INVALID_XML', `Malformed attribute in <${tagName}> near offset ${pos}.`);
+      }
+      const attrName = attrMatch[1];
+      pos += attrName.length;
+      while (pos < len && /\s/.test(xmlNoComments[pos])) pos++;
+      if (xmlNoComments[pos] !== '=') {
+        throw new PackValidationError('INVALID_XML', `Attribute '${attrName}' in <${tagName}> missing '='.`);
+      }
+      pos += 1;
+      while (pos < len && /\s/.test(xmlNoComments[pos])) pos++;
+      const quote = xmlNoComments[pos];
+      if (quote !== '"' && quote !== "'") {
+        throw new PackValidationError('INVALID_XML', `Attribute '${attrName}' in <${tagName}> must be quoted.`);
+      }
+      pos += 1;
+      const valueStart = pos;
+      const closeQuote = xmlNoComments.indexOf(quote, pos);
+      if (closeQuote < 0) {
+        throw new PackValidationError('INVALID_XML', `Unclosed attribute value for '${attrName}' in <${tagName}>.`);
+      }
+      const value = xmlNoComments.slice(valueStart, closeQuote);
+      attrs.push({
+        name: attrName,
+        value,
+        nameStart: attrNameStart,
+        valueStart,
+        valueEnd: closeQuote,
+        quote,
+      });
+      pos = closeQuote + 1;
+    }
+
+    if (!closed) {
+      throw new PackValidationError('INVALID_XML', `Unclosed XML tag <${tagName}>.`);
+    }
+
+    tags.push({
+      tagName,
+      isClosing,
+      isSelfClosing,
+      attrs,
+      start: lt,
+      end: pos,
+    });
+    i = pos;
+  }
+
+  return tags;
+}
+
+/**
+ * Strictly validate an MJCF XML string against browser WASM security, format, depth,
+ * path-traversal, and mesh/inline-vertex budgets before touching VFS or MuJoCo.
+ */
+export function validateMjcfXml(xml: string): ValidatedMjcfXmlInfo {
+  if (typeof xml !== 'string' || xml.trim().length === 0) {
+    throw new PackValidationError('INVALID_XML', 'MJCF XML must be a non-empty string.');
+  }
+  if (xml.includes('\0')) {
+    throw new PackValidationError('INVALID_XML', 'MJCF XML contains NUL byte.');
+  }
+
+  const byteLength = textEncoder.encode(xml).length;
+  if (byteLength > MAX_SANDBOX_XML_BYTES) {
+    throw new PackValidationError(
+      'XML_BUDGET_EXCEEDED',
+      `XML size ${byteLength} bytes exceeds maximum of ${MAX_SANDBOX_XML_BYTES} bytes (512 KiB).`
+    );
+  }
+
+  if (/<!\s*(?:DOCTYPE|ENTITY)(?=\s|\[|>|$)/i.test(xml)) {
+    throw new PackValidationError(
+      'FORBIDDEN_XML',
+      'XML contains forbidden <!DOCTYPE or <!ENTITY declaration.'
+    );
+  }
+
+  const stripped = stripXmlCommentsStrict(xml);
+  const tags = parseXmlTagsStrict(stripped);
+  if (tags.length === 0) {
+    throw new PackValidationError('INVALID_XML', 'XML contains no root element.');
+  }
+
+  const stack: string[] = [];
+  let maxDepth = 0;
+  let rootTag: string | null = null;
+  let rootClosed = false;
+  let meshdir = '';
+  let texturedir = '';
+  let assetdir = '';
+  let meshCount = 0;
+  let inlineMeshCount = 0;
+  let inlineVertexCount = 0;
+
+  interface RawAssetRef {
+    tag: 'mesh' | 'texture' | 'hfield' | 'skin' | 'model' | 'flexcomp';
+    attr: string;
+    nameAttr?: string;
+    rawPath: string;
+  }
+  const rawRefs: RawAssetRef[] = [];
+
+  for (const tag of tags) {
+    const tagLower = tag.tagName.toLowerCase();
+
+    if (tagLower === 'robot' || tagLower === 'urdf') {
+      throw new PackValidationError(
+        'UNSUPPORTED_FORMAT',
+        `URDF <${tag.tagName}> XML is not supported in browser WASM sandbox; provide MJCF <mujoco>.`
+      );
+    }
+    if (FORBIDDEN_XML_ELEMENTS.has(tagLower)) {
+      throw new PackValidationError('FORBIDDEN_XML', `Forbidden MJCF element <${tag.tagName}>.`);
+    }
+
+    if (tag.isClosing) {
+      if (stack.length === 0 || stack[stack.length - 1] !== tag.tagName) {
+        throw new PackValidationError(
+          'INVALID_XML',
+          `Mismatched closing tag </${tag.tagName}> (expected </${stack[stack.length - 1] ?? 'none'}>).`
+        );
+      }
+      stack.pop();
+      if (stack.length === 0) rootClosed = true;
+      continue;
+    }
+
+    if (rootClosed) {
+      throw new PackValidationError('INVALID_XML', `Unexpected extra root-level tag <${tag.tagName}>.`);
+    }
+    if (!rootTag) rootTag = tagLower;
+
+    const effectiveDepth = stack.length + 1;
+    if (effectiveDepth > maxDepth) maxDepth = effectiveDepth;
+    if (effectiveDepth > MAX_SANDBOX_XML_DEPTH) {
+      throw new PackValidationError(
+        'XML_BUDGET_EXCEEDED',
+        `XML nesting depth ${effectiveDepth} exceeds maximum of ${MAX_SANDBOX_XML_DEPTH}.`
+      );
+    }
+
+    const attrMap = new Map<string, string>();
+    for (const a of tag.attrs) {
+      const attrLower = a.name.toLowerCase();
+      if (attrMap.has(attrLower)) {
+        throw new PackValidationError('INVALID_XML', `Duplicate attribute '${a.name}' in <${tag.tagName}>.`);
+      }
+      attrMap.set(attrLower, a.value);
+      if (PATH_ATTR_SET.has(attrLower)) {
+        const isDir = attrLower === 'meshdir' || attrLower === 'texturedir' || attrLower === 'assetdir';
+        validateSafePackRelativePath(a.value, {
+          allowTrailingSlash: isDir,
+          allowEmpty: isDir,
+          fieldName: `<${tag.tagName}>/@${a.name}`,
+        });
+      }
+    }
+    const elemNameAttr = attrMap.get('name');
+
+    if (tagLower === 'compiler') {
+      if (attrMap.has('assetdir')) {
+        assetdir = validateSafePackRelativePath(attrMap.get('assetdir')!, {
+          allowTrailingSlash: true,
+          allowEmpty: true,
+          fieldName: '<compiler>/@assetdir',
+        });
+      }
+      if (attrMap.has('meshdir')) {
+        meshdir = validateSafePackRelativePath(attrMap.get('meshdir')!, {
+          allowTrailingSlash: true,
+          allowEmpty: true,
+          fieldName: '<compiler>/@meshdir',
+        });
+      }
+      if (attrMap.has('texturedir')) {
+        texturedir = validateSafePackRelativePath(attrMap.get('texturedir')!, {
+          allowTrailingSlash: true,
+          allowEmpty: true,
+          fieldName: '<compiler>/@texturedir',
+        });
+      }
+    } else if (tagLower === 'mesh') {
+      meshCount += 1;
+      if (meshCount > MAX_PACK_MESH_COUNT) {
+        throw new PackValidationError(
+          'MESH_BUDGET_EXCEEDED',
+          `Mesh count (${meshCount}) exceeds maximum of ${MAX_PACK_MESH_COUNT}.`
+        );
+      }
+      const rawVertex = attrMap.get('vertex');
+      let thisInlineVerts = 0;
+      if (rawVertex !== undefined) {
+        inlineMeshCount += 1;
+        const tokens = rawVertex.trim().split(/\s+/).filter(Boolean);
+        if (tokens.length < 9 || tokens.length % 3 !== 0) {
+          throw new PackValidationError(
+            'INVALID_MESH',
+            `Inline <mesh vertex="..."> must contain a non-empty multiple of 3 floats (>= 3 vertices).`
+          );
+        }
+        for (let idx = 0; idx < tokens.length; idx++) {
+          parseStrictFiniteFloat(tokens[idx], 'inline <mesh vertex>');
+        }
+        thisInlineVerts = tokens.length / 3;
+        inlineVertexCount += thisInlineVerts;
+        if (inlineVertexCount > MAX_PACK_TOTAL_VERTICES) {
+          throw new PackValidationError(
+            'VERTEX_BUDGET_EXCEEDED',
+            `Inline mesh vertices (${inlineVertexCount}) exceed maximum of ${MAX_PACK_TOTAL_VERTICES}.`
+          );
+        }
+      }
+      const rawFace = attrMap.get('face');
+      if (rawFace !== undefined && rawFace.trim().length > 0) {
+        const fTokens = rawFace.trim().split(/\s+/).filter(Boolean);
+        if (fTokens.length % 3 !== 0) {
+          throw new PackValidationError('INVALID_MESH', 'Inline <mesh face="..."> must have a multiple of 3 indices.');
+        }
+        for (const ft of fTokens) {
+          const idx = parseStrictIntToken(ft, 'inline <mesh face>');
+          if (idx < 0 || (thisInlineVerts > 0 && idx >= thisInlineVerts)) {
+            throw new PackValidationError(
+              'INVALID_MESH',
+              `Inline <mesh face="..."> index ${idx} out of bounds [0, ${thisInlineVerts}).`
+            );
+          }
+        }
+      }
+      if (attrMap.has('file')) {
+        const meshFile = attrMap.get('file')!;
+        const meshLower = meshFile.trim().toLowerCase();
+        if (!meshLower.endsWith('.stl') && !meshLower.endsWith('.obj')) {
+          throw new PackValidationError(
+            'UNSUPPORTED_FORMAT',
+            `Unsupported <mesh file="${meshFile}"> format; only .stl and .obj meshes are supported.`
+          );
+        }
+        rawRefs.push({
+          tag: 'mesh',
+          attr: 'file',
+          ...(elemNameAttr !== undefined ? { nameAttr: elemNameAttr } : {}),
+          rawPath: meshFile,
+        });
+      }
+    } else if (tagLower === 'texture') {
+      if (attrMap.has('file')) {
+        rawRefs.push({
+          tag: 'texture',
+          attr: 'file',
+          ...(elemNameAttr !== undefined ? { nameAttr: elemNameAttr } : {}),
+          rawPath: attrMap.get('file')!,
+        });
+      }
+      for (const faceAttr of CUBEMAP_FACE_ATTRS) {
+        if (attrMap.has(faceAttr)) {
+          rawRefs.push({
+            tag: 'texture',
+            attr: faceAttr,
+            ...(elemNameAttr !== undefined ? { nameAttr: elemNameAttr } : {}),
+            rawPath: attrMap.get(faceAttr)!,
+          });
+        }
+      }
+    } else if (
+      tagLower === 'hfield' ||
+      tagLower === 'skin' ||
+      tagLower === 'model' ||
+      tagLower === 'flexcomp'
+    ) {
+      if (attrMap.has('file')) {
+        rawRefs.push({
+          tag: tagLower,
+          attr: 'file',
+          ...(elemNameAttr !== undefined ? { nameAttr: elemNameAttr } : {}),
+          rawPath: attrMap.get('file')!,
+        });
+      }
+    }
+
+    if (!tag.isSelfClosing) {
+      stack.push(tag.tagName);
+    } else if (stack.length === 0) {
+      rootClosed = true;
+    }
+  }
+
+  if (stack.length > 0) {
+    throw new PackValidationError('INVALID_XML', `Unclosed XML element <${stack[stack.length - 1]}>.`);
+  }
+  if (rootTag !== 'mujoco') {
+    throw new PackValidationError(
+      'INVALID_XML',
+      `Expected root element <mujoco>, got <${rootTag ?? 'none'}>.`
+    );
+  }
+
+  const assetRefs: MjcfAssetReference[] = rawRefs.map((ref) => {
+    const baseDir =
+      ref.tag === 'mesh'
+        ? meshdir || assetdir
+        : ref.tag === 'texture'
+          ? texturedir || assetdir
+          : assetdir;
+    return {
+      tag: ref.tag,
+      attr: ref.attr,
+      ...(ref.nameAttr !== undefined ? { nameAttr: ref.nameAttr } : {}),
+      rawPath: ref.rawPath,
+      resolvedPath: joinValidatedRelativePath(baseDir, ref.rawPath, `<${ref.tag}>/@${ref.attr}`),
+    };
+  });
+
+  return {
+    byteLength,
+    maxDepth,
+    meshCount,
+    inlineMeshCount,
+    inlineVertexCount,
+    meshdir,
+    texturedir,
+    assetdir,
+    assetRefs,
+  };
+}
+
+export interface ValidatedMeshInfo {
+  format: 'stl_binary' | 'stl_ascii' | 'obj';
+  byteLength: number;
+  vertexCount: number;
+  triangleCount: number;
+}
+
+/** Validate a binary STL buffer (`len >= 84 && len === 84 + 50 * triCount`, finite float32s). */
+export function validateBinaryStl(bytes: Uint8Array, pathLabel = 'mesh.stl'): ValidatedMeshInfo {
+  if (bytes.byteLength > MAX_SINGLE_MESH_BYTES) {
+    throw new PackValidationError(
+      'MESH_BUDGET_EXCEEDED',
+      `${pathLabel} size (${bytes.byteLength} bytes) exceeds 4 MiB limit (${MAX_SINGLE_MESH_BYTES}).`
+    );
+  }
+  if (bytes.byteLength < 84) {
+    throw new PackValidationError(
+      'INVALID_MESH',
+      `${pathLabel}: binary STL too short (${bytes.byteLength} < 84 bytes).`
+    );
+  }
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const triCount = dv.getUint32(80, true);
+  const expectedLen = 84 + 50 * triCount;
+  if (bytes.byteLength !== expectedLen) {
+    throw new PackValidationError(
+      'INVALID_MESH',
+      `${pathLabel}: binary STL length ${bytes.byteLength} !== 84 + 50 * ${triCount} (${expectedLen}).`
+    );
+  }
+  const vertexCount = triCount * 3;
+  if (vertexCount > MAX_PACK_TOTAL_VERTICES) {
+    throw new PackValidationError(
+      'VERTEX_BUDGET_EXCEEDED',
+      `${pathLabel}: binary STL vertex count (${vertexCount}) exceeds ${MAX_PACK_TOTAL_VERTICES}.`
+    );
+  }
+  for (let i = 0; i < triCount; i++) {
+    const base = 84 + i * 50;
+    for (let f = 0; f < 12; f++) {
+      const val = dv.getFloat32(base + f * 4, true);
+      if (!Number.isFinite(val)) {
+        throw new PackValidationError(
+          'INVALID_MESH',
+          `${pathLabel}: binary STL triangle ${i} float[${f}] is non-finite.`
+        );
+      }
+    }
+  }
+  return {
+    format: 'stl_binary',
+    byteLength: bytes.byteLength,
+    vertexCount,
+    triangleCount: triCount,
+  };
+}
+
+/** Validate an ASCII STL buffer (`solid -> facet normal -> outer loop -> 3x vertex -> endloop -> endfacet -> endsolid`). */
+export function validateAsciiStl(bytes: Uint8Array, pathLabel = 'mesh.stl'): ValidatedMeshInfo {
+  if (bytes.byteLength > MAX_SINGLE_MESH_BYTES) {
+    throw new PackValidationError(
+      'MESH_BUDGET_EXCEEDED',
+      `${pathLabel} size (${bytes.byteLength} bytes) exceeds 4 MiB limit (${MAX_SINGLE_MESH_BYTES}).`
+    );
+  }
+  if (bytes.includes(0)) {
+    throw new PackValidationError('INVALID_MESH', `${pathLabel}: ASCII STL contains NUL byte.`);
+  }
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    throw new PackValidationError('INVALID_MESH', `${pathLabel}: ASCII STL is not valid UTF-8.`);
+  }
+
+  const lines = text.split(/\r?\n/);
+  type State = 'EXPECT_SOLID' | 'IN_SOLID' | 'IN_FACET' | 'IN_LOOP' | 'AFTER_LOOP' | 'ENDED';
+  let state: State = 'EXPECT_SOLID';
+  let loopVerts = 0;
+  let triangleCount = 0;
+
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const line = lines[lineIdx].trim();
+    if (!line) continue;
+
+    switch (state) {
+      case 'EXPECT_SOLID': {
+        if (!/^solid(?:\s+.*)?$/i.test(line)) {
+          throw new PackValidationError(
+            'INVALID_MESH',
+            `${pathLabel}:${lineIdx + 1}: ASCII STL must begin with 'solid'.`
+          );
+        }
+        state = 'IN_SOLID';
+        break;
+      }
+      case 'IN_SOLID': {
+        if (/^endsolid(?:\s+.*)?$/i.test(line)) {
+          state = 'ENDED';
+          break;
+        }
+        const m = line.match(/^facet\s+normal\s+(\S+)\s+(\S+)\s+(\S+)$/i);
+        if (!m) {
+          throw new PackValidationError(
+            'INVALID_MESH',
+            `${pathLabel}:${lineIdx + 1}: expected 'facet normal nx ny nz' or 'endsolid', got '${line}'.`
+          );
+        }
+        parseStrictFiniteFloat(m[1], `${pathLabel}:${lineIdx + 1} facet normal`);
+        parseStrictFiniteFloat(m[2], `${pathLabel}:${lineIdx + 1} facet normal`);
+        parseStrictFiniteFloat(m[3], `${pathLabel}:${lineIdx + 1} facet normal`);
+        state = 'IN_FACET';
+        break;
+      }
+      case 'IN_FACET': {
+        if (!/^outer\s+loop$/i.test(line)) {
+          throw new PackValidationError(
+            'INVALID_MESH',
+            `${pathLabel}:${lineIdx + 1}: expected 'outer loop', got '${line}'.`
+          );
+        }
+        loopVerts = 0;
+        state = 'IN_LOOP';
+        break;
+      }
+      case 'IN_LOOP': {
+        if (loopVerts < 3) {
+          const m = line.match(/^vertex\s+(\S+)\s+(\S+)\s+(\S+)$/i);
+          if (!m) {
+            throw new PackValidationError(
+              'INVALID_MESH',
+              `${pathLabel}:${lineIdx + 1}: expected 'vertex x y z' (${loopVerts + 1}/3), got '${line}'.`
+            );
+          }
+          parseStrictFiniteFloat(m[1], `${pathLabel}:${lineIdx + 1} vertex`);
+          parseStrictFiniteFloat(m[2], `${pathLabel}:${lineIdx + 1} vertex`);
+          parseStrictFiniteFloat(m[3], `${pathLabel}:${lineIdx + 1} vertex`);
+          loopVerts += 1;
+          if (loopVerts * 3 > MAX_PACK_TOTAL_VERTICES * 3) {
+            throw new PackValidationError('VERTEX_BUDGET_EXCEEDED', `${pathLabel}: vertex budget exceeded.`);
+          }
+        } else {
+          if (!/^endloop$/i.test(line)) {
+            throw new PackValidationError(
+              'INVALID_MESH',
+              `${pathLabel}:${lineIdx + 1}: expected 'endloop' after 3 vertices, got '${line}'.`
+            );
+          }
+          state = 'AFTER_LOOP';
+        }
+        break;
+      }
+      case 'AFTER_LOOP': {
+        if (!/^endfacet$/i.test(line)) {
+          throw new PackValidationError(
+            'INVALID_MESH',
+            `${pathLabel}:${lineIdx + 1}: expected 'endfacet', got '${line}'.`
+          );
+        }
+        triangleCount += 1;
+        if (triangleCount * 3 > MAX_PACK_TOTAL_VERTICES) {
+          throw new PackValidationError(
+            'VERTEX_BUDGET_EXCEEDED',
+            `${pathLabel}: ASCII STL vertex count (${triangleCount * 3}) exceeds ${MAX_PACK_TOTAL_VERTICES}.`
+          );
+        }
+        state = 'IN_SOLID';
+        break;
+      }
+      case 'ENDED': {
+        throw new PackValidationError(
+          'INVALID_MESH',
+          `${pathLabel}:${lineIdx + 1}: unexpected trailing content after 'endsolid': '${line}'.`
+        );
+      }
+    }
+  }
+
+  if (state !== 'ENDED') {
+    throw new PackValidationError(
+      'INVALID_MESH',
+      `${pathLabel}: incomplete ASCII STL (stopped in state ${state} without 'endsolid').`
+    );
+  }
+
+  return {
+    format: 'stl_ascii',
+    byteLength: bytes.byteLength,
+    vertexCount: triangleCount * 3,
+    triangleCount,
+  };
+}
+
+const ALLOWED_OBJ_DIRECTIVES = new Set(['v', 'vt', 'vn', 'f', 'o', 'g', 's', 'usemtl']);
+
+/** Validate a Wavefront OBJ buffer (allowed directives, reject `mtllib`, finite coords, in-bounds non-zero indices). */
+export function validateObj(bytes: Uint8Array, pathLabel = 'mesh.obj'): ValidatedMeshInfo {
+  if (bytes.byteLength > MAX_SINGLE_MESH_BYTES) {
+    throw new PackValidationError(
+      'MESH_BUDGET_EXCEEDED',
+      `${pathLabel} size (${bytes.byteLength} bytes) exceeds 4 MiB limit (${MAX_SINGLE_MESH_BYTES}).`
+    );
+  }
+  if (bytes.includes(0)) {
+    throw new PackValidationError('INVALID_MESH', `${pathLabel}: OBJ contains NUL byte.`);
+  }
+  let text: string;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    throw new PackValidationError('INVALID_MESH', `${pathLabel}: OBJ is not valid UTF-8.`);
+  }
+
+  const lines = text.split(/\r?\n/);
+  let vCount = 0;
+  let vtCount = 0;
+  let vnCount = 0;
+  let triangleCount = 0;
+
+  const checkObjIndex = (rawIdx: string, count: number, kind: string, lineNo: number) => {
+    const idx = parseStrictIntToken(rawIdx, `${pathLabel}:${lineNo} ${kind}`);
+    if (idx === 0) {
+      throw new PackValidationError('INVALID_MESH', `${pathLabel}:${lineNo}: OBJ ${kind} index cannot be 0.`);
+    }
+    if (idx > 0 && idx > count) {
+      throw new PackValidationError(
+        'INVALID_MESH',
+        `${pathLabel}:${lineNo}: OBJ ${kind} index ${idx} exceeds defined count ${count}.`
+      );
+    }
+    if (idx < 0 && -idx > count) {
+      throw new PackValidationError(
+        'INVALID_MESH',
+        `${pathLabel}:${lineNo}: negative OBJ ${kind} index ${idx} out of bounds (count=${count}).`
+      );
+    }
+  };
+
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    const rawLine = lines[lineIdx].trim();
+    if (!rawLine || rawLine.startsWith('#')) continue;
+    const commentCut = rawLine.indexOf('#');
+    const clean = (commentCut >= 0 ? rawLine.slice(0, commentCut) : rawLine).trim();
+    if (!clean) continue;
+
+    const parts = clean.split(/\s+/);
+    const cmd = parts[0];
+
+    if (cmd === 'mtllib') {
+      throw new PackValidationError(
+        'INVALID_MESH',
+        `${pathLabel}:${lineIdx + 1}: OBJ 'mtllib' directive is forbidden in WASM sandbox.`
+      );
+    }
+    if (!ALLOWED_OBJ_DIRECTIVES.has(cmd)) {
+      throw new PackValidationError(
+        'INVALID_MESH',
+        `${pathLabel}:${lineIdx + 1}: unsupported OBJ directive '${cmd}'.`
+      );
+    }
+
+    if (cmd === 'v') {
+      if (parts.length !== 4 && parts.length !== 5) {
+        throw new PackValidationError(
+          'INVALID_MESH',
+          `${pathLabel}:${lineIdx + 1}: OBJ 'v' requires 3 or 4 coordinates.`
+        );
+      }
+      for (let i = 1; i < parts.length; i++) {
+        parseStrictFiniteFloat(parts[i], `${pathLabel}:${lineIdx + 1} v`);
+      }
+      vCount += 1;
+      if (vCount > MAX_PACK_TOTAL_VERTICES) {
+        throw new PackValidationError(
+          'VERTEX_BUDGET_EXCEEDED',
+          `${pathLabel}: OBJ vertex count (${vCount}) exceeds ${MAX_PACK_TOTAL_VERTICES}.`
+        );
+      }
+    } else if (cmd === 'vt') {
+      if (parts.length < 2 || parts.length > 4) {
+        throw new PackValidationError(
+          'INVALID_MESH',
+          `${pathLabel}:${lineIdx + 1}: OBJ 'vt' requires 1..3 coordinates.`
+        );
+      }
+      for (let i = 1; i < parts.length; i++) {
+        parseStrictFiniteFloat(parts[i], `${pathLabel}:${lineIdx + 1} vt`);
+      }
+      vtCount += 1;
+    } else if (cmd === 'vn') {
+      if (parts.length !== 4) {
+        throw new PackValidationError(
+          'INVALID_MESH',
+          `${pathLabel}:${lineIdx + 1}: OBJ 'vn' requires 3 coordinates.`
+        );
+      }
+      for (let i = 1; i < 4; i++) {
+        parseStrictFiniteFloat(parts[i], `${pathLabel}:${lineIdx + 1} vn`);
+      }
+      vnCount += 1;
+    } else if (cmd === 'f') {
+      if (parts.length < 4) {
+        throw new PackValidationError(
+          'INVALID_MESH',
+          `${pathLabel}:${lineIdx + 1}: OBJ 'f' requires at least 3 vertices.`
+        );
+      }
+      for (let i = 1; i < parts.length; i++) {
+        const segs = parts[i].split('/');
+        if (
+          segs.length > 3 ||
+          !segs[0] ||
+          (segs.length === 2 && segs[1] === '') ||
+          (segs.length === 3 && segs[2] === '')
+        ) {
+          throw new PackValidationError(
+            'INVALID_MESH',
+            `${pathLabel}:${lineIdx + 1}: malformed OBJ face vertex '${parts[i]}'.`
+          );
+        }
+        checkObjIndex(segs[0], vCount, 'v', lineIdx + 1);
+        if (segs.length >= 2 && segs[1] !== '') {
+          checkObjIndex(segs[1], vtCount, 'vt', lineIdx + 1);
+        }
+        if (segs.length === 3 && segs[2] !== '') {
+          checkObjIndex(segs[2], vnCount, 'vn', lineIdx + 1);
+        }
+      }
+      triangleCount += parts.length - 3;
+    }
+  }
+
+  if (vCount === 0) {
+    throw new PackValidationError('INVALID_MESH', `${pathLabel}: OBJ contains no vertices.`);
+  }
+
+  return {
+    format: 'obj',
+    byteLength: bytes.byteLength,
+    vertexCount: vCount,
+    triangleCount,
+  };
+}
+
+/** Validate a mesh file buffer (`.stl` binary/ASCII or `.obj`). */
+export function validateMeshBytes(bytes: Uint8Array, pathLabel: string): ValidatedMeshInfo {
+  const lower = pathLabel.toLowerCase();
+  if (lower.endsWith('.urdf')) {
+    throw new PackValidationError('UNSUPPORTED_FORMAT', `URDF file '${pathLabel}' is not supported.`);
+  }
+  if (lower.endsWith('.obj')) {
+    return validateObj(bytes, pathLabel);
+  }
+  if (lower.endsWith('.stl')) {
+    const head = new TextDecoder('ascii').decode(bytes.subarray(0, Math.min(80, bytes.byteLength)));
+    const startsWithSolid = /^\s*solid(?:\s|$)/i.test(head);
+    if (startsWithSolid) {
+      const hasNul = bytes.includes(0);
+      let looksBinary = false;
+      if (hasNul && bytes.byteLength >= 84) {
+        const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const triCount = dv.getUint32(80, true);
+        if (bytes.byteLength === 84 + 50 * triCount) looksBinary = true;
+      }
+      if (!looksBinary) {
+        return validateAsciiStl(bytes, pathLabel);
+      }
+    }
+    return validateBinaryStl(bytes, pathLabel);
+  }
+  throw new PackValidationError(
+    'UNSUPPORTED_FORMAT',
+    `Unsupported mesh format '${pathLabel}' (allowed: .stl, .obj).`
+  );
+}
+
+export interface SandboxPackFileInput {
+  path: string;
+  bytes: Uint8Array;
+  sha256?: string;
+}
+
+export interface ValidatedSandboxPackResult {
+  packId?: string;
+  totalBytes: number;
+  meshFileCount: number;
+  inlineMeshCount: number;
+  inlineVertexCount: number;
+  totalMeshCount: number;
+  totalVertices: number;
+  fileDigests: Map<string, string>;
+  xmlInfo: ValidatedMjcfXmlInfo | null;
+}
+
+/**
+ * Run full Contract B.3 security, budget, geometry, SHA-256, and reference-closure validation
+ * on a sandbox pack (and/or XML) BEFORE any VFS write or `MjModel.loadFromXML`.
+ */
+export async function validateSandboxPack(params: {
+  packId?: string;
+  xml?: string | null;
+  files?: ReadonlyArray<SandboxPackFileInput>;
+  allowedExternalRefs?: ReadonlySet<string>;
+  requireRefClosure?: boolean;
+  requireAssetSha256?: boolean;
+}): Promise<ValidatedSandboxPackResult> {
+  let validatedPackId: string | undefined;
+  if (params.packId !== undefined) {
+    validatedPackId = validatePackId(params.packId, 'packId');
+  }
+
+  const fileMap = new Map<string, Uint8Array>();
+  const fileDigests = new Map<string, string>();
+  const subXmlTexts = new Set<string>();
+  const subXmlRefs: Array<{ xmlPath: string; ref: MjcfAssetReference }> = [];
+  let totalBytes = 0;
+  let meshFileCount = 0;
+  let meshFileVertices = 0;
+  let subXmlMeshCount = 0;
+  let subXmlInlineMeshCount = 0;
+  let subXmlInlineVertexCount = 0;
+
+  for (const entry of params.files ?? []) {
+    const cleanPath = validateSafePackRelativePath(entry.path, { fieldName: 'pack.file' });
+    if (!(entry.bytes instanceof Uint8Array)) {
+      throw new PackValidationError('INVALID_MESH', `Pack file '${cleanPath}' must be Uint8Array.`);
+    }
+    totalBytes += entry.bytes.byteLength;
+    if (totalBytes > MAX_TOTAL_PACK_BYTES) {
+      throw new PackValidationError(
+        'PACK_BUDGET_EXCEEDED',
+        `Total decoded pack size (${totalBytes} bytes) exceeds 10 MiB (${MAX_TOTAL_PACK_BYTES} bytes).`
+      );
+    }
+
+    if (entry.sha256 !== undefined || params.requireAssetSha256) {
+      if (typeof entry.sha256 !== 'string' || !FULL_SHA256_HEX_RE.test(entry.sha256)) {
+        throw new PackValidationError(
+          'ASSET_SHA256_MISMATCH',
+          `Asset '${cleanPath}' is missing a valid 64-hex SHA-256 digest.`
+        );
+      }
+      const expectedSha = entry.sha256.toLowerCase();
+      const actualSha = await computeSha256HexWithFallback(entry.bytes);
+      if (actualSha !== expectedSha) {
+        throw new PackValidationError(
+          'ASSET_SHA256_MISMATCH',
+          `Asset '${cleanPath}' SHA-256 mismatch (expected ${expectedSha}, got ${actualSha}).`
+        );
+      }
+      fileDigests.set(cleanPath, actualSha);
+    } else {
+      fileDigests.set(cleanPath, await computeSha256HexWithFallback(entry.bytes));
+    }
+
+    const lower = cleanPath.toLowerCase();
+    if (lower.endsWith('.stl') || lower.endsWith('.obj')) {
+      meshFileCount += 1;
+      const meshInfo = validateMeshBytes(entry.bytes, cleanPath);
+      meshFileVertices += meshInfo.vertexCount;
+      if (meshFileVertices + subXmlInlineVertexCount > MAX_PACK_TOTAL_VERTICES) {
+        throw new PackValidationError(
+          'VERTEX_BUDGET_EXCEEDED',
+          `Total pack vertices (${meshFileVertices + subXmlInlineVertexCount}) exceed maximum of ${MAX_PACK_TOTAL_VERTICES}.`
+        );
+      }
+    } else if (lower.endsWith('.xml')) {
+      let subXml: string;
+      try {
+        subXml = new TextDecoder('utf-8', { fatal: true }).decode(entry.bytes);
+      } catch {
+        throw new PackValidationError('INVALID_XML', `XML pack member '${cleanPath}' is not valid UTF-8.`);
+      }
+      const subInfo = validateMjcfXml(subXml);
+      subXmlTexts.add(subXml);
+      subXmlMeshCount += subInfo.meshCount;
+      subXmlInlineMeshCount += subInfo.inlineMeshCount;
+      subXmlInlineVertexCount += subInfo.inlineVertexCount;
+      if (subXmlMeshCount > MAX_PACK_MESH_COUNT) {
+        throw new PackValidationError(
+          'MESH_BUDGET_EXCEEDED',
+          `Total XML mesh count (${subXmlMeshCount}) exceeds maximum of ${MAX_PACK_MESH_COUNT}.`
+        );
+      }
+      if (meshFileVertices + subXmlInlineVertexCount > MAX_PACK_TOTAL_VERTICES) {
+        throw new PackValidationError(
+          'VERTEX_BUDGET_EXCEEDED',
+          `Total pack vertices (${meshFileVertices + subXmlInlineVertexCount}) exceed maximum of ${MAX_PACK_TOTAL_VERTICES}.`
+        );
+      }
+      for (const ref of subInfo.assetRefs) {
+        subXmlRefs.push({ xmlPath: cleanPath, ref });
+      }
+    }
+
+    fileMap.set(cleanPath, entry.bytes);
+  }
+
+  let xmlInfo: ValidatedMjcfXmlInfo | null = null;
+  let primaryAlreadyInFiles = false;
+  if (typeof params.xml === 'string') {
+    xmlInfo = validateMjcfXml(params.xml);
+    primaryAlreadyInFiles = subXmlTexts.has(params.xml);
+    if (!primaryAlreadyInFiles) {
+      totalBytes += xmlInfo.byteLength;
+      if (totalBytes > MAX_TOTAL_PACK_BYTES) {
+        throw new PackValidationError(
+          'PACK_BUDGET_EXCEEDED',
+          `Total decoded pack size including XML (${totalBytes} bytes) exceeds 10 MiB (${MAX_TOTAL_PACK_BYTES} bytes).`
+        );
+      }
+    }
+  }
+
+  const inlineMeshCount = subXmlInlineMeshCount + (xmlInfo && !primaryAlreadyInFiles ? xmlInfo.inlineMeshCount : 0);
+  const inlineVertexCount =
+    subXmlInlineVertexCount + (xmlInfo && !primaryAlreadyInFiles ? xmlInfo.inlineVertexCount : 0);
+  const xmlDeclaredMeshCount =
+    subXmlMeshCount + (xmlInfo && !primaryAlreadyInFiles ? xmlInfo.meshCount : 0);
+  const totalMeshCount = Math.max(xmlDeclaredMeshCount, meshFileCount + inlineMeshCount);
+  if (totalMeshCount > MAX_PACK_MESH_COUNT) {
+    throw new PackValidationError(
+      'MESH_BUDGET_EXCEEDED',
+      `Total mesh count (${totalMeshCount}) exceeds maximum of ${MAX_PACK_MESH_COUNT}.`
+    );
+  }
+  const totalVertices = meshFileVertices + inlineVertexCount;
+  if (totalVertices > MAX_PACK_TOTAL_VERTICES) {
+    throw new PackValidationError(
+      'VERTEX_BUDGET_EXCEEDED',
+      `Total vertices (${totalVertices}) exceed maximum of ${MAX_PACK_TOTAL_VERTICES}.`
+    );
+  }
+
+  const checkClosure = params.requireRefClosure !== false;
+  if (checkClosure) {
+    for (const { xmlPath, ref } of subXmlRefs) {
+      const inPack = fileMap.has(ref.resolvedPath);
+      const inAllowed = Boolean(params.allowedExternalRefs?.has(ref.resolvedPath));
+      if (!inPack && !inAllowed) {
+        throw new PackValidationError(
+          'DANGLING_ASSET_REF',
+          `XML '${xmlPath}' <${ref.tag} ${ref.attr}="${ref.rawPath}"> resolves to '${ref.resolvedPath}', which is missing from the validated pack.`
+        );
+      }
+    }
+    if (xmlInfo) {
+      for (const ref of xmlInfo.assetRefs) {
+        const inPack = fileMap.has(ref.resolvedPath);
+        const inAllowed = Boolean(params.allowedExternalRefs?.has(ref.resolvedPath));
+        if (!inPack && !inAllowed) {
+          throw new PackValidationError(
+            'DANGLING_ASSET_REF',
+            `MJCF <${ref.tag} ${ref.attr}="${ref.rawPath}"> resolves to '${ref.resolvedPath}', which is missing from the validated pack.`
+          );
+        }
+      }
+    }
+  }
+
+  return {
+    ...(validatedPackId !== undefined ? { packId: validatedPackId } : {}),
+    totalBytes,
+    meshFileCount,
+    inlineMeshCount,
+    inlineVertexCount,
+    totalMeshCount,
+    totalVertices,
+    fileDigests,
+    xmlInfo,
+  };
+}
+
+/**
+ * Rewrite relative `<compiler>` directories and `<mesh>`/`<texture>`/`<hfield>`/`<skin>`/`<model>`/`<flexcomp>`
+ * file references in a validated MJCF XML string to immutable VFS mount paths when staging.
+ */
+export function rewriteMjcfXmlAssetPaths(
+  xml: string,
+  resolveAssetVfsPath: (
+    resolvedRelPath: string,
+    tag: string,
+    attr: string,
+    nameAttr?: string
+  ) => string,
+  opts: { stripCompilerAssetDirs?: boolean } = {}
+): string {
+  const info = validateMjcfXml(xml);
+  const stripDirs = opts.stripCompilerAssetDirs !== false;
+  const assetTags = new Set(['mesh', 'texture', 'hfield', 'skin', 'model', 'flexcomp']);
+  const fileAttrs = new Set(['file', ...CUBEMAP_FACE_ATTRS]);
+  const dirAttrs = new Set(['meshdir', 'texturedir', 'assetdir']);
+
+  let out = '';
+  let i = 0;
+
+  while (i < xml.length) {
+    const lt = xml.indexOf('<', i);
+    if (lt < 0) {
+      out += xml.slice(i);
+      break;
+    }
+    out += xml.slice(i, lt);
+    if (xml.startsWith('<!--', lt)) {
+      const end = xml.indexOf('-->', lt + 4);
+      const stop = end >= 0 ? end + 3 : xml.length;
+      out += xml.slice(lt, stop);
+      i = stop;
+      continue;
+    }
+    if (xml.startsWith('<?', lt)) {
+      const closePi = xml.indexOf('?>', lt + 2);
+      const stop = closePi >= 0 ? closePi + 2 : xml.length;
+      out += xml.slice(lt, stop);
+      i = stop;
+      continue;
+    }
+
+    // Parse full tag cleanly accounting for '>' inside quoted attributes
+    let pos = lt + 1;
+    let inQuote: string | null = null;
+    while (pos < xml.length) {
+      const ch = xml[pos];
+      if (inQuote) {
+        if (ch === inQuote) inQuote = null;
+      } else {
+        if (ch === '"' || ch === "'") inQuote = ch;
+        else if (ch === '>') {
+          pos += 1;
+          break;
+        }
+      }
+      pos += 1;
+    }
+
+    const rawTagText = xml.slice(lt, pos);
+    const fullParsed = parseXmlTagsStrict(rawTagText)[0];
+    if (!fullParsed || fullParsed.isClosing) {
+      out += rawTagText;
+      i = pos;
+      continue;
+    }
+
+    const tagLower = fullParsed.tagName.toLowerCase();
+    if (tagLower === 'compiler' && stripDirs) {
+      let rewritten = '';
+      let cursor = 0;
+      for (const a of fullParsed.attrs) {
+        if (dirAttrs.has(a.name.toLowerCase())) {
+          rewritten += rawTagText.slice(cursor, a.nameStart);
+          cursor = a.valueEnd + 1;
+        }
+      }
+      rewritten += rawTagText.slice(cursor);
+      out += rewritten.replace(/\s+(\/?>)$/, '$1');
+      i = pos;
+      continue;
+    }
+
+    if (assetTags.has(tagLower)) {
+      const baseDir =
+        tagLower === 'mesh'
+          ? info.meshdir || info.assetdir
+          : tagLower === 'texture'
+            ? info.texturedir || info.assetdir
+            : info.assetdir;
+      const nameAttr = fullParsed.attrs.find((a) => a.name.toLowerCase() === 'name')?.value;
+      let rewritten = '';
+      let cursor = 0;
+      for (const a of fullParsed.attrs) {
+        const attrLower = a.name.toLowerCase();
+        if (fileAttrs.has(attrLower)) {
+          const resolvedRel = joinValidatedRelativePath(baseDir, a.value, `<${tagLower}>/@${a.name}`);
+          const vfsPath = resolveAssetVfsPath(resolvedRel, tagLower, attrLower, nameAttr);
+          rewritten += rawTagText.slice(cursor, a.valueStart) + vfsPath;
+          cursor = a.valueEnd;
+        }
+      }
+      rewritten += rawTagText.slice(cursor);
+      out += rewritten;
+      i = pos;
+      continue;
+    }
+
+    out += rawTagText;
+    i = pos;
+  }
+
+  return out;
+}

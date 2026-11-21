@@ -9,6 +9,7 @@ import type {
   ArmdSandboxBundleResult,
   ArmdSandboxCatalogResult,
   ArmdSandboxSceneResult,
+  BundleFile,
   CustomSandboxAssetV1,
   JobRunConfig,
   KeepoutBoxSpec,
@@ -22,6 +23,11 @@ import type {
   SandboxTemplateId,
   SandboxVisionMode,
 } from '../adapters/types.ts';
+import type {
+  ArmdSandboxBundleDetailedResult,
+  ArmdSandboxPackAssetEntry,
+  ArmdSandboxSceneDetailedResult,
+} from '../adapters/ArmdLiveAdapter.ts';
 import { getTemplate } from './levels.ts';
 import {
   MAX_KEEPOUT_BOXES,
@@ -286,10 +292,68 @@ export function inferRequiredHardwareIo(params: {
   return Array.from(required);
 }
 
+export interface ArmdBundleTransferPayload {
+  mode?: 'none' | 'wasm' | 'sim';
+  activeScene?: string;
+  activeTool?: string;
+  activePolicy?: string | null;
+  composedXml?: string;
+  sceneDigest?: string;
+  toolDigest?: string;
+  policyDigest?: string;
+  assets?: ArmdSandboxPackAssetEntry[];
+  sceneAssets?: ArmdSandboxPackAssetEntry[];
+  toolAssets?: ArmdSandboxPackAssetEntry[];
+  assetDigests?: Record<string, string>;
+  sceneManifest?: Record<string, unknown> | null;
+  toolManifest?: Record<string, unknown> | null;
+  policyManifest?: Record<string, unknown> | null;
+}
+
+const ARMD_BUNDLE_PAYLOAD_MAP = new WeakMap<CustomSandboxAssetV1, ArmdBundleTransferPayload>();
+
+function clonePackAssetEntries(
+  entries?: ReadonlyArray<ArmdSandboxPackAssetEntry>
+): ArmdSandboxPackAssetEntry[] | undefined {
+  if (!entries || entries.length === 0) return undefined;
+  return entries.map((e) => ({
+    ...e,
+    ...(e.bytes instanceof Uint8Array ? { bytes: new Uint8Array(e.bytes) } : {}),
+  }));
+}
+
+function cloneArmdBundlePayload(payload: ArmdBundleTransferPayload): ArmdBundleTransferPayload {
+  return {
+    ...payload,
+    ...(payload.assets ? { assets: clonePackAssetEntries(payload.assets) } : {}),
+    ...(payload.sceneAssets ? { sceneAssets: clonePackAssetEntries(payload.sceneAssets) } : {}),
+    ...(payload.toolAssets ? { toolAssets: clonePackAssetEntries(payload.toolAssets) } : {}),
+    ...(payload.assetDigests ? { assetDigests: { ...payload.assetDigests } } : {}),
+  };
+}
+
+/** Attach armd bundle digest/asset metadata to a CustomSandboxAssetV1 without polluting enumerable JSON keys. */
+export function setArmdBundlePayload(
+  asset: CustomSandboxAssetV1,
+  payload: ArmdBundleTransferPayload | null | undefined
+): void {
+  if (!payload) return;
+  ARMD_BUNDLE_PAYLOAD_MAP.set(asset, cloneArmdBundlePayload(payload));
+}
+
+/** Read attached armd bundle digest/asset metadata from a CustomSandboxAssetV1. */
+export function getArmdBundlePayload(
+  asset: CustomSandboxAssetV1 | null | undefined
+): ArmdBundleTransferPayload | null {
+  if (!asset) return null;
+  const found = ARMD_BUNDLE_PAYLOAD_MAP.get(asset);
+  return found ? cloneArmdBundlePayload(found) : null;
+}
+
 /** Return an isolated deep copy of a CustomSandboxAssetV1 so callers cannot mutate internal state. */
 export function cloneCustomSandboxAsset(asset: CustomSandboxAssetV1 | null | undefined): CustomSandboxAssetV1 | null {
   if (!asset) return null;
-  return {
+  const cloned: CustomSandboxAssetV1 = {
     ...asset,
     ...(asset.objectSizeMm ? { objectSizeMm: [...asset.objectSizeMm] as [number, number, number] } : {}),
     ...(asset.scene ? { scene: { ...asset.scene } } : {}),
@@ -308,6 +372,11 @@ export function cloneCustomSandboxAsset(asset: CustomSandboxAssetV1 | null | und
     ...(asset.suggestedPoses ? { suggestedPoses: [...asset.suggestedPoses] } : {}),
     ...(asset.requiredHardwareIo ? { requiredHardwareIo: [...asset.requiredHardwareIo] } : {}),
   };
+  const attached = ARMD_BUNDLE_PAYLOAD_MAP.get(asset);
+  if (attached) {
+    ARMD_BUNDLE_PAYLOAD_MAP.set(cloned, cloneArmdBundlePayload(attached));
+  }
+  return cloned;
 }
 
 function closestDistanceFromOriginXY(minX: number, maxX: number, minY: number, maxY: number): number {
@@ -991,8 +1060,78 @@ export function armdSceneManifestToCustomAsset(
 export interface ArmdSandboxSceneReader {
   getApiBaseUrl: () => string;
   fetchSandboxCatalog: () => Promise<ArmdSandboxCatalogResult>;
-  fetchSandboxScene: (sceneId: string) => Promise<ArmdSandboxSceneResult>;
-  fetchSandboxBundle: () => Promise<ArmdSandboxBundleResult>;
+  fetchSandboxScene: (sceneId: string) => Promise<ArmdSandboxSceneDetailedResult | ArmdSandboxSceneResult>;
+  fetchSandboxBundle: () => Promise<ArmdSandboxBundleDetailedResult | ArmdSandboxBundleResult>;
+}
+
+/** Construct a BundleFile carrying scene_digest, tool_digest, and per-asset sha256 for PhysicsEngineWorker. */
+export function buildArmdWasmBundle(params: {
+  asset: CustomSandboxAssetV1;
+  bundleData: ArmdBundleTransferPayload;
+  fetchedAssets?: ReadonlyArray<ArmdSandboxPackAssetEntry>;
+}): BundleFile & {
+  scene_digest?: string;
+  tool_digest?: string;
+  policy_digest?: string;
+  sandbox_base_url?: string;
+  assets?: ArmdSandboxPackAssetEntry[];
+  scene_assets?: ArmdSandboxPackAssetEntry[];
+  tool_assets?: ArmdSandboxPackAssetEntry[];
+  asset_digests?: Record<string, string>;
+} {
+  const { asset, bundleData, fetchedAssets } = params;
+  const resolvedAssets = fetchedAssets ? clonePackAssetEntries(fetchedAssets) : clonePackAssetEntries(bundleData.assets);
+  const resolvedSceneAssets = clonePackAssetEntries(bundleData.sceneAssets);
+  const resolvedToolAssets = clonePackAssetEntries(bundleData.toolAssets);
+
+  if (fetchedAssets && fetchedAssets.length > 0) {
+    const byKey = new Map<string, ArmdSandboxPackAssetEntry>();
+    for (const f of fetchedAssets) {
+      byKey.set(`${f.kind ?? 'scene'}:${f.path}`, f);
+      if (!byKey.has(f.path)) byKey.set(f.path, f);
+    }
+    const hydrate = (list?: ArmdSandboxPackAssetEntry[]) => {
+      if (!list) return;
+      for (let i = 0; i < list.length; i++) {
+        const hit = byKey.get(`${list[i].kind ?? 'scene'}:${list[i].path}`) ?? byKey.get(list[i].path);
+        if (hit) {
+          list[i] = {
+            ...list[i],
+            ...(hit.bytes ? { bytes: new Uint8Array(hit.bytes) } : {}),
+            ...(hit.sha256 ? { sha256: hit.sha256 } : {}),
+          };
+        }
+      }
+    };
+    hydrate(resolvedSceneAssets);
+    hydrate(resolvedToolAssets);
+  }
+  const hasSplitAssets = Boolean(
+    (resolvedSceneAssets && resolvedSceneAssets.length > 0) ||
+      (resolvedToolAssets && resolvedToolAssets.length > 0)
+  );
+
+  const sceneId = asset.armdSceneId || bundleData.activeScene || asset.id;
+  const toolId = bundleData.activeTool || asset.toolId || 'default';
+  return {
+    format: 'rebot-playground-bundle/v1',
+    bundle_id: `armd_${sceneId}_${toolId}`,
+    robot: asset.robot,
+    scene_id: sceneId,
+    tool_id: toolId,
+    mjcf_xml: bundleData.composedXml || '<mujoco/>',
+    scene_manifest: bundleData.sceneManifest ?? {},
+    tool_manifest: bundleData.toolManifest ?? {},
+    ...(bundleData.policyManifest ? { policy_manifest: bundleData.policyManifest } : {}),
+    ...(asset.armdBaseUrl ? { sandbox_base_url: asset.armdBaseUrl } : {}),
+    ...(bundleData.sceneDigest ? { scene_digest: bundleData.sceneDigest } : {}),
+    ...(bundleData.toolDigest ? { tool_digest: bundleData.toolDigest } : {}),
+    ...(bundleData.policyDigest ? { policy_digest: bundleData.policyDigest } : {}),
+    ...(!hasSplitAssets && resolvedAssets ? { assets: resolvedAssets } : {}),
+    ...(resolvedSceneAssets ? { scene_assets: resolvedSceneAssets } : {}),
+    ...(resolvedToolAssets ? { tool_assets: resolvedToolAssets } : {}),
+    ...(bundleData.assetDigests ? { asset_digests: { ...bundleData.assetDigests } } : {}),
+  };
 }
 
 /** Fetch an armd scene manifest (by id or active bundle) and convert it into a validated CustomSandboxAssetV1. */
@@ -1000,7 +1139,7 @@ export async function fetchAndConvertArmdSceneAsset(
   client: ArmdSandboxSceneReader,
   sceneId?: string
 ): Promise<
-  | { ok: true; asset: CustomSandboxAssetV1; catalog: ArmdSandboxCatalogResult }
+  | { ok: true; asset: CustomSandboxAssetV1; catalog: ArmdSandboxCatalogResult; bundleData?: ArmdBundleTransferPayload }
   | { ok: false; code: 'MIXED_CONTENT' | 'UNSUPPORTED' | 'ARMD_UNREACHABLE' | 'SCENE_NOT_FOUND' | 'ARMD_ERROR' | 'INVALID_ASSET'; error: string; catalog?: ArmdSandboxCatalogResult }
 > {
   const cat = await client.fetchSandboxCatalog();
@@ -1029,9 +1168,10 @@ export async function fetchAndConvertArmdSceneAsset(
   let effectiveMode: 'none' | 'wasm' | 'sim' = cat.mode;
   let hasComposedXml = false;
   let extraIo: unknown = undefined;
+  let bundleData: ArmdBundleTransferPayload | undefined;
 
   if (sceneId) {
-    const sc = await client.fetchSandboxScene(sceneId);
+    const sc = (await client.fetchSandboxScene(sceneId)) as ArmdSandboxSceneDetailedResult;
     if (!sc.ok || !sc.manifest) {
       const isTransportDown = sc.status === 0 || (!sc.status && sc.error === 'CONNECTION');
       return {
@@ -1063,8 +1203,20 @@ export async function fetchAndConvertArmdSceneAsset(
       activeTool = cat.activeTool;
     }
     if (sceneId === cat.activeScene) activePolicy = cat.activePolicy;
+    if (sc.digest || (sc.assets && sc.assets.length > 0) || sc.assetDigests) {
+      bundleData = {
+        mode: effectiveMode,
+        activeScene: returnedId,
+        activeTool,
+        activePolicy,
+        sceneManifest: manifest,
+        ...(sc.digest ? { sceneDigest: sc.digest } : {}),
+        ...(sc.assets ? { assets: sc.assets, sceneAssets: sc.assets } : {}),
+        ...(sc.assetDigests ? { assetDigests: sc.assetDigests } : {}),
+      };
+    }
   } else {
-    const bundle = await client.fetchSandboxBundle();
+    const bundle = (await client.fetchSandboxBundle()) as ArmdSandboxBundleDetailedResult;
     if (!bundle.ok || !bundle.sceneManifest) {
       const isTransportDown = bundle.status === 0 || (!bundle.status && bundle.error === 'CONNECTION');
       return {
@@ -1100,6 +1252,38 @@ export async function fetchAndConvertArmdSceneAsset(
     activePolicy = bundle.activePolicy !== undefined ? bundle.activePolicy : null;
     hasComposedXml = Boolean(bundle.composedXml);
     extraIo = isPlainRecord(bundle.toolManifest) ? bundle.toolManifest.io : undefined;
+
+    const sceneDigest = bundle.sceneDigest ?? bundle.scene_digest;
+    const toolDigest = bundle.toolDigest ?? bundle.tool_digest;
+    const policyDigest = bundle.policyDigest ?? bundle.policy_digest;
+    if (
+      bundle.composedXml ||
+      sceneDigest ||
+      toolDigest ||
+      policyDigest ||
+      bundle.assets?.length ||
+      bundle.sceneAssets?.length ||
+      bundle.toolAssets?.length ||
+      bundle.assetDigests
+    ) {
+      bundleData = {
+        mode: effectiveMode,
+        activeScene: bundle.activeScene ?? manifestId,
+        activeTool: bundle.activeTool ?? activeTool,
+        activePolicy,
+        composedXml: bundle.composedXml,
+        sceneManifest: bundle.sceneManifest,
+        toolManifest: bundle.toolManifest,
+        policyManifest: bundle.policyManifest,
+        ...(sceneDigest ? { sceneDigest } : {}),
+        ...(toolDigest ? { toolDigest } : {}),
+        ...(policyDigest ? { policyDigest } : {}),
+        ...(bundle.assets ? { assets: bundle.assets } : {}),
+        ...(bundle.sceneAssets ? { sceneAssets: bundle.sceneAssets } : {}),
+        ...(bundle.toolAssets ? { toolAssets: bundle.toolAssets } : {}),
+        ...(bundle.assetDigests ? { assetDigests: bundle.assetDigests } : {}),
+      };
+    }
   }
 
   const conv = armdSceneManifestToCustomAsset(manifest, {
@@ -1114,7 +1298,15 @@ export async function fetchAndConvertArmdSceneAsset(
   if (!conv.ok) {
     return { ok: false, code: 'INVALID_ASSET', error: conv.error, catalog: cat };
   }
-  return { ok: true, asset: conv.asset, catalog: cat };
+  if (bundleData) {
+    setArmdBundlePayload(conv.asset, bundleData);
+  }
+  return {
+    ok: true,
+    asset: conv.asset,
+    catalog: cat,
+    ...(bundleData ? { bundleData } : {}),
+  };
 }
 
 function pushUniquePose(list: RequiredPoseSpec[], spec: RequiredPoseSpec): void {

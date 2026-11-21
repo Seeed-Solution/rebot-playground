@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -22,15 +23,19 @@ import {
   MAX_KEEPOUT_BOXES,
   SAMPLE_WORKSHOP_ASSET_JSON,
   armdSceneManifestToCustomAsset,
+  buildArmdWasmBundle,
   buildCliDeployCommands,
+  cloneCustomSandboxAsset,
   computeEffectiveKeepoutBoxes,
   deriveRealArmRequirements,
   evaluatePreflightChecks,
   fetchAndConvertArmdSceneAsset,
+  getArmdBundlePayload,
   inferRequiredHardwareIo,
   normalizeArmdHttpUrl,
   validateCustomSandboxAsset,
 } from '../src/engine/realArmDeploy.ts';
+import { PhysicsEngineWorker } from '../src/engine/physics.worker.ts';
 import { validateSandboxPatch } from '../src/engine/sandboxSpec.ts';
 import {
   buildDeployProfileJson,
@@ -5711,6 +5716,296 @@ finally:
       } finally {
         globalThis.fetch = origFetch;
         (globalThis as any).WebSocket = origWs;
+      }
+    });
+  });
+
+  describe('P1-2 (Contract B.3): Digest & Per-Asset SHA-256 Propagation + Pack Upload Helpers', () => {
+    it('propagates scene_digest, tool_digest, and per-asset sha256 from armd bundle into PhysicsEngineWorker and verifies before VFS write', async () => {
+      const makeTetraStl = (): Uint8Array => {
+        const tris = [
+          [[0, 0, 0], [0.06, 0, 0], [0, 0.04, 0]],
+          [[0, 0, 0], [0, 0.04, 0], [0.01, 0.01, 0.05]],
+          [[0, 0, 0], [0.01, 0.01, 0.05], [0.06, 0, 0]],
+          [[0.06, 0, 0], [0.01, 0.01, 0.05], [0, 0.04, 0]],
+        ];
+        const buf = new ArrayBuffer(84 + 50 * tris.length);
+        const dv = new DataView(buf);
+        dv.setUint32(80, tris.length, true);
+        tris.forEach((t, idx) => {
+          const off = 84 + idx * 50;
+          [0, 0, 1, ...t[0], ...t[1], ...t[2]].forEach((v, j) => dv.setFloat32(off + j * 4, v, true));
+        });
+        return new Uint8Array(buf);
+      };
+
+      const sceneMeshBytes = makeTetraStl();
+      const toolMeshBytes = makeTetraStl();
+      const sceneMeshSha = crypto.createHash('sha256').update(sceneMeshBytes).digest('hex');
+      const toolMeshSha = crypto.createHash('sha256').update(toolMeshBytes).digest('hex');
+      const sceneDigest = 'c'.repeat(64);
+      const toolDigest = 'd'.repeat(64);
+
+      const composedXml = `<mujoco model="armd_bundle_cell">
+  <compiler angle="radian"/>
+  <asset>
+    <mesh name="workpiece" file="meshes/workpiece.stl"/>
+    <mesh name="custom_jaw" file="tool_meshes/jaw.stl"/>
+  </asset>
+  <worldbody>
+    <geom name="floor" type="plane" pos="0 0 -0.1" size="1 1 0.1"/>
+    <body name="part" pos="0.25 0 0.02">
+      <geom name="part_geom" type="mesh" mesh="workpiece"/>
+    </body>
+    <body name="base_link" pos="0 0 0">
+      <body name="link1" pos="0 0 0.08"><joint name="joint1" axis="0 0 1" range="-3 3"/><geom type="box" size="0.02 0.02 0.02"/>
+        <body name="link2" pos="0 0 0.05"><joint name="joint2" axis="0 1 0" range="-2 0"/><geom type="box" size="0.02 0.02 0.02"/>
+          <body name="link3" pos="0 0 0.05"><joint name="joint3" axis="0 1 0" range="-2 0"/><geom type="box" size="0.02 0.02 0.02"/>
+            <body name="link4" pos="0 0 0.05"><joint name="joint4" axis="0 0 1" range="-3 3"/><geom type="box" size="0.02 0.02 0.02"/>
+              <body name="link5" pos="0 0 0.05"><joint name="joint5" axis="0 1 0" range="-2 2"/><geom type="box" size="0.02 0.02 0.02"/>
+                <body name="link6" pos="0 0 0.05"><joint name="joint6" axis="0 0 1" range="-3 3"/><geom type="box" size="0.02 0.02 0.02"/>
+                  <body name="end_link" pos="0 0 0.05"><site name="tcp" pos="0 0 0"/><geom name="jaw_vis" type="mesh" mesh="custom_jaw"/>
+                    <body name="finger_left"><joint name="finger_left" type="slide" axis="0 1 0" range="0 0.04"/><geom name="left_front" type="box" size="0.01 0.005 0.01"/></body>
+                    <body name="finger_right"><joint name="finger_right" type="slide" axis="0 -1 0" range="0 0.04"/><geom name="right_front" type="box" size="0.01 0.005 0.01"/></body>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <velocity name="m1" joint="joint1"/><velocity name="m2" joint="joint2"/><velocity name="m3" joint="joint3"/>
+    <velocity name="m4" joint="joint4"/><velocity name="m5" joint="joint5"/><velocity name="m6" joint="joint6"/>
+    <velocity name="m7" joint="finger_left"/>
+  </actuator>
+</mujoco>`;
+
+      const origFetch = globalThis.fetch;
+      const uploadedPosts: Array<{ url: string; body: any }> = [];
+      let tamperSceneAsset = false;
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(input);
+        if (u.endsWith('/api/v1/sandbox/catalog')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              mode: 'wasm',
+              active_scene: 'digest_cell',
+              active_tool: 'custom_jaw_tool',
+              active_policy: null,
+              wasm_runtime_ready: true,
+              scenes: [{ id: 'digest_cell', name: 'Digest Cell' }],
+              tools: [{ id: 'custom_jaw_tool', name: 'Custom Jaw' }],
+              policies: [],
+            }),
+          } as Response;
+        }
+        if (u.endsWith('/api/v1/sandbox/state')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              mode: 'wasm',
+              active_scene: 'digest_cell',
+              active_tool: 'custom_jaw_tool',
+              active_policy: null,
+            }),
+          } as Response;
+        }
+        if (u.endsWith('/api/v1/sandbox/bundle')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              mode: 'wasm',
+              active_scene: 'digest_cell',
+              active_tool: 'custom_jaw_tool',
+              active_policy: null,
+              scene_digest: sceneDigest,
+              tool_digest: toolDigest,
+              composed_xml: composedXml,
+              scene_manifest: {
+                id: 'digest_cell',
+                name: 'Digest Cell',
+                robots: ['b601dm'],
+                default_tool: 'custom_jaw_tool',
+              },
+              tool_manifest: {
+                id: 'custom_jaw_tool',
+                name: 'Custom Jaw',
+                io: [],
+              },
+              scene_assets: [{ path: 'meshes/workpiece.stl', sha256: sceneMeshSha }],
+              tool_assets: [{ path: 'tool_meshes/jaw.stl', sha256: toolMeshSha }],
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/scenes/digest_cell/files/meshes/workpiece.stl')) {
+          const out = tamperSceneAsset ? new Uint8Array(sceneMeshBytes).map((b, i) => (i === 0 ? b ^ 0xff : b)) : sceneMeshBytes;
+          return { ok: true, status: 200, arrayBuffer: async () => out.buffer } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/tools/custom_jaw_tool/files/tool_meshes/jaw.stl')) {
+          return { ok: true, status: 200, arrayBuffer: async () => toolMeshBytes.buffer } as Response;
+        }
+        if (
+          init?.method === 'POST' &&
+          (u.endsWith('/api/v1/sandbox/scenes') || u.endsWith('/api/v1/sandbox/tools'))
+        ) {
+          const body = JSON.parse(String(init.body));
+          uploadedPosts.push({ url: u, body });
+          // Assert armd UploadSceneRequest / UploadToolRequest path-keyed wire map schema
+          expect(body.files && typeof body.files === 'object' && !Array.isArray(body.files)).toBe(true);
+          const isScene = u.endsWith('/api/v1/sandbox/scenes');
+          const decoded: Array<[string, Buffer]> = [];
+          for (const [rel, entry] of Object.entries(body.files as Record<string, any>)) {
+            if (typeof entry === 'string') {
+              decoded.push([rel, Buffer.from(entry, 'utf8')]);
+            } else {
+              expect(entry).toMatchObject({ encoding: 'base64', data: expect.any(String) });
+              decoded.push([rel, Buffer.from(entry.data, 'base64')]);
+            }
+          }
+          decoded.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+          const hasher = crypto.createHash('sha256');
+          for (const [rel, buf] of decoded) {
+            const lenBuf = Buffer.alloc(8);
+            lenBuf.writeUInt32LE(buf.length >>> 0, 0);
+            lenBuf.writeUInt32LE(Math.floor(buf.length / 0x100000000), 4);
+            hasher.update(Buffer.from(rel, 'utf8'));
+            hasher.update(Buffer.from([0x00]));
+            hasher.update(lenBuf);
+            hasher.update(buf);
+          }
+          const framedDigest = hasher.digest('hex');
+          return {
+            ok: true,
+            status: 200,
+            json: async () =>
+              isScene
+                ? { ok: true, id: body.id, pack_digest: framedDigest }
+                : { ok: true, id: body.id, sha256: framedDigest },
+          } as Response;
+        }
+        return { ok: false, status: 404, json: async () => ({ error: 'not found' }) } as Response;
+      }) as typeof fetch;
+
+      try {
+        const adapter = new ArmdLiveAdapter();
+        adapter.configureEndpoint('http://127.0.0.1:8765');
+
+        // 1. uploadScenePack / uploadToolPack helpers: reject invalid pack locally, send path-keyed files map
+        //    including primary XML (world.xml/tool.xml) & manifest (scene.json/tool.json), and read pack_digest/sha256
+        await expect(
+          adapter.uploadScenePack('bad.id', { 'a.stl': sceneMeshBytes })
+        ).rejects.toMatchObject({ code: 'INVALID_PACK_ID' });
+        expect(uploadedPosts).toHaveLength(0);
+
+        const sceneXmlText = '<mujoco><asset><mesh file="meshes/workpiece.stl"/></asset><worldbody/></mujoco>';
+        const upScene = await adapter.uploadScenePack(
+          'digest_cell',
+          { 'meshes/workpiece.stl': sceneMeshBytes },
+          { xml: sceneXmlText }
+        );
+        expect(upScene.ok).toBe(true);
+        expect(upScene.digest).toMatch(/^[0-9a-f]{64}$/);
+        expect(Object.keys(uploadedPosts[0].body.files).sort()).toEqual([
+          'meshes/workpiece.stl',
+          'scene.json',
+          'world.xml',
+        ]);
+        expect(uploadedPosts[0].body.files['world.xml']).toBe(sceneXmlText);
+        expect(JSON.parse(uploadedPosts[0].body.files['scene.json'])).toMatchObject({ id: 'digest_cell' });
+        expect(uploadedPosts[0].body.files['meshes/workpiece.stl']).toMatchObject({
+          encoding: 'base64',
+          data: expect.any(String),
+        });
+        expect(upScene.files.find((f) => f.path === 'meshes/workpiece.stl')?.sha256).toBe(sceneMeshSha);
+
+        const upTool = await adapter.uploadToolPack('custom_jaw_tool', {
+          'tool_meshes/jaw.stl': toolMeshBytes,
+        });
+        expect(upTool.ok).toBe(true);
+        expect(upTool.digest).toMatch(/^[0-9a-f]{64}$/);
+        expect(Object.keys(uploadedPosts[1].body.files).sort()).toEqual([
+          'tool.json',
+          'tool.xml',
+          'tool_meshes/jaw.stl',
+        ]);
+        expect(JSON.parse(uploadedPosts[1].body.files['tool.json'])).toMatchObject({ id: 'custom_jaw_tool' });
+        expect(uploadedPosts).toHaveLength(2);
+
+        // 2. fetchSandboxBundle + fetchAndConvertArmdSceneAsset + cloneCustomSandboxAsset propagate digests & per-asset sha256
+        const conv = await fetchAndConvertArmdSceneAsset(adapter);
+        expect(conv.ok).toBe(true);
+        if (!conv.ok) return;
+        expect(conv.bundleData?.sceneDigest).toBe(sceneDigest);
+        expect(conv.bundleData?.toolDigest).toBe(toolDigest);
+        expect(conv.bundleData?.sceneAssets?.[0]).toMatchObject({
+          path: 'meshes/workpiece.stl',
+          sha256: sceneMeshSha,
+        });
+        expect(conv.bundleData?.toolAssets?.[0]).toMatchObject({
+          path: 'tool_meshes/jaw.stl',
+          sha256: toolMeshSha,
+        });
+
+        const clonedAsset = cloneCustomSandboxAsset(conv.asset)!;
+        const attachedPayload = getArmdBundlePayload(clonedAsset)!;
+        expect(attachedPayload.sceneDigest).toBe(sceneDigest);
+        expect(attachedPayload.toolDigest).toBe(toolDigest);
+
+        // Fetch asset bytes and load into PhysicsEngineWorker -> mounts both scene & tool packs under full 64-hex SHA-256
+        const fetchedSceneBytes = await adapter.fetchSandboxPackAsset('scene', 'digest_cell', 'meshes/workpiece.stl');
+        const fetchedToolBytes = await adapter.fetchSandboxPackAsset('tool', 'custom_jaw_tool', 'tool_meshes/jaw.stl');
+        const wasmBundle = buildArmdWasmBundle({
+          asset: clonedAsset,
+          bundleData: attachedPayload,
+          fetchedAssets: [
+            { path: 'meshes/workpiece.stl', kind: 'scene', sha256: sceneMeshSha, bytes: fetchedSceneBytes },
+            { path: 'tool_meshes/jaw.stl', kind: 'tool', sha256: toolMeshSha, bytes: fetchedToolBytes },
+          ],
+        });
+        expect(wasmBundle.scene_digest).toBe(sceneDigest);
+        expect(wasmBundle.tool_digest).toBe(toolDigest);
+
+        const worker = new PhysicsEngineWorker();
+        await worker.init('./public');
+        await worker.loadBundle(wasmBundle, 42);
+
+        const mounts = worker.getMountedPacks();
+        expect(mounts.map((m) => m.mountDir).sort()).toEqual([
+          `/working/packs/scene/digest_cell/${sceneDigest}`,
+          `/working/packs/tool/custom_jaw_tool/${toolDigest}`,
+        ]);
+        const stagedXml = worker.getLastStagedXmlContent()!;
+        expect(stagedXml).toContain(
+          `/working/packs/scene/digest_cell/${sceneDigest}/meshes/workpiece.stl`
+        );
+        expect(stagedXml).toContain(
+          `/working/packs/tool/custom_jaw_tool/${toolDigest}/tool_meshes/jaw.stl`
+        );
+
+        // 3. Tampered asset bytes fail per-asset SHA-256 verification BEFORE touching VFS
+        tamperSceneAsset = true;
+        const badBytes = await adapter.fetchSandboxPackAsset('scene', 'digest_cell', 'meshes/workpiece.stl');
+        const badBundle = buildArmdWasmBundle({
+          asset: clonedAsset,
+          bundleData: attachedPayload,
+          fetchedAssets: [
+            { path: 'meshes/workpiece.stl', kind: 'scene', sha256: sceneMeshSha, bytes: badBytes },
+            { path: 'tool_meshes/jaw.stl', kind: 'tool', sha256: toolMeshSha, bytes: fetchedToolBytes },
+          ],
+        });
+        await expect(worker.loadBundle(badBundle, 42)).rejects.toMatchObject({
+          code: 'ASSET_SHA256_MISMATCH',
+        });
+      } finally {
+        globalThis.fetch = origFetch;
       }
     });
   });

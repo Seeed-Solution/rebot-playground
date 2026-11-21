@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeAll } from 'vitest';
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { PhysicsEngineWorker } from '../src/engine/physics.worker.ts';
+import { PhysicsEngineWorker, createWorkerMessageHandler } from '../src/engine/physics.worker.ts';
 import {
   LEVELS,
   SANDBOX_TEMPLATES,
@@ -10,7 +11,20 @@ import {
   getTemplate,
   presetToPipeline,
 } from '../src/engine/levels.ts';
-import { blocksToJobConfigPatch, patchSceneWorldXmlAndKeepouts } from '../src/engine/sandboxSpec.ts';
+import {
+  MAX_PACK_TOTAL_VERTICES,
+  MAX_SANDBOX_XML_BYTES,
+  MAX_SANDBOX_XML_DEPTH,
+  MAX_SINGLE_MESH_BYTES,
+  MAX_TOTAL_PACK_BYTES,
+  PackValidationError,
+  blocksToJobConfigPatch,
+  computeFramedPackDigest,
+  computeSha256HexWithFallback,
+  patchSceneWorldXmlAndKeepouts,
+  sha256HexPureJs,
+  validateSandboxPack,
+} from '../src/engine/sandboxSpec.ts';
 import type {
   BundleFile,
   JobRunConfig,
@@ -1560,6 +1574,700 @@ describe('Sandbox modular blocks & cell chaos physics', () => {
       expect(offWristDet.reason).toBe('OUT_OF_FOV');
     } finally {
       worker.setVisionModelConfig({});
+    }
+  }, 30000);
+
+  it('P1-2 (Contract B.3): Full-SHA256 VFS mount isolation, PACK_DIGEST_CONFLICT, asymmetric STL positive/negative & pre-VFS security gates', async () => {
+    // Helper: build an asymmetric 4-triangle tetrahedron binary STL (x=0.07, y=0.04, z=0.05)
+    const makeAsymmetricBinaryStl = (scale = 1): Uint8Array => {
+      const tris: Array<[[number, number, number], [number, number, number], [number, number, number]]> = [
+        [
+          [0, 0, 0],
+          [0.07 * scale, 0, 0],
+          [0, 0.04 * scale, 0],
+        ],
+        [
+          [0, 0, 0],
+          [0, 0.04 * scale, 0],
+          [0.01 * scale, 0.01 * scale, 0.05 * scale],
+        ],
+        [
+          [0, 0, 0],
+          [0.01 * scale, 0.01 * scale, 0.05 * scale],
+          [0.07 * scale, 0, 0],
+        ],
+        [
+          [0.07 * scale, 0, 0],
+          [0.01 * scale, 0.01 * scale, 0.05 * scale],
+          [0, 0.04 * scale, 0],
+        ],
+      ];
+      const buf = new ArrayBuffer(84 + 50 * tris.length);
+      const view = new DataView(buf);
+      new TextEncoder().encodeInto('asym_tetra_bin_stl', new Uint8Array(buf, 0, 80));
+      view.setUint32(80, tris.length, true);
+      tris.forEach((tri, i) => {
+        const off = 84 + i * 50;
+        const vals = [0, 0, 1, ...tri[0], ...tri[1], ...tri[2]];
+        vals.forEach((v, j) => view.setFloat32(off + j * 4, v, true));
+      });
+      return new Uint8Array(buf);
+    };
+
+    // 1. Pure-JS SHA-256 fallback matches Node crypto when crypto.subtle is unavailable
+    const stlBytes = makeAsymmetricBinaryStl(1);
+    const expectedStlSha = crypto.createHash('sha256').update(stlBytes).digest('hex');
+    expect(expectedStlSha).toMatch(/^[0-9a-f]{64}$/);
+    expect(sha256HexPureJs(new Uint8Array(0))).toBe(
+      crypto.createHash('sha256').update(new Uint8Array(0)).digest('hex')
+    );
+    expect(sha256HexPureJs(new Uint8Array(55).fill(0x61))).toBe(
+      crypto.createHash('sha256').update(new Uint8Array(55).fill(0x61)).digest('hex')
+    );
+    expect(sha256HexPureJs(new Uint8Array(56).fill(0x62))).toBe(
+      crypto.createHash('sha256').update(new Uint8Array(56).fill(0x62)).digest('hex')
+    );
+    expect(sha256HexPureJs(stlBytes)).toBe(expectedStlSha);
+
+    const origCryptoDesc = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+    Object.defineProperty(globalThis, 'crypto', {
+      value: undefined,
+      configurable: true,
+    });
+    try {
+      const fallbackSha = await computeSha256HexWithFallback(stlBytes);
+      expect(fallbackSha).toBe(expectedStlSha);
+    } finally {
+      if (origCryptoDesc) {
+        Object.defineProperty(globalThis, 'crypto', origCryptoDesc);
+      }
+    }
+
+    // 2. Positive: valid asymmetric binary STL bundle mounts at /working/packs/scene/<id>/<full_64_sha256>/,
+    //    stages at /working/staging/<tx_id>/scene.xml (strictly isolated), and compiles in MuJoCo WASM
+    const baseBundle = loadBundle('level1_coffee');
+    const customXml = `<mujoco model="asym_cell">
+  <compiler angle="radian" meshdir="meshes"/>
+  <asset>
+    <mesh name="asym_part" file="asym_part.stl"/>
+  </asset>
+  <worldbody>
+    <geom name="floor" type="plane" pos="0 0 -0.1" size="1 1 0.1"/>
+    <body name="asym_body" pos="0.25 0 0.02">
+      <geom name="asym_geom" type="mesh" mesh="asym_part" rgba="0.9 0.3 0.2 1"/>
+    </body>
+    <body name="base_link" pos="0 0 0">
+      <body name="link1" pos="0 0 0.08">
+        <joint name="joint1" axis="0 0 1" range="-3 3"/>
+        <geom name="link1" type="box" size="0.02 0.02 0.02"/>
+        <body name="link2" pos="0 0 0.05"><joint name="joint2" axis="0 1 0" range="-2 0"/><geom type="box" size="0.02 0.02 0.02"/>
+          <body name="link3" pos="0 0 0.05"><joint name="joint3" axis="0 1 0" range="-2 0"/><geom type="box" size="0.02 0.02 0.02"/>
+            <body name="link4" pos="0 0 0.05"><joint name="joint4" axis="0 0 1" range="-3 3"/><geom type="box" size="0.02 0.02 0.02"/>
+              <body name="link5" pos="0 0 0.05"><joint name="joint5" axis="0 1 0" range="-2 2"/><geom type="box" size="0.02 0.02 0.02"/>
+                <body name="link6" pos="0 0 0.05"><joint name="joint6" axis="0 0 1" range="-3 3"/><geom type="box" size="0.02 0.02 0.02"/>
+                  <body name="end_link" pos="0 0 0.05"><site name="tcp" pos="0 0 0"/>
+                    <body name="finger_left"><joint name="finger_left" type="slide" axis="0 1 0" range="0 0.04"/><geom name="left_front" type="box" size="0.01 0.005 0.01"/></body>
+                    <body name="finger_right"><joint name="finger_right" type="slide" axis="0 -1 0" range="0 0.04"/><geom name="right_front" type="box" size="0.01 0.005 0.01"/></body>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <velocity name="m1" joint="joint1"/><velocity name="m2" joint="joint2"/><velocity name="m3" joint="joint3"/>
+    <velocity name="m4" joint="joint4"/><velocity name="m5" joint="joint5"/><velocity name="m6" joint="joint6"/>
+    <velocity name="m7" joint="finger_left"/>
+  </actuator>
+</mujoco>`;
+
+    const sceneDigestA = 'a'.repeat(64);
+    const localWorker = new PhysicsEngineWorker();
+    await localWorker.init('./public');
+
+    await localWorker.loadBundle(
+      {
+        ...baseBundle,
+        scene_id: 'asym_scene_01',
+        tool_id: 'default',
+        mjcf_xml: customXml,
+        scene_digest: sceneDigestA,
+        assets: [
+          {
+            path: 'meshes/asym_part.stl',
+            kind: 'scene',
+            sha256: expectedStlSha,
+            bytes: stlBytes,
+          },
+        ],
+      } as any,
+      42
+    );
+
+    const mounts = localWorker.getMountedPacks();
+    expect(mounts).toHaveLength(1);
+    expect(mounts[0].digest).toBe(sceneDigestA);
+    expect(mounts[0].digest).toHaveLength(64);
+    expect(mounts[0].mountDir).toBe(`/working/packs/scene/asym_scene_01/${sceneDigestA}`);
+    expect(mounts[0].files).toEqual(['meshes/asym_part.stl']);
+
+    const stagedPath = localWorker.getLastStagedXmlPath();
+    expect(stagedPath).toMatch(/^\/working\/staging\/tx_\d+\/scene\.xml$/);
+    const stagedXml = localWorker.getLastStagedXmlContent()!;
+    expect(stagedXml).toContain(
+      `file="/working/packs/scene/asym_scene_01/${sceneDigestA}/meshes/asym_part.stl"`
+    );
+    expect(stagedXml).not.toContain('meshdir="meshes"');
+
+    const mj = (localWorker as any).mujoco;
+    expect(mj.FS.stat(`/working/packs/scene/asym_scene_01/${sceneDigestA}/meshes/asym_part.stl`).size).toBe(
+      stlBytes.byteLength
+    );
+    expect(mj.FS.stat(stagedPath!).size).toBeGreaterThan(0);
+
+    const asymGeom = localWorker.getGeomMetas().find((g) => g.name === 'asym_geom');
+    expect(asymGeom).toBeDefined();
+    expect(asymGeom!.type).toBe(7);
+    expect(asymGeom!.meshVert).toBeDefined();
+    // Verify asymmetric 3D tetrahedron geometry survived VFS mount & MjModel.loadFromXML (rotation/COM-invariant edge lengths)
+    const verts: Array<[number, number, number]> = [];
+    for (let i = 0; i < asymGeom!.meshVert!.length; i += 3) {
+      verts.push([asymGeom!.meshVert![i], asymGeom!.meshVert![i + 1], asymGeom!.meshVert![i + 2]]);
+    }
+    expect(verts).toHaveLength(4);
+    const edgeLens: number[] = [];
+    for (let i = 0; i < verts.length; i++) {
+      for (let j = i + 1; j < verts.length; j++) {
+        edgeLens.push(
+          Math.hypot(verts[i][0] - verts[j][0], verts[i][1] - verts[j][1], verts[i][2] - verts[j][2])
+        );
+      }
+    }
+    edgeLens.sort((a, b) => a - b);
+    const expectedEdges = [
+      0.04,
+      Math.hypot(0.01, 0.03, 0.05),
+      Math.hypot(0.01, 0.01, 0.05),
+      Math.hypot(0.06, 0.01, 0.05),
+      0.07,
+      Math.hypot(0.07, 0.04),
+    ].sort((a, b) => a - b);
+    for (let i = 0; i < expectedEdges.length; i++) {
+      expect(edgeLens[i]).toBeCloseTo(expectedEdges[i], 4);
+    }
+
+    // 3. Reusing identical pack under same full_sha256 succeeds; conflicting bytes under same full_sha256 throws PACK_DIGEST_CONFLICT
+    await expect(
+      localWorker.mountSandboxPack({
+        kind: 'scene',
+        id: 'asym_scene_01',
+        digest: sceneDigestA,
+        files: [{ path: 'meshes/asym_part.stl', sha256: expectedStlSha, bytes: stlBytes }],
+      })
+    ).resolves.toMatchObject({ mountDir: `/working/packs/scene/asym_scene_01/${sceneDigestA}` });
+
+    const stlScaled = makeAsymmetricBinaryStl(2);
+    const scaledSha = crypto.createHash('sha256').update(stlScaled).digest('hex');
+    await expect(
+      localWorker.loadBundle(
+        {
+          ...baseBundle,
+          scene_id: 'asym_scene_01',
+          tool_id: 'default',
+          mjcf_xml: customXml,
+          scene_digest: sceneDigestA,
+          assets: [{ path: 'meshes/asym_part.stl', kind: 'scene', sha256: scaledSha, bytes: stlScaled }],
+        } as any,
+        42
+      )
+    ).rejects.toMatchObject({ code: 'PACK_DIGEST_CONFLICT' });
+
+    // 4. Negative security & geometry suite: ALL rejected BEFORE VFS write or MjModel.loadFromXML
+    const origWriteFile = mj.FS.writeFile.bind(mj.FS);
+    const origLoadFromXml = mj.MjModel.loadFromXML.bind(mj.MjModel);
+    let vfsWrites = 0;
+    let loadCalls = 0;
+    mj.FS.writeFile = (...args: any[]) => {
+      vfsWrites += 1;
+      return origWriteFile(...args);
+    };
+    mj.MjModel.loadFromXML = (...args: any[]) => {
+      loadCalls += 1;
+      return origLoadFromXml(...args);
+    };
+
+    try {
+      const expectPreVfsReject = async (bundlePatch: Record<string, any>, expectedCode: string) => {
+        const wBefore = vfsWrites;
+        const lBefore = loadCalls;
+        await expect(
+          localWorker.loadBundle({ ...baseBundle, ...bundlePatch } as any, 42)
+        ).rejects.toMatchObject({ code: expectedCode });
+        expect(vfsWrites).toBe(wBefore);
+        expect(loadCalls).toBe(lBefore);
+      };
+
+      // Invalid pack ID
+      await expectPreVfsReject(
+        {
+          scene_id: '-bad.pack',
+          scene_digest: 'b'.repeat(64),
+          mjcf_xml: '<mujoco><worldbody/></mujoco>',
+        },
+        'INVALID_PACK_ID'
+      );
+
+      // Truncated binary STL
+      await expectPreVfsReject(
+        {
+          scene_id: 'neg_trunc_stl',
+          mjcf_xml: customXml,
+          assets: [{ path: 'meshes/asym_part.stl', bytes: stlBytes.subarray(0, 100) }],
+        },
+        'INVALID_MESH'
+      );
+
+      // NaN binary STL
+      const nanStl = new Uint8Array(stlBytes);
+      new DataView(nanStl.buffer).setFloat32(84 + 12, Number.NaN, true);
+      await expectPreVfsReject(
+        {
+          scene_id: 'neg_nan_stl',
+          mjcf_xml: customXml,
+          assets: [{ path: 'meshes/asym_part.stl', bytes: nanStl }],
+        },
+        'INVALID_MESH'
+      );
+
+      // Vertex count > 150,000 (50,001 triangles = 150,003 vertices)
+      const overTriCount = Math.floor(MAX_PACK_TOTAL_VERTICES / 3) + 1;
+      const hugeStl = new Uint8Array(84 + 50 * overTriCount);
+      new DataView(hugeStl.buffer).setUint32(80, overTriCount, true);
+      await expectPreVfsReject(
+        {
+          scene_id: 'neg_verts',
+          mjcf_xml: customXml,
+          assets: [{ path: 'meshes/asym_part.stl', bytes: hugeStl }],
+        },
+        'VERTEX_BUDGET_EXCEEDED'
+      );
+
+      // .urdf filename & <robot> XML rejection -> UNSUPPORTED_FORMAT
+      await expectPreVfsReject(
+        {
+          scene_id: 'neg_urdf_ext',
+          mjcf_xml: '<mujoco><asset><model file="arm.urdf"/></asset><worldbody/></mujoco>',
+          assets: [{ path: 'arm.urdf', text: '<robot name="x"/>' }],
+        },
+        'UNSUPPORTED_FORMAT'
+      );
+      await expectPreVfsReject(
+        {
+          scene_id: 'neg_urdf_tag',
+          mjcf_xml: '<robot name="evil"><link name="base_link"/></robot>',
+        },
+        'UNSUPPORTED_FORMAT'
+      );
+
+      // Forbidden XML constructs: <!DOCTYPE, <!ENTITY, <include>, <plugin>, <custom>, <extension>
+      await expectPreVfsReject(
+        { mjcf_xml: '<!DOCTYPE mujoco><mujoco><worldbody/></mujoco>' },
+        'FORBIDDEN_XML'
+      );
+      await expectPreVfsReject(
+        { mjcf_xml: '<!ENTITY xxe "foo"><mujoco><worldbody/></mujoco>' },
+        'FORBIDDEN_XML'
+      );
+      await expectPreVfsReject(
+        { mjcf_xml: '<mujoco><include file="other.xml"/><worldbody/></mujoco>' },
+        'FORBIDDEN_XML'
+      );
+      await expectPreVfsReject(
+        { mjcf_xml: '<mujoco><extension><plugin plugin="evil"/></extension><worldbody/></mujoco>' },
+        'FORBIDDEN_XML'
+      );
+      await expectPreVfsReject(
+        { mjcf_xml: '<mujoco><custom><numeric name="n"/></custom><worldbody/></mujoco>' },
+        'FORBIDDEN_XML'
+      );
+
+      // Path traversal: .., absolute /, hidden . segment in file / meshdir / cubemap face
+      await expectPreVfsReject(
+        { mjcf_xml: '<mujoco><asset><mesh file="../secret.stl"/></asset><worldbody/></mujoco>' },
+        'PATH_TRAVERSAL'
+      );
+      await expectPreVfsReject(
+        { mjcf_xml: '<mujoco><compiler meshdir="/etc"/><asset><mesh file="a.stl"/></asset><worldbody/></mujoco>' },
+        'PATH_TRAVERSAL'
+      );
+      await expectPreVfsReject(
+        { mjcf_xml: '<mujoco><asset><texture name="sky" type="cube" fileup=".hidden/sky.png"/></asset><worldbody/></mujoco>' },
+        'PATH_TRAVERSAL'
+      );
+
+      // XML > 512 KiB
+      const bigPad = ' '.repeat(MAX_SANDBOX_XML_BYTES + 64);
+      await expectPreVfsReject(
+        { mjcf_xml: `<mujoco>${bigPad}<worldbody/></mujoco>` },
+        'XML_BUDGET_EXCEEDED'
+      );
+
+      // XML nesting depth > 32 (32 passes, 33 fails)
+      const makeNestedBodies = (depth: number) => {
+        const innerCount = depth - 2; // <mujoco> + <worldbody> = 2
+        return `<mujoco><worldbody>${'<body name="b">'.repeat(innerCount)}${'</body>'.repeat(innerCount)}</worldbody></mujoco>`;
+      };
+      await expect(
+        validateSandboxPack({ xml: makeNestedBodies(MAX_SANDBOX_XML_DEPTH) })
+      ).resolves.toMatchObject({ xmlInfo: { maxDepth: MAX_SANDBOX_XML_DEPTH } });
+      await expectPreVfsReject(
+        { mjcf_xml: makeNestedBodies(MAX_SANDBOX_XML_DEPTH + 1) },
+        'XML_BUDGET_EXCEEDED'
+      );
+
+      // OBJ mtllib & OOB face index
+      const objXml = '<mujoco><asset><mesh name="o" file="part.obj"/></asset><worldbody/></mujoco>';
+      await expectPreVfsReject(
+        {
+          scene_id: 'neg_obj_mtllib',
+          mjcf_xml: objXml,
+          assets: [{ path: 'part.obj', text: 'mtllib evil.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n' }],
+        },
+        'INVALID_MESH'
+      );
+      await expectPreVfsReject(
+        {
+          scene_id: 'neg_obj_oob',
+          mjcf_xml: objXml,
+          assets: [{ path: 'part.obj', text: 'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 4\n' }],
+        },
+        'INVALID_MESH'
+      );
+
+      // Dangling mesh & cubemap texture refs
+      await expectPreVfsReject(
+        { mjcf_xml: '<mujoco><asset><mesh name="m" file="missing.stl"/></asset><worldbody/></mujoco>' },
+        'DANGLING_ASSET_REF'
+      );
+      await expectPreVfsReject(
+        {
+          mjcf_xml: '<mujoco><asset><texture name="t" type="cube" fileleft="missing_left.png"/></asset><worldbody/></mujoco>',
+        },
+        'DANGLING_ASSET_REF'
+      );
+
+      // Single mesh > 4 MiB & total pack > 10 MiB & > 16 meshes
+      await expect(
+        validateSandboxPack({
+          files: [{ path: 'big.stl', bytes: new Uint8Array(MAX_SINGLE_MESH_BYTES + 1) }],
+        })
+      ).rejects.toMatchObject({ code: 'MESH_BUDGET_EXCEEDED' });
+
+      await expect(
+        validateSandboxPack({
+          files: [
+            { path: 'a.bin', bytes: new Uint8Array(6 * 1024 * 1024) },
+            { path: 'b.bin', bytes: new Uint8Array(MAX_TOTAL_PACK_BYTES - 5 * 1024 * 1024) },
+          ],
+        })
+      ).rejects.toMatchObject({ code: 'PACK_BUDGET_EXCEEDED' });
+
+      const seventeenInlineMeshes = Array.from(
+        { length: 17 },
+        (_, i) => `<mesh name="m${i}" vertex="0 0 0 0.01 0 0 0 0.01 0"/>`
+      ).join('');
+      await expectPreVfsReject(
+        { mjcf_xml: `<mujoco><asset>${seventeenInlineMeshes}</asset><worldbody/></mujoco>` },
+        'MESH_BUDGET_EXCEEDED'
+      );
+
+      // ASCII STL positive & negative (missing endsolid)
+      const validAsciiStl = new TextEncoder().encode(
+        'solid tri\n  facet normal 0 0 1\n    outer loop\n      vertex 0 0 0\n      vertex 0.05 0 0\n      vertex 0 0.03 0\n    endloop\n  endfacet\nendsolid tri\n'
+      );
+      await expect(
+        validateSandboxPack({
+          xml: '<mujoco><asset><mesh file="tri.stl"/></asset><worldbody/></mujoco>',
+          files: [{ path: 'tri.stl', bytes: validAsciiStl }],
+        })
+      ).resolves.toMatchObject({ totalVertices: 3, meshFileCount: 1 });
+
+      const badAsciiStl = new TextEncoder().encode(
+        'solid tri\n  facet normal 0 0 1\n    outer loop\n      vertex 0 0 0\n      vertex 0.05 0 0\n    endloop\n  endfacet\nendsolid tri\n'
+      );
+      await expectPreVfsReject(
+        {
+          scene_id: 'neg_ascii_stl',
+          mjcf_xml: '<mujoco><asset><mesh file="tri.stl"/></asset><worldbody/></mujoco>',
+          assets: [{ path: 'tri.stl', bytes: badAsciiStl }],
+        },
+        'INVALID_MESH'
+      );
+
+      // R1 P3: Reject unsupported <mesh file="..."> extension (.png / .glb) with UNSUPPORTED_FORMAT before VFS
+      await expectPreVfsReject(
+        { mjcf_xml: '<mujoco><asset><mesh name="bad" file="meshes/evil.png"/></asset><worldbody/></mujoco>' },
+        'UNSUPPORTED_FORMAT'
+      );
+      await expectPreVfsReject(
+        { mjcf_xml: '<mujoco><asset><mesh name="bad" file="meshes/evil.glb"/></asset><worldbody/></mujoco>' },
+        'UNSUPPORTED_FORMAT'
+      );
+
+      // R1 P4: Length-prefixed framed pack digest matches utf8(rel) + 0x00 + uint64_le(len) + bytes
+      const fA = new TextEncoder().encode('hello');
+      const fB = new Uint8Array([1, 2, 3, 4]);
+      const expectedFramed = (() => {
+        const h = crypto.createHash('sha256');
+        for (const [rel, b] of [
+          ['a.txt', fA],
+          ['z/b.bin', fB],
+        ] as const) {
+          const lb = Buffer.alloc(8);
+          lb.writeUInt32LE(b.byteLength >>> 0, 0);
+          lb.writeUInt32LE(Math.floor(b.byteLength / 0x100000000), 4);
+          h.update(Buffer.from(rel, 'utf8'));
+          h.update(Buffer.from([0x00]));
+          h.update(lb);
+          h.update(Buffer.from(b));
+        }
+        return h.digest('hex');
+      })();
+      await expect(
+        computeFramedPackDigest([
+          { path: 'z/b.bin', bytes: fB },
+          { path: 'a.txt', bytes: fA },
+        ])
+      ).resolves.toBe(expectedFramed);
+
+      // R1 P5 & P6: Asset-free bundle validates scene_id/tool_id; armd/digest bundle requires valid 64-hex asset sha256
+      await expectPreVfsReject(
+        { scene_id: 'valid_scene', tool_id: '-bad.tool', mjcf_xml: '<mujoco><worldbody/></mujoco>' },
+        'INVALID_PACK_ID'
+      );
+      await expectPreVfsReject(
+        {
+          scene_id: 'missing_asset_sha',
+          scene_digest: 'e'.repeat(64),
+          mjcf_xml: '<mujoco><asset><mesh file="meshes/asym_part.stl"/></asset><worldbody/></mujoco>',
+          assets: [{ path: 'meshes/asym_part.stl', bytes: stlBytes }],
+        },
+        'ASSET_SHA256_MISMATCH'
+      );
+
+      // R1 P11, P17, P18, P19, P20: XML member accumulation, <flexcomp>, duplicate attrs, f32 overflow, OBJ slash, >8 segs, spaces, nested <urdf>
+      await expect(
+        validateSandboxPack({
+          files: [
+            { path: 'sub/extra.xml', bytes: new TextEncoder().encode('<mujoco><asset><mesh file="missing.stl"/></asset><worldbody/></mujoco>') },
+          ],
+        })
+      ).rejects.toMatchObject({ code: 'DANGLING_ASSET_REF' });
+      await expectPreVfsReject(
+        { mjcf_xml: '<mujoco><worldbody><flexcomp name="fc" file="cloth.msh"/></worldbody></mujoco>' },
+        'DANGLING_ASSET_REF'
+      );
+      await expectPreVfsReject(
+        { mjcf_xml: '<mujoco><asset><mesh name="a" name="b" vertex="0 0 0 1 0 0 0 1 0"/></asset><worldbody/></mujoco>' },
+        'INVALID_XML'
+      );
+      await expectPreVfsReject(
+        {
+          mjcf_xml: objXml,
+          assets: [{ path: 'part.obj', text: 'v 1e40 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n' }],
+        },
+        'INVALID_MESH'
+      );
+      await expectPreVfsReject(
+        {
+          mjcf_xml: objXml,
+          assets: [{ path: 'part.obj', text: 'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1/ 2/ 3/\n' }],
+        },
+        'INVALID_MESH'
+      );
+      await expectPreVfsReject(
+        { mjcf_xml: '<mujoco><asset><mesh file="my part.stl"/></asset><worldbody/></mujoco>' },
+        'PATH_TRAVERSAL'
+      );
+      await expectPreVfsReject(
+        { mjcf_xml: '<mujoco><asset><mesh file="a/b/c/d/e/f/g/h/i.stl"/></asset><worldbody/></mujoco>' },
+        'PATH_TRAVERSAL'
+      );
+      await expectPreVfsReject(
+        { mjcf_xml: '<mujoco><worldbody><urdf name="nested"/></worldbody></mujoco>' },
+        'UNSUPPORTED_FORMAT'
+      );
+
+      // R1 P12 & P25: Valid scene paired with failing tool / dangling composed XML / combined >10MiB ->
+      // ZERO VFS files written and ZERO mountedPacks cache entries added!
+      const mountsBeforeP25 = localWorker.getMountedPacks().length;
+      const wBeforeP25 = vfsWrites;
+      const lBeforeP25 = loadCalls;
+      const nanStlSha = crypto.createHash('sha256').update(nanStl).digest('hex');
+      await expect(
+        localWorker.loadBundle(
+          {
+            ...baseBundle,
+            scene_id: 'valid_scene_p25',
+            tool_id: 'bad_tool_p25',
+            scene_digest: '1'.repeat(64),
+            tool_digest: '2'.repeat(64),
+            mjcf_xml: customXml,
+            scene_assets: [{ path: 'meshes/asym_part.stl', kind: 'scene', sha256: expectedStlSha, bytes: stlBytes }],
+            tool_assets: [{ path: 'tool_meshes/bad.stl', kind: 'tool', sha256: nanStlSha, bytes: nanStl }],
+          } as any,
+          42
+        )
+      ).rejects.toMatchObject({ code: 'INVALID_MESH' });
+      expect(vfsWrites).toBe(wBeforeP25);
+      expect(loadCalls).toBe(lBeforeP25);
+      expect(localWorker.getMountedPacks()).toHaveLength(mountsBeforeP25);
+      expect(() => mj.FS.stat(`/working/packs/scene/valid_scene_p25/${'1'.repeat(64)}`)).toThrow();
+
+      await expect(
+        localWorker.loadBundle(
+          {
+            ...baseBundle,
+            scene_id: 'valid_scene_p25_b',
+            tool_id: 'valid_tool_p25_b',
+            scene_digest: '3'.repeat(64),
+            tool_digest: '4'.repeat(64),
+            mjcf_xml:
+              '<mujoco><asset><mesh name="ok" file="meshes/asym_part.stl"/><mesh name="dangling" file="meshes/missing.stl"/></asset><worldbody/></mujoco>',
+            scene_assets: [{ path: 'meshes/asym_part.stl', kind: 'scene', sha256: expectedStlSha, bytes: stlBytes }],
+            tool_assets: [{ path: 'tool_meshes/jaw.stl', kind: 'tool', sha256: scaledSha, bytes: stlScaled }],
+          } as any,
+          42
+        )
+      ).rejects.toMatchObject({ code: 'DANGLING_ASSET_REF' });
+      expect(vfsWrites).toBe(wBeforeP25);
+      expect(loadCalls).toBe(lBeforeP25);
+      expect(localWorker.getMountedPacks()).toHaveLength(mountsBeforeP25);
+
+      // R1 P14 & P22: uninitialized worker rejects mountSandboxPack; arbitrary external asset.url rejected
+      const uninitWorker = new PhysicsEngineWorker();
+      await expect(
+        uninitWorker.mountSandboxPack({
+          kind: 'scene',
+          id: 'uninit_scene',
+          files: [{ path: 'meshes/asym_part.stl', bytes: stlBytes }],
+        })
+      ).rejects.toMatchObject({ code: 'WASM_NOT_INITIALIZED' });
+
+      await expect(
+        localWorker.mountSandboxPack({
+          kind: 'scene',
+          id: 'ssrf_scene',
+          files: [{ path: 'meshes/asym_part.stl', url: 'https://evil.example.com/secret.stl' }],
+        })
+      ).rejects.toMatchObject({ code: 'PATH_TRAVERSAL' });
+
+      // R1 P14 RPC closure bypass attempt: allowedExternalRefs cannot bypass closure via message handler
+      const replies: any[] = [];
+      const rpcHandler = createWorkerMessageHandler(localWorker, (m) => replies.push(m));
+      await rpcHandler({
+        data: {
+          id: 901,
+          type: 'mountSandboxPack',
+          payload: {
+            kind: 'scene',
+            id: 'rpc_bypass_test',
+            xml: '<mujoco><asset><mesh file="so101/base_so101_v2.stl"/></asset><worldbody/></mujoco>',
+            files: [],
+            allowedExternalRefs: new Set(['so101/base_so101_v2.stl']),
+          },
+        },
+      });
+      expect(replies[0]).toMatchObject({ id: 901, ok: false });
+      expect(replies[0].error).toContain('DANGLING_ASSET_REF');
+
+      // R1 P8: Scene & Tool identical relative asset paths ('meshes/shared.stl') are namespaced cleanly without collision
+      const sceneSharedXml = '<mujoco><asset><mesh name="scene_obj" file="meshes/shared.stl"/></asset><worldbody/></mujoco>';
+      const toolSharedXml = '<mujoco><asset><mesh name="tool_obj" file="meshes/shared.stl"/></asset><worldbody/></mujoco>';
+      const composedSharedXml = customXml
+        .replace('<compiler angle="radian" meshdir="meshes"/>', '<compiler angle="radian"/>')
+        .replace(
+          '<mesh name="asym_part" file="asym_part.stl"/>',
+          '<mesh name="scene_obj" file="meshes/shared.stl"/><mesh name="tool_obj" file="meshes/shared.stl"/>'
+        )
+        .replace('mesh="asym_part"', 'mesh="scene_obj"')
+        .replace('<site name="tcp" pos="0 0 0"/>', '<site name="tcp" pos="0 0 0"/><geom name="tool_mesh_geom" type="mesh" mesh="tool_obj"/>');
+      const nsSceneSha = '5'.repeat(64);
+      const nsToolSha = '6'.repeat(64);
+      await localWorker.loadBundle(
+        {
+          ...baseBundle,
+          scene_id: 'ns_scene',
+          tool_id: 'ns_tool',
+          scene_digest: nsSceneSha,
+          tool_digest: nsToolSha,
+          scene_world_xml: sceneSharedXml,
+          tool_packs: {
+            ns_tool: { tool_xml: toolSharedXml },
+          },
+          mjcf_xml: composedSharedXml,
+          scene_assets: [{ path: 'meshes/shared.stl', kind: 'scene', sha256: expectedStlSha, bytes: stlBytes }],
+          tool_assets: [{ path: 'meshes/shared.stl', kind: 'tool', sha256: scaledSha, bytes: stlScaled }],
+        } as any,
+        42
+      );
+      const nsStaged = localWorker.getLastStagedXmlContent()!;
+      expect(nsStaged).toContain(
+        `<mesh name="scene_obj" file="/working/packs/scene/ns_scene/${nsSceneSha}/meshes/shared.stl"`
+      );
+      expect(nsStaged).toContain(
+        `<mesh name="tool_obj" file="/working/packs/tool/ns_tool/${nsToolSha}/meshes/shared.stl"`
+      );
+
+      // R1 P21: Mounting > 8 distinct unused revisions evicts oldest unused mount dirs while preserving active mounts
+      for (let rev = 0; rev < 10; rev++) {
+        const tagBytes = makeAsymmetricBinaryStl(1 + rev * 0.1);
+        await localWorker.mountSandboxPack({
+          kind: 'scene',
+          id: `evict_scene_${rev}`,
+          files: [{ path: 'meshes/part.stl', bytes: tagBytes }],
+        });
+      }
+      const afterEvictMounts = localWorker.getMountedPacks();
+      expect(afterEvictMounts.length).toBeLessThanOrEqual(8);
+      expect(afterEvictMounts.some((m) => m.id === 'ns_scene')).toBe(true);
+      expect(afterEvictMounts.some((m) => m.id === 'ns_tool')).toBe(true);
+
+      // R1 P7 & P24: hotSwapTool / recompileBundleScene enforces full combined validation without VFS writes or mutating stored tool_packs
+      await localWorker.loadBundle(baseBundle, 42);
+      const swapFailToolId = 'bad_swap_tool';
+      const origToolAssets = [
+        { path: 'tool_meshes/bad.stl', kind: 'tool' as const, sha256: nanStlSha, bytes: nanStl },
+      ];
+      (localWorker as any).currentBundle.tool_packs[swapFailToolId] = {
+        tool_preset: 'default',
+        tool_digest: '7'.repeat(64),
+        assets: origToolAssets,
+      };
+      const writesBeforeSwap = vfsWrites;
+      const mountsBeforeSwap = localWorker.getMountedPacks().length;
+      await expect(localWorker.hotSwapTool(swapFailToolId)).rejects.toMatchObject({
+        code: 'INVALID_MESH',
+      });
+      expect(vfsWrites).toBe(writesBeforeSwap);
+      expect(localWorker.getMountedPacks()).toHaveLength(mountsBeforeSwap);
+      expect(origToolAssets).toHaveLength(1);
+      expect(origToolAssets[0].path).toBe('tool_meshes/bad.stl');
+
+      // R1 P12: primary XML bytes count toward 10 MiB combined pack budget
+      const bigPackBytes = new Uint8Array(MAX_TOTAL_PACK_BYTES - 10);
+      await expect(
+        validateSandboxPack({
+          xml: '<mujoco><worldbody/></mujoco>',
+          files: [{ path: 'data/weights.bin', bytes: bigPackBytes }],
+        })
+      ).rejects.toMatchObject({ code: 'PACK_BUDGET_EXCEEDED' });
+    } finally {
+      mj.FS.writeFile = origWriteFile;
+      mj.MjModel.loadFromXML = origLoadFromXml;
     }
   }, 30000);
 });

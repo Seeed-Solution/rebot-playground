@@ -65,9 +65,11 @@ import {
   generateSandboxPythonScript,
 } from './exporter/zipExporter.ts';
 import {
+  buildArmdWasmBundle,
   cloneCustomSandboxAsset,
   computeEffectiveKeepoutBoxes,
   fetchAndConvertArmdSceneAsset,
+  getArmdBundlePayload,
   normalizeArmdHttpUrl,
   validateCustomSandboxAsset,
 } from './engine/realArmDeploy.ts';
@@ -2034,6 +2036,74 @@ class App {
       }
       if (this.loadError) {
         throw new Error(this.loadError);
+      }
+
+      const armdBundle = getArmdBundlePayload(rawAsset) ?? getArmdBundlePayload(asset);
+      if (
+        !this.isArmd &&
+        armdBundle &&
+        armdBundle.composedXml &&
+        (armdBundle.sceneDigest ||
+          armdBundle.toolDigest ||
+          armdBundle.assets?.length ||
+          armdBundle.sceneAssets?.length ||
+          armdBundle.toolAssets?.length)
+      ) {
+        const allEntries = [
+          ...(armdBundle.sceneAssets ?? []),
+          ...(armdBundle.toolAssets ?? []),
+          ...(armdBundle.assets ?? []),
+        ];
+        const hydratedEntries = [];
+        const assetClient = asset.armdBaseUrl ? new ArmdLiveAdapter() : null;
+        if (assetClient && asset.armdBaseUrl) {
+          assetClient.configureEndpoint(asset.armdBaseUrl);
+        }
+        const sceneIdForFetch = asset.armdSceneId || armdBundle.activeScene || asset.id;
+        const toolIdForFetch = armdBundle.activeTool || asset.toolId || 'default';
+        const seenEntryKeys = new Set<string>();
+        const fetchCache = new Map<string, Promise<Uint8Array>>();
+        for (const entry of allEntries) {
+          const kind: 'scene' | 'tool' = entry.kind === 'tool' ? 'tool' : 'scene';
+          const dedupeKey = `${kind}:${entry.path}`;
+          if (seenEntryKeys.has(dedupeKey)) {
+            continue;
+          }
+          seenEntryKeys.add(dedupeKey);
+          if (entry.bytes || entry.base64 !== undefined || entry.text !== undefined) {
+            hydratedEntries.push({ ...entry, kind });
+            continue;
+          }
+          if (assetClient) {
+            const packId = kind === 'tool' ? toolIdForFetch : sceneIdForFetch;
+            const cacheKey = `${kind}:${packId}:${entry.path}`;
+            let pendingFetch = fetchCache.get(cacheKey);
+            if (!pendingFetch) {
+              pendingFetch = assetClient.fetchSandboxPackAsset(kind, packId, entry.path);
+              fetchCache.set(cacheKey, pendingFetch);
+            }
+            const bytes = await pendingFetch;
+            if (staleOp()) {
+              throw new BridgeRpcError('CONFLICT', 'Superseded by a newer workspace action.');
+            }
+            hydratedEntries.push({ ...entry, kind, bytes });
+          } else {
+            hydratedEntries.push({ ...entry, kind });
+          }
+        }
+        const wasmBundle = buildArmdWasmBundle({
+          asset,
+          bundleData: armdBundle,
+          fetchedAssets: hydratedEntries,
+        });
+        await this.adapter.loadBundle(wasmBundle, 42);
+        if (staleOp()) {
+          throw new BridgeRpcError('CONFLICT', 'Superseded by a newer workspace action.');
+        }
+        this.bundle = wasmBundle;
+        this.baseKeepoutBoxes = this.extractKeepouts(wasmBundle);
+        const metas = await this.adapter.getGeomMetas();
+        this.viewport.rebuildScene(metas);
       }
 
       const nextScene = normalizeSandboxSceneForTemplate(

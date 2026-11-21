@@ -26,6 +26,45 @@ import {
   computeEffectiveKeepoutBoxes,
   inferRequiredHardwareIo,
 } from '../engine/realArmDeploy.ts';
+import {
+  computeFramedPackDigest,
+  computeSha256HexWithFallback,
+  validateFullSha256Hex,
+  validatePackId,
+  validateSafePackRelativePath,
+  validateSandboxPack,
+  type SandboxPackFileInput,
+} from '../engine/sandboxSpec.ts';
+
+export interface ArmdSandboxPackAssetEntry {
+  path: string;
+  sha256?: string;
+  kind?: 'scene' | 'tool';
+  base64?: string;
+  bytes?: Uint8Array;
+  text?: string;
+  url?: string;
+  sizeBytes?: number;
+}
+
+export interface ArmdSandboxSceneDetailedResult extends ArmdSandboxSceneResult {
+  digest?: string;
+  assets?: ArmdSandboxPackAssetEntry[];
+  assetDigests?: Record<string, string>;
+}
+
+export interface ArmdSandboxBundleDetailedResult extends ArmdSandboxBundleResult {
+  sceneDigest?: string;
+  toolDigest?: string;
+  policyDigest?: string;
+  scene_digest?: string;
+  tool_digest?: string;
+  policy_digest?: string;
+  assets?: ArmdSandboxPackAssetEntry[];
+  sceneAssets?: ArmdSandboxPackAssetEntry[];
+  toolAssets?: ArmdSandboxPackAssetEntry[];
+  assetDigests?: Record<string, string>;
+}
 
 const POSE_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const SANDBOX_PACK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -2202,7 +2241,110 @@ export class ArmdLiveAdapter implements SimAdapter {
     };
   }
 
-  public async fetchSandboxScene(sceneId: string): Promise<ArmdSandboxSceneResult> {
+  private normalizeBundleAssetEntries(
+    raw: unknown,
+    defaultKind?: 'scene' | 'tool',
+    digestMap?: Record<string, string>
+  ): ArmdSandboxPackAssetEntry[] {
+    const out: ArmdSandboxPackAssetEntry[] = [];
+    const seen = new Set<string>();
+    const pushItem = (entry: ArmdSandboxPackAssetEntry) => {
+      if (!entry.path || seen.has(entry.path)) return;
+      seen.add(entry.path);
+      if (!entry.sha256 && digestMap && typeof digestMap[entry.path] === 'string') {
+        entry.sha256 = digestMap[entry.path];
+      }
+      out.push(entry);
+    };
+
+    if (Array.isArray(raw)) {
+      for (const item of raw) {
+        if (typeof item === 'string' && item.trim()) {
+          pushItem({
+            path: item.trim(),
+            ...(defaultKind ? { kind: defaultKind } : {}),
+          });
+        } else if (item && typeof item === 'object') {
+          const rec = item as Record<string, any>;
+          const p = typeof rec.path === 'string' ? rec.path : typeof rec.rel_path === 'string' ? rec.rel_path : typeof rec.name === 'string' ? rec.name : '';
+          if (!p.trim()) continue;
+          const k = rec.kind === 'tool' ? 'tool' : rec.kind === 'scene' ? 'scene' : defaultKind;
+          const b64 =
+            typeof rec.base64 === 'string'
+              ? rec.base64
+              : typeof rec.content_base64 === 'string'
+                ? rec.content_base64
+                : undefined;
+          pushItem({
+            path: p.trim(),
+            ...(k ? { kind: k } : {}),
+            ...(typeof rec.sha256 === 'string' ? { sha256: rec.sha256.trim().toLowerCase() } : {}),
+            ...(b64 !== undefined ? { base64: b64 } : {}),
+            ...(rec.bytes instanceof Uint8Array ? { bytes: rec.bytes } : {}),
+            ...(typeof rec.text === 'string' ? { text: rec.text } : {}),
+            ...(typeof rec.url === 'string' ? { url: rec.url } : {}),
+            ...(typeof rec.size_bytes === 'number' ? { sizeBytes: rec.size_bytes } : {}),
+          });
+        }
+      }
+    } else if (raw && typeof raw === 'object') {
+      for (const [p, val] of Object.entries(raw as Record<string, any>)) {
+        if (!p.trim()) continue;
+        if (typeof val === 'string') {
+          pushItem({
+            path: p.trim(),
+            sha256: val.trim().toLowerCase(),
+            ...(defaultKind ? { kind: defaultKind } : {}),
+          });
+        } else if (val && typeof val === 'object') {
+          const k = val.kind === 'tool' ? 'tool' : val.kind === 'scene' ? 'scene' : defaultKind;
+          const b64 =
+            typeof val.base64 === 'string'
+              ? val.base64
+              : typeof val.content_base64 === 'string'
+                ? val.content_base64
+                : undefined;
+          pushItem({
+            path: p.trim(),
+            ...(k ? { kind: k } : {}),
+            ...(typeof val.sha256 === 'string' ? { sha256: val.sha256.trim().toLowerCase() } : {}),
+            ...(b64 !== undefined ? { base64: b64 } : {}),
+            ...(val.bytes instanceof Uint8Array ? { bytes: val.bytes } : {}),
+            ...(typeof val.text === 'string' ? { text: val.text } : {}),
+            ...(typeof val.url === 'string' ? { url: val.url } : {}),
+            ...(typeof val.size_bytes === 'number' ? { sizeBytes: val.size_bytes } : {}),
+          });
+        }
+      }
+    }
+    return out;
+  }
+
+  private normalizeAssetDigestMap(raw: unknown): Record<string, string> | undefined {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (typeof v === 'string' && v.trim()) {
+        out[k] = v.trim().toLowerCase();
+      }
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  }
+
+  private encodeBytesToBase64(bytes: Uint8Array): string {
+    const NodeBuffer = (globalThis as any).Buffer;
+    if (typeof NodeBuffer !== 'undefined') {
+      return NodeBuffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+    }
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+
+  public async fetchSandboxScene(sceneId: string): Promise<ArmdSandboxSceneDetailedResult> {
     const cleanId = String(sceneId ?? '').trim();
     if (!SANDBOX_PACK_ID_RE.test(cleanId)) {
       return {
@@ -2242,16 +2384,32 @@ export class ArmdLiveAdapter implements SimAdapter {
         error: 'INVALID_RESPONSE',
       };
     }
+    const digestRaw =
+      data.pack_digest ??
+      data.digest ??
+      data.scene_digest ??
+      data.manifest?.pack_digest ??
+      data.manifest?.digest;
+    const assetDigests =
+      this.normalizeAssetDigestMap(data.asset_digests ?? data.manifest?.asset_digests);
+    const assets = this.normalizeBundleAssetEntries(
+      data.assets ?? data.manifest?.assets,
+      'scene',
+      assetDigests
+    );
     return {
       ok: true,
       apiBaseUrl: this.apiBaseUrl,
       id: String(data.id ?? cleanId),
       manifest: data.manifest && typeof data.manifest === 'object' ? data.manifest : undefined,
       files: Array.isArray(data.files) ? data.files.map(String) : undefined,
+      ...(typeof digestRaw === 'string' && digestRaw.trim() ? { digest: digestRaw.trim().toLowerCase() } : {}),
+      ...(assets.length > 0 ? { assets } : {}),
+      ...(assetDigests ? { assetDigests } : {}),
     };
   }
 
-  public async fetchSandboxBundle(): Promise<ArmdSandboxBundleResult> {
+  public async fetchSandboxBundle(): Promise<ArmdSandboxBundleDetailedResult> {
     if (this.isMixedContentBlocked()) {
       return {
         ok: false,
@@ -2284,6 +2442,59 @@ export class ArmdLiveAdapter implements SimAdapter {
       };
     }
     const mode: 'none' | 'wasm' | 'sim' = d.mode === 'wasm' || d.mode === 'sim' ? d.mode : 'none';
+    const sceneManifest = d.scene_manifest && typeof d.scene_manifest === 'object' ? d.scene_manifest : null;
+    const toolManifest = d.tool_manifest && typeof d.tool_manifest === 'object' ? d.tool_manifest : null;
+    const policyManifest = d.policy_manifest && typeof d.policy_manifest === 'object' ? d.policy_manifest : null;
+
+    const rawSceneDigest =
+      d.scene_pack_digest ??
+      d.scene_digest ??
+      sceneManifest?.pack_digest ??
+      sceneManifest?.digest ??
+      sceneManifest?.sha256;
+    const rawToolDigest =
+      d.tool_pack_digest ??
+      d.tool_digest ??
+      toolManifest?.pack_digest ??
+      toolManifest?.digest ??
+      toolManifest?.sha256;
+    const rawPolicyDigest =
+      d.policy_pack_digest ??
+      d.policy_digest ??
+      policyManifest?.pack_digest ??
+      policyManifest?.digest ??
+      policyManifest?.sha256;
+    const sceneDigest = typeof rawSceneDigest === 'string' && rawSceneDigest.trim() ? rawSceneDigest.trim().toLowerCase() : undefined;
+    const toolDigest = typeof rawToolDigest === 'string' && rawToolDigest.trim() ? rawToolDigest.trim().toLowerCase() : undefined;
+    const policyDigest = typeof rawPolicyDigest === 'string' && rawPolicyDigest.trim() ? rawPolicyDigest.trim().toLowerCase() : undefined;
+
+    const assetDigests = {
+      ...(this.normalizeAssetDigestMap(sceneManifest?.asset_digests) ?? {}),
+      ...(this.normalizeAssetDigestMap(toolManifest?.asset_digests) ?? {}),
+      ...(this.normalizeAssetDigestMap(d.asset_digests) ?? {}),
+    };
+    const hasAssetDigests = Object.keys(assetDigests).length > 0;
+
+    const sceneAssets = this.normalizeBundleAssetEntries(
+      d.scene_assets ?? d.scene_files ?? sceneManifest?.assets,
+      'scene',
+      hasAssetDigests ? assetDigests : undefined
+    );
+    const toolAssets = this.normalizeBundleAssetEntries(
+      d.tool_assets ?? d.tool_files ?? toolManifest?.assets,
+      'tool',
+      hasAssetDigests ? assetDigests : undefined
+    );
+    const topAssets = this.normalizeBundleAssetEntries(
+      d.assets ?? d.files,
+      undefined,
+      hasAssetDigests ? assetDigests : undefined
+    );
+    const combinedAssets =
+      topAssets.length > 0
+        ? topAssets
+        : [...sceneAssets, ...toolAssets];
+
     return {
       ok: true,
       apiBaseUrl: this.apiBaseUrl,
@@ -2292,10 +2503,234 @@ export class ArmdLiveAdapter implements SimAdapter {
       activeTool: typeof d.active_tool === 'string' ? d.active_tool : undefined,
       activePolicy: d.active_policy ? String(d.active_policy) : null,
       composedXml: typeof d.composed_xml === 'string' ? d.composed_xml : undefined,
-      sceneManifest: d.scene_manifest && typeof d.scene_manifest === 'object' ? d.scene_manifest : null,
-      toolManifest: d.tool_manifest && typeof d.tool_manifest === 'object' ? d.tool_manifest : null,
-      policyManifest: d.policy_manifest && typeof d.policy_manifest === 'object' ? d.policy_manifest : null,
+      sceneManifest,
+      toolManifest,
+      policyManifest,
+      ...(sceneDigest !== undefined ? { sceneDigest, scene_digest: sceneDigest } : {}),
+      ...(toolDigest !== undefined ? { toolDigest, tool_digest: toolDigest } : {}),
+      ...(policyDigest !== undefined ? { policyDigest, policy_digest: policyDigest } : {}),
+      ...(combinedAssets.length > 0 ? { assets: combinedAssets } : {}),
+      ...(sceneAssets.length > 0 ? { sceneAssets } : {}),
+      ...(toolAssets.length > 0 ? { toolAssets } : {}),
+      ...(hasAssetDigests ? { assetDigests } : {}),
     };
+  }
+
+  public async fetchSandboxPackAsset(
+    kind: 'scene' | 'tool',
+    packId: string,
+    relPath: string
+  ): Promise<Uint8Array> {
+    if (this.isMixedContentBlocked()) {
+      const err: any = new Error('MIXED_CONTENT');
+      err.code = 'MIXED_CONTENT';
+      throw err;
+    }
+    const cleanId = validatePackId(packId, `${kind}_id`);
+    const cleanRel = validateSafePackRelativePath(relPath, { fieldName: 'relPath' });
+    const kindSegment = kind === 'scene' ? 'scenes' : 'tools';
+    const encodedRel = cleanRel.split('/').map(encodeURIComponent).join('/');
+    const url = this.toFetchUrl(
+      this.resolveApiUrl(`api/v1/sandbox/${kindSegment}/${encodeURIComponent(cleanId)}/files/${encodedRel}`)
+    );
+    const headers = this.withAuthHeaders();
+    const res = await this.fetchNoCookies(url, headers ? { headers } : undefined);
+    if (!res.ok) {
+      const err: any = new Error(`Failed to fetch ${kind} pack asset '${cleanRel}': HTTP ${res.status}`);
+      err.code = res.status === 404 ? 'DANGLING_ASSET_REF' : 'CONNECTION';
+      throw err;
+    }
+    const buf = await res.arrayBuffer();
+    return new Uint8Array(buf);
+  }
+
+  private async uploadSandboxPack(
+    kind: 'scene' | 'tool',
+    packId: string,
+    files:
+      | Record<string, Uint8Array | string>
+      | ReadonlyArray<{ path: string; data: Uint8Array | string; sha256?: string }>,
+    opts: {
+      validate?: boolean;
+      digest?: string;
+      xml?: string;
+      manifest?: Record<string, unknown> | string;
+    } = {}
+  ): Promise<{ ok: boolean; id: string; digest: string; files: Array<{ path: string; sha256: string }>; response?: any }> {
+    if (this.isMixedContentBlocked()) {
+      const err: any = new Error('MIXED_CONTENT');
+      err.code = 'MIXED_CONTENT';
+      throw err;
+    }
+    const cleanId = validatePackId(packId, `${kind}_id`);
+    const gen = this.endpointGeneration;
+    const primaryXmlName = kind === 'scene' ? 'world.xml' : 'tool.xml';
+    const manifestFileName = kind === 'scene' ? 'scene.json' : 'tool.json';
+
+    const rawEntries: Array<{ path: string; data: Uint8Array | string; sha256?: string }> = Array.isArray(files)
+      ? files.map((e) => ({ ...e }))
+      : Object.entries(files).map(([p, data]) => ({ path: p, data }));
+
+    const enc = new TextEncoder();
+    const dec = new TextDecoder('utf-8', { fatal: true });
+    const entryMap = new Map<string, { path: string; data: Uint8Array | string; bytes: Uint8Array; sha256?: string }>();
+
+    for (const entry of rawEntries) {
+      const cleanPath = validateSafePackRelativePath(entry.path, { fieldName: 'pack.file' });
+      const bytes = typeof entry.data === 'string' ? enc.encode(entry.data) : entry.data;
+      entryMap.set(cleanPath, {
+        path: cleanPath,
+        data: entry.data,
+        bytes,
+        ...(entry.sha256 !== undefined ? { sha256: entry.sha256 } : {}),
+      });
+    }
+
+    const hadExplicitXmlFile = entryMap.has(primaryXmlName);
+    if (!hadExplicitXmlFile) {
+      const xmlText = opts.xml !== undefined ? opts.xml : '<mujoco><worldbody/></mujoco>';
+      entryMap.set(primaryXmlName, {
+        path: primaryXmlName,
+        data: xmlText,
+        bytes: enc.encode(xmlText),
+      });
+    }
+    if (!entryMap.has(manifestFileName)) {
+      const manifestText =
+        typeof opts.manifest === 'string'
+          ? opts.manifest
+          : JSON.stringify(
+              opts.manifest && typeof opts.manifest === 'object'
+                ? { id: cleanId, ...opts.manifest }
+                : { id: cleanId, name: cleanId }
+            );
+      entryMap.set(manifestFileName, {
+        path: manifestFileName,
+        data: manifestText,
+        bytes: enc.encode(manifestText),
+      });
+    }
+
+    const normalizedEntries = Array.from(entryMap.values());
+    const packFiles: SandboxPackFileInput[] = normalizedEntries.map((e) => ({
+      path: e.path,
+      bytes: e.bytes,
+      ...(e.sha256 !== undefined ? { sha256: e.sha256 } : {}),
+    }));
+
+    const primaryXmlEntry = entryMap.get(primaryXmlName)!;
+    const effectiveXml =
+      opts.xml !== undefined
+        ? opts.xml
+        : typeof primaryXmlEntry.data === 'string'
+          ? primaryXmlEntry.data
+          : dec.decode(primaryXmlEntry.bytes);
+
+    let fileDigests: Map<string, string>;
+    if (opts.validate !== false) {
+      const validated = await validateSandboxPack({
+        packId: cleanId,
+        xml: effectiveXml,
+        files: packFiles,
+        requireRefClosure: opts.xml !== undefined || hadExplicitXmlFile,
+      });
+      fileDigests = validated.fileDigests;
+    } else {
+      fileDigests = new Map<string, string>();
+      for (const f of packFiles) {
+        const actual = await computeSha256HexWithFallback(f.bytes);
+        if (f.sha256 !== undefined) {
+          const expected = validateFullSha256Hex(f.sha256, `asset[${f.path}].sha256`);
+          if (actual !== expected) {
+            throw new Error(`ASSET_SHA256_MISMATCH: ${f.path}`);
+          }
+        }
+        fileDigests.set(f.path, actual);
+      }
+    }
+
+    const digest =
+      opts.digest !== undefined
+        ? validateFullSha256Hex(opts.digest, `${kind}_digest`)
+        : await computeFramedPackDigest(packFiles);
+
+    const filesMap: Record<string, string | { encoding: 'base64'; data: string }> = {};
+    for (const entry of normalizedEntries) {
+      if (typeof entry.data === 'string') {
+        filesMap[entry.path] = entry.data;
+      } else {
+        filesMap[entry.path] = {
+          encoding: 'base64',
+          data: this.encodeBytesToBase64(entry.bytes),
+        };
+      }
+    }
+
+    const kindSegment = kind === 'scene' ? 'scenes' : 'tools';
+    const url = this.toFetchUrl(this.resolveApiUrl(`api/v1/sandbox/${kindSegment}`));
+    const res = await this.fetchNoCookies(url, {
+      method: 'POST',
+      headers: this.withAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({
+        id: cleanId,
+        files: filesMap,
+      }),
+    });
+    this.assertEndpointGeneration(gen, `uploadSandboxPack(${kind})`);
+    const data = typeof (res as any).json === 'function' ? await res.json().catch(() => null) : null;
+    if (!res.ok) {
+      const err: any = new Error(data?.error || data?.message || `HTTP ${res.status}`);
+      err.code = data?.code || 'UPLOAD_FAILED';
+      err.status = res.status;
+      throw err;
+    }
+
+    const responseDigestRaw =
+      typeof data?.pack_digest === 'string'
+        ? data.pack_digest
+        : typeof data?.sha256 === 'string'
+          ? data.sha256
+          : typeof data?.digest === 'string'
+            ? data.digest
+            : digest;
+
+    return {
+      ok: true,
+      id: cleanId,
+      digest: responseDigestRaw.trim().toLowerCase(),
+      files: normalizedEntries.map((e) => ({ path: e.path, sha256: fileDigests.get(e.path)! })),
+      response: data,
+    };
+  }
+
+  public async uploadScenePack(
+    packId: string,
+    files:
+      | Record<string, Uint8Array | string>
+      | ReadonlyArray<{ path: string; data: Uint8Array | string; sha256?: string }>,
+    opts?: {
+      validate?: boolean;
+      digest?: string;
+      xml?: string;
+      manifest?: Record<string, unknown> | string;
+    }
+  ) {
+    return this.uploadSandboxPack('scene', packId, files, opts);
+  }
+
+  public async uploadToolPack(
+    packId: string,
+    files:
+      | Record<string, Uint8Array | string>
+      | ReadonlyArray<{ path: string; data: Uint8Array | string; sha256?: string }>,
+    opts?: {
+      validate?: boolean;
+      digest?: string;
+      xml?: string;
+      manifest?: Record<string, unknown> | string;
+    }
+  ) {
+    return this.uploadSandboxPack('tool', packId, files, opts);
   }
 
   public async ensureLease(force = false): Promise<{ ok: boolean; holder?: string; generation?: number }> {

@@ -47,6 +47,12 @@ import {
 import { computePreviewGhostTrajectory } from './scenePreviews.ts';
 import {
   CUSTOM_KEEPOUT_GEOM_PREFIX,
+  MAX_PACK_MESH_COUNT,
+  MAX_PACK_TOTAL_VERTICES,
+  MAX_TOTAL_PACK_BYTES,
+  PackValidationError,
+  computeFramedPackDigest,
+  computeSha256HexWithFallback,
   computeSandboxDynamicTrajectory,
   computeSandboxGhostTrajectory,
   defaultBlocksForTemplate,
@@ -55,6 +61,16 @@ import {
   isSandboxTemplateId,
   normalizeSandboxSceneForTemplate,
   patchSceneWorldXmlAndKeepouts,
+  rewriteMjcfXmlAssetPaths,
+  validateFullSha256Hex,
+  validateMjcfXml,
+  validatePackId,
+  validateSafePackRelativePath,
+  validateSandboxPack,
+  type MjcfAssetReference,
+  type SandboxPackFileInput,
+  type ValidatedMjcfXmlInfo,
+  type ValidatedSandboxPackResult,
 } from './sandboxSpec.ts';
 
 declare const process: any;
@@ -188,6 +204,65 @@ export interface EmbeddingBufferSnapshot {
 }
 
 const HEX_SHA256_RE = /^[0-9a-fA-F]{64}$/;
+
+const BUILTIN_SO101_REL_PATHS = new Set<string>([
+  'so101/waveshare_mounting_plate_so101_v2.stl',
+  'so101/sts3215_03a_v1.stl',
+  'so101/motor_holder_so101_base_v1.stl',
+  'so101/wrist_roll_follower_so101_v1.stl',
+  'so101/moving_jaw_so101_v1.stl',
+  'so101/base_motor_holder_so101_v1.stl',
+  'so101/upper_arm_so101_v1.stl',
+  'so101/wrist_roll_pitch_so101_v2.stl',
+  'so101/under_arm_so101_v1.stl',
+  'so101/rotation_pitch_so101_v1.stl',
+  'so101/motor_holder_so101_wrist_v1.stl',
+  'so101/sts3215_03a_no_horn_v1.stl',
+  'so101/base_so101_v2.stl',
+]);
+
+export interface SandboxPackAssetInput {
+  path: string;
+  kind?: 'scene' | 'tool';
+  sha256?: string;
+  bytes?: Uint8Array;
+  base64?: string;
+  text?: string;
+  url?: string;
+}
+
+export interface MountedPackRecord {
+  kind: 'scene' | 'tool';
+  id: string;
+  digest: string;
+  contentSha256: string;
+  mountDir: string;
+  files: string[];
+  fileDigests: Record<string, string>;
+  totalBytes: number;
+  meshCount: number;
+  vertexCount: number;
+}
+
+const MAX_MOUNTED_PACKS = 8;
+
+interface PreparedSandboxPack {
+  kind: 'scene' | 'tool';
+  id: string;
+  fullSha256: string;
+  contentSha256: string;
+  mountKey: string;
+  mountDir: string;
+  bytesByPath: Map<string, Uint8Array>;
+  validated: ValidatedSandboxPackResult;
+  reusedExisting: MountedPackRecord | null;
+  diskAlreadyVerified: boolean;
+}
+
+interface XmlAssetIndex {
+  byTagAndName: Set<string>;
+  resolvedPaths: Set<string>;
+}
 
 function isPlainRecord(value: unknown): value is Record<string, any> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
@@ -1237,6 +1312,13 @@ export class PhysicsEngineWorker {
   private isNgSampled = false;
   private activeJitterOffset: [number, number] = [0, 0];
   private activeTemplateId: SandboxTemplateId | null = null;
+  private mountedPacks = new Map<string, MountedPackRecord>();
+  private activeSceneMount: MountedPackRecord | null = null;
+  private activeToolMount: MountedPackRecord | null = null;
+  private stagingTxSeq = 0;
+  private lastStagedTxId: string | null = null;
+  private lastStagedXmlPath: string | null = null;
+  private lastStagedXmlContent: string | null = null;
   private activeBlockProgress: {
     blockId: string;
     blockIndex: number;
@@ -1659,21 +1741,29 @@ export class PhysicsEngineWorker {
   ): Promise<boolean> {
     if (!this.currentBundle || !this.currentBundle.base_xml || !this.armdCore) return false;
 
+    const cleanToolId = validatePackId(toolId || 'default', 'tool_id');
+
     let toolPack: any = null;
     let toolXml: string | undefined = undefined;
     let toolPreset: string | undefined = undefined;
-    if (this.currentBundle.tool_packs?.[toolId]) {
-      const pack = this.currentBundle.tool_packs[toolId];
+    if (this.currentBundle.tool_packs?.[cleanToolId]) {
+      const pack = this.currentBundle.tool_packs[cleanToolId];
       toolPack = pack.tool_manifest;
       toolXml = pack.tool_xml;
       if (!toolXml && pack.tool_preset) {
         toolPreset = pack.tool_preset;
       }
-    } else if (toolId === 'default' || toolId === 'suction' || toolId === 'screwdriver') {
-      toolPreset = toolId;
+    } else if (cleanToolId === 'default' || cleanToolId === 'suction' || cleanToolId === 'screwdriver') {
+      toolPreset = cleanToolId;
     }
 
     const sceneXml = sceneWorldXml ? this.ensureObjectCollisions(sceneWorldXml) : undefined;
+    if (typeof sceneWorldXml === 'string') {
+      validateMjcfXml(sceneWorldXml);
+    }
+    if (typeof toolXml === 'string') {
+      validateMjcfXml(toolXml);
+    }
 
     const composeRes = this.armdCore.composeMjcfSync({
       base_xml: this.currentBundle.base_xml,
@@ -1687,19 +1777,99 @@ export class PhysicsEngineWorker {
     if (!composeRes.ok || !xml) {
       return false;
     }
+    const mjcfInfo = validateMjcfXml(xml);
     xml = this.ensureObjectCollisions(xml);
 
+    const bAny = this.currentBundle as any;
+    const rawToolPack = this.currentBundle.tool_packs?.[cleanToolId] as any;
+    let preparedTool: PreparedSandboxPack | null = null;
+    let candidateToolMount: MountedPackRecord | null =
+      this.activeToolMount && this.activeToolMount.id === cleanToolId ? this.activeToolMount : null;
+    if (rawToolPack && (rawToolPack.tool_digest || rawToolPack.assets || rawToolPack.tool_assets)) {
+      const sourceAssets = Array.isArray(rawToolPack.assets)
+        ? rawToolPack.assets
+        : Array.isArray(rawToolPack.tool_assets)
+          ? rawToolPack.tool_assets
+          : [];
+      const tpFiles: SandboxPackAssetInput[] = [...sourceAssets];
+      const hasToolDigest = rawToolPack.tool_digest !== undefined || rawToolPack.digest !== undefined;
+      let syntheticToolFile: SandboxPackAssetInput | undefined;
+      if (tpFiles.length === 0 && typeof toolXml === 'string') {
+        syntheticToolFile = {
+          path: 'tool.xml',
+          text: toolXml,
+          sha256: await computeSha256HexWithFallback(new TextEncoder().encode(toolXml)),
+        };
+        tpFiles.push(syntheticToolFile);
+      }
+      preparedTool = await this.prepareSandboxPack({
+        kind: 'tool',
+        id: cleanToolId,
+        digest: rawToolPack.tool_digest ?? rawToolPack.digest,
+        files: tpFiles,
+        bundleUrl: this.currentBundle.bundle_url,
+        sandboxBaseUrl: bAny?.sandbox_base_url,
+        requireRefClosure: false,
+        requireAssetSha256: Boolean(hasToolDigest || bAny?.sandbox_base_url || String(this.currentBundle.bundle_id || '').startsWith('armd_')),
+      });
+      candidateToolMount = preparedTool.reusedExisting ?? this.buildMountedPackRecord(preparedTool);
+    }
+
+    const allowBuiltinSo101 =
+      !this.activeSceneMount &&
+      !candidateToolMount &&
+      Boolean(this.currentBundle.bundle_url) &&
+      this.currentBundle.robot === 'so-arm101' &&
+      !bAny?.scene_digest &&
+      !bAny?.assets;
+
+    const disambig = {
+      sceneMount: this.activeSceneMount,
+      toolMount: candidateToolMount,
+      sceneXmlText: sceneWorldXml ?? this.rawSceneWorldXml,
+      toolXmlText: toolXml,
+      allowBuiltinSo101,
+    };
+
+    if (this.activeSceneMount || candidateToolMount) {
+      this.assertCombinedPackBudgetsAndClosure({
+        mjcfXml: xml,
+        mjcfInfo,
+        scenePack: this.activeSceneMount,
+        toolPack: preparedTool ?? candidateToolMount,
+        disambig,
+      });
+    } else {
+      await validateSandboxPack({
+        xml,
+        files: [],
+        allowedExternalRefs: allowBuiltinSo101 ? BUILTIN_SO101_REL_PATHS : undefined,
+        requireRefClosure: true,
+      });
+    }
+
+    // Commit tool VFS mount ONLY after full combined validation & closure pass
+    if (preparedTool) {
+      candidateToolMount = this.commitPreparedPack(preparedTool);
+    }
+
     const mj = this.mujoco;
-    await this.ensureMeshesLoaded(xml);
-    mj.FS.writeFile('/working/scene.xml', xml);
+    if (allowBuiltinSo101) {
+      await this.ensureMeshesLoaded(xml);
+    }
+    const staged = this.stageXmlToIsolatedTx(xml, {
+      ...disambig,
+      toolMount: candidateToolMount,
+    });
 
     let newModel: any = null;
     let newData: any = null;
     try {
-      newModel = mj.MjModel.loadFromXML('/working/scene.xml');
+      newModel = mj.MjModel.loadFromXML(staged.stagedXmlPath);
       newData = new mj.MjData(newModel);
       mj.mj_forward(newModel, newData);
     } catch (err) {
+      this.removeVfsDirRecursive(mj, staged.stagingDir);
       if (newData) {
         try {
           newData.delete();
@@ -1711,6 +1881,15 @@ export class PhysicsEngineWorker {
         } catch (_) {}
       }
       throw err;
+    }
+
+    const prevTxId = this.lastStagedTxId;
+    this.lastStagedTxId = staged.txId;
+    this.lastStagedXmlPath = staged.stagedXmlPath;
+    this.lastStagedXmlContent = staged.stagedXml;
+    this.activeToolMount = candidateToolMount;
+    if (prevTxId && prevTxId !== staged.txId) {
+      this.removeVfsDirRecursive(mj, `/working/staging/${prevTxId}`);
     }
 
     this.disposeSceneHandles();
@@ -1917,20 +2096,182 @@ export class PhysicsEngineWorker {
       );
     }
 
+    // Contract B.3: Validate pack IDs, XML & pack assets strictly BEFORE VFS mount or MjModel.loadFromXML
+    validatePackId(bundle.scene_id, 'scene_id');
+    validatePackId(bundle.tool_id || 'default', 'tool_id');
+
+    const mjcfInfo = validateMjcfXml(bundle.mjcf_xml);
+    if (typeof bundle.base_xml === 'string' && bundle.base_xml.trim().length > 0) {
+      validateMjcfXml(bundle.base_xml);
+    }
+    if (typeof bundle.scene_world_xml === 'string' && bundle.scene_world_xml.trim().length > 0) {
+      validateMjcfXml(bundle.scene_world_xml);
+    }
+    if (bundle.tool_packs && typeof bundle.tool_packs === 'object') {
+      for (const tp of Object.values(bundle.tool_packs)) {
+        if (tp && typeof tp.tool_xml === 'string' && tp.tool_xml.trim().length > 0) {
+          validateMjcfXml(tp.tool_xml);
+        }
+      }
+    }
+
+    const packPayloads = this.extractBundlePackPayloads(bundle);
+    const allowBuiltinSo101 =
+      !packPayloads.hasPackPayload &&
+      Boolean(bundle.bundle_url) &&
+      bundle.robot === 'so-arm101';
+
+    let candidateSceneMount: MountedPackRecord | null = null;
+    let candidateToolMount: MountedPackRecord | null = null;
+    let disambigOpts: {
+      sceneMount?: MountedPackRecord | null;
+      toolMount?: MountedPackRecord | null;
+      sceneXmlText?: string | null;
+      toolXmlText?: string | null;
+      allowBuiltinSo101?: boolean;
+    } = { allowBuiltinSo101 };
+
+    if (packPayloads.hasPackPayload) {
+      const isArmdOrigin = Boolean(
+        bundleAny?.sandbox_base_url ||
+          String(bundle.bundle_id || '').startsWith('armd_')
+      );
+      const sceneFiles = [...packPayloads.sceneAssets];
+      const toolFiles = [...packPayloads.toolAssets];
+      const hasToolMountTarget = Boolean(packPayloads.toolDigest !== undefined || toolFiles.length > 0);
+      const hasSceneMountTarget = Boolean(packPayloads.sceneDigest !== undefined || sceneFiles.length > 0);
+
+      let preparedScene: PreparedSandboxPack | null = null;
+      let preparedTool: PreparedSandboxPack | null = null;
+
+      if (hasSceneMountTarget) {
+        if (sceneFiles.length === 0) {
+          const fallbackSceneXml =
+            typeof bundle.scene_world_xml === 'string' && bundle.scene_world_xml.trim().length > 0
+              ? bundle.scene_world_xml
+              : !hasToolMountTarget
+                ? bundle.mjcf_xml
+                : null;
+          if (fallbackSceneXml) {
+            const fallbackBytes = new TextEncoder().encode(fallbackSceneXml);
+            sceneFiles.push({
+              path: 'scene.xml',
+              bytes: fallbackBytes,
+              sha256: await computeSha256HexWithFallback(fallbackBytes),
+            });
+          }
+        }
+        preparedScene = await this.prepareSandboxPack({
+          kind: 'scene',
+          id: bundle.scene_id,
+          digest: packPayloads.sceneDigest,
+          files: sceneFiles,
+          bundleUrl: bundle.bundle_url,
+          sandboxBaseUrl: bundleAny?.sandbox_base_url,
+          requireRefClosure: false,
+          requireAssetSha256: Boolean(packPayloads.sceneDigest !== undefined || isArmdOrigin),
+        });
+      }
+
+      if (hasToolMountTarget) {
+        if (toolFiles.length === 0) {
+          const activeToolXml = bundle.tool_packs?.[bundle.tool_id]?.tool_xml;
+          if (typeof activeToolXml === 'string' && activeToolXml.trim().length > 0) {
+            const toolBytes = new TextEncoder().encode(activeToolXml);
+            toolFiles.push({
+              path: 'tool.xml',
+              bytes: toolBytes,
+              sha256: await computeSha256HexWithFallback(toolBytes),
+            });
+          }
+        }
+        preparedTool = await this.prepareSandboxPack({
+          kind: 'tool',
+          id: bundle.tool_id || 'default',
+          digest: packPayloads.toolDigest,
+          files: toolFiles,
+          bundleUrl: bundle.bundle_url,
+          sandboxBaseUrl: bundleAny?.sandbox_base_url,
+          requireRefClosure: false,
+          requireAssetSha256: Boolean(packPayloads.toolDigest !== undefined || isArmdOrigin),
+        });
+      }
+
+      const previewSceneMount = preparedScene
+        ? preparedScene.reusedExisting ?? this.buildMountedPackRecord(preparedScene)
+        : null;
+      const previewToolMount = preparedTool
+        ? preparedTool.reusedExisting ?? this.buildMountedPackRecord(preparedTool)
+        : null;
+
+      const sceneXmlBytes =
+        preparedScene?.bytesByPath.get('world.xml') ?? preparedScene?.bytesByPath.get('scene.xml');
+      const toolXmlBytes = preparedTool?.bytesByPath.get('tool.xml');
+      disambigOpts = {
+        sceneMount: previewSceneMount,
+        toolMount: previewToolMount,
+        sceneXmlText:
+          (typeof bundle.scene_world_xml === 'string' && bundle.scene_world_xml) ||
+          (sceneXmlBytes ? dec.decode(sceneXmlBytes) : null),
+        toolXmlText:
+          bundle.tool_packs?.[bundle.tool_id]?.tool_xml ||
+          (toolXmlBytes ? dec.decode(toolXmlBytes) : null),
+        allowBuiltinSo101,
+      };
+
+      // Validate combined budgets (including primary XML) & full composed XML reference closure IN MEMORY
+      // before any VFS writes or mountedPacks cache mutations
+      this.assertCombinedPackBudgetsAndClosure({
+        mjcfXml: bundle.mjcf_xml,
+        mjcfInfo,
+        scenePack: preparedScene,
+        toolPack: preparedTool,
+        disambig: disambigOpts,
+      });
+
+      const sceneWasNew = Boolean(preparedScene && !preparedScene.reusedExisting);
+      if (preparedScene) {
+        candidateSceneMount = this.commitPreparedPack(preparedScene);
+      }
+      if (preparedTool) {
+        try {
+          candidateToolMount = this.commitPreparedPack(preparedTool);
+        } catch (err) {
+          if (sceneWasNew && candidateSceneMount) {
+            this.rollbackCommittedPack(candidateSceneMount.kind, candidateSceneMount.id, candidateSceneMount.digest, candidateSceneMount.mountDir);
+          }
+          throw err;
+        }
+      }
+      disambigOpts.sceneMount = candidateSceneMount;
+      disambigOpts.toolMount = candidateToolMount;
+    } else {
+      await validateSandboxPack({
+        packId: bundle.scene_id,
+        xml: bundle.mjcf_xml,
+        files: [],
+        allowedExternalRefs: allowBuiltinSo101 ? BUILTIN_SO101_REL_PATHS : undefined,
+        requireRefClosure: true,
+      });
+    }
+
     // Ensure STL meshes and compiled MJCF succeed BEFORE touching live handles or releasing policySession
     const xmlToLoad = this.ensureObjectCollisions(bundle.mjcf_xml);
-    await this.ensureMeshesLoaded(xmlToLoad);
+    if (allowBuiltinSo101) {
+      await this.ensureMeshesLoaded(xmlToLoad);
+    }
 
     const mj = this.mujoco;
-    mj.FS.writeFile('/working/scene.xml', xmlToLoad);
+    const staged = this.stageXmlToIsolatedTx(xmlToLoad, disambigOpts);
 
     let newModel: any = null;
     let newData: any = null;
     try {
-      newModel = mj.MjModel.loadFromXML('/working/scene.xml');
+      newModel = mj.MjModel.loadFromXML(staged.stagedXmlPath);
       newData = new mj.MjData(newModel);
       mj.mj_forward(newModel, newData);
     } catch (err) {
+      this.removeVfsDirRecursive(mj, staged.stagingDir);
       if (newData) {
         try {
           newData.delete();
@@ -1951,6 +2292,7 @@ export class PhysicsEngineWorker {
       try {
         this.installKeepoutsOrThrow(rawKeepoutBoxes);
       } catch (keepoutErr) {
+        this.removeVfsDirRecursive(mj, staged.stagingDir);
         try {
           newData.delete();
         } catch (_) {}
@@ -1962,6 +2304,16 @@ export class PhysicsEngineWorker {
         } catch (_) {}
         throw keepoutErr;
       }
+    }
+
+    const prevTxId = this.lastStagedTxId;
+    this.lastStagedTxId = staged.txId;
+    this.lastStagedXmlPath = staged.stagedXmlPath;
+    this.lastStagedXmlContent = staged.stagedXml;
+    this.activeSceneMount = candidateSceneMount;
+    this.activeToolMount = candidateToolMount;
+    if (prevTxId && prevTxId !== staged.txId) {
+      this.removeVfsDirRecursive(mj, `/working/staging/${prevTxId}`);
     }
 
     // Release previous policy & encoder sessions ONLY after candidate scene & keepouts succeed
@@ -6231,19 +6583,827 @@ export class PhysicsEngineWorker {
   }
 
   private async computeSha256Hex(bytes: Uint8Array): Promise<string> {
-    if (typeof globalThis.crypto?.subtle?.digest === 'function') {
-      const exact = new Uint8Array(bytes);
-      const digest = await globalThis.crypto.subtle.digest('SHA-256', exact);
-      return Array.from(new Uint8Array(digest))
-        .map((b) => b.toString(16).padStart(2, '0'))
-        .join('');
+    return computeSha256HexWithFallback(bytes);
+  }
+
+  public getMountedPacks(): MountedPackRecord[] {
+    return Array.from(this.mountedPacks.values()).map((m) => ({
+      ...m,
+      files: [...m.files],
+      fileDigests: { ...m.fileDigests },
+    }));
+  }
+
+  public getLastStagedXmlPath(): string | null {
+    return this.lastStagedXmlPath;
+  }
+
+  public getLastStagedXmlContent(): string | null {
+    return this.lastStagedXmlContent;
+  }
+
+  private decodeBase64Bytes(rawB64: string, pathLabel: string): Uint8Array {
+    const clean = rawB64.trim();
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(clean) || clean.length % 4 !== 0) {
+      throw new PackValidationError('INVALID_MESH', `Asset '${pathLabel}' contains invalid base64.`);
     }
-    if (typeof process !== 'undefined' && process.versions?.node) {
-      const cryptoMod = 'node:crypto';
-      const nodeCrypto = await import(/* @vite-ignore */ cryptoMod);
-      return nodeCrypto.createHash('sha256').update(bytes).digest('hex');
+    if (typeof atob === 'function') {
+      const bin = atob(clean);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
     }
-    throw new PolicyContractError('SHA256_UNAVAILABLE', 'No SHA-256 implementation available in worker.');
+    const NodeBuffer = (globalThis as any).Buffer;
+    if (typeof NodeBuffer !== 'undefined') {
+      return new Uint8Array(NodeBuffer.from(clean, 'base64'));
+    }
+    throw new PackValidationError('INVALID_MESH', `Base64 decoder unavailable for '${pathLabel}'.`);
+  }
+
+  private ensureVfsDirRecursive(mj: any, dirPath: string): void {
+    const parts = dirPath.split('/').filter(Boolean);
+    let cur = '';
+    for (const part of parts) {
+      cur += `/${part}`;
+      try {
+        mj.FS.mkdir(cur);
+      } catch (_) {}
+    }
+  }
+
+  private removeVfsDirRecursive(mj: any, dirPath: string): void {
+    const isStagingDir = dirPath.startsWith('/working/staging/') && dirPath.split('/').filter(Boolean).length >= 3;
+    const isPackMountDir = dirPath.startsWith('/working/packs/') && dirPath.split('/').filter(Boolean).length >= 5;
+    if (!mj?.FS || (!isStagingDir && !isPackMountDir)) return;
+    try {
+      const entries: string[] = mj.FS.readdir(dirPath);
+      for (const entry of entries) {
+        if (entry === '.' || entry === '..') continue;
+        const full = `${dirPath}/${entry}`;
+        try {
+          const st = mj.FS.stat(full);
+          if (mj.FS.isDir?.(st.mode)) {
+            this.removeVfsDirRecursive(mj, full);
+          } else {
+            mj.FS.unlink(full);
+          }
+        } catch (_) {}
+      }
+      mj.FS.rmdir(dirPath);
+    } catch (_) {}
+  }
+
+  private listVfsFilesRecursive(mj: any, rootDir: string, prefix = ''): string[] {
+    const out: string[] = [];
+    let entries: string[] = [];
+    try {
+      entries = mj.FS.readdir(rootDir);
+    } catch (_) {
+      return out;
+    }
+    for (const entry of entries) {
+      if (entry === '.' || entry === '..') continue;
+      const full = `${rootDir}/${entry}`;
+      const rel = prefix ? `${prefix}/${entry}` : entry;
+      try {
+        const st = mj.FS.stat(full);
+        if (mj.FS.isDir?.(st.mode)) {
+          out.push(...this.listVfsFilesRecursive(mj, full, rel));
+        } else {
+          out.push(rel);
+        }
+      } catch (_) {}
+    }
+    out.sort();
+    return out;
+  }
+
+  private resolveSafePackAssetFetchUrl(
+    rawUrl: string,
+    opts: { bundleUrl?: string; sandboxBaseUrl?: string }
+  ): string {
+    const trimmed = rawUrl.trim();
+    if (!trimmed || trimmed.includes('\\') || /[\x00-\x1f\x7f]/.test(trimmed)) {
+      throw new PackValidationError('PATH_TRAVERSAL', `Invalid asset URL '${rawUrl}'.`);
+    }
+
+    const candidateBase =
+      opts.sandboxBaseUrl ||
+      (opts.bundleUrl && /^https?:\/\//i.test(opts.bundleUrl) ? opts.bundleUrl : undefined) ||
+      (this.baseUrl && /^https?:\/\//i.test(this.baseUrl) ? this.baseUrl : undefined);
+
+    let allowedOriginUrl: URL | null = null;
+    if (candidateBase) {
+      try {
+        allowedOriginUrl = new URL(candidateBase);
+      } catch {
+        allowedOriginUrl = null;
+      }
+    }
+
+    const sandboxAssetPathRe = /^\/api\/v1\/sandbox\/(?:scenes|tools)\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}\/files\/.+$/;
+
+    const isAbsoluteOrScheme = /^[A-Za-z][A-Za-z0-9+.-]*:/.test(trimmed) || trimmed.startsWith('//');
+    if (isAbsoluteOrScheme) {
+      let parsed: URL;
+      try {
+        parsed = new URL(trimmed, allowedOriginUrl ?? undefined);
+      } catch {
+        throw new PackValidationError('PATH_TRAVERSAL', `Malformed asset URL '${rawUrl}'.`);
+      }
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new PackValidationError('PATH_TRAVERSAL', `Forbidden asset URL protocol '${parsed.protocol}'.`);
+      }
+      if (parsed.username || parsed.password) {
+        throw new PackValidationError('PATH_TRAVERSAL', `Asset URL must not embed credentials.`);
+      }
+      if (!allowedOriginUrl || parsed.origin !== allowedOriginUrl.origin) {
+        throw new PackValidationError(
+          'PATH_TRAVERSAL',
+          `Asset URL '${rawUrl}' escapes configured armd origin '${allowedOriginUrl?.origin ?? 'none'}'.`
+        );
+      }
+      let decodedPath = parsed.pathname;
+      try {
+        decodedPath = decodeURIComponent(parsed.pathname);
+      } catch {
+        throw new PackValidationError('PATH_TRAVERSAL', `Malformed percent-encoding in asset URL '${rawUrl}'.`);
+      }
+      if (decodedPath.includes('\\') || decodedPath.split('/').some((seg) => seg === '..' || seg === '.')) {
+        throw new PackValidationError('PATH_TRAVERSAL', `Asset URL '${rawUrl}' contains path traversal.`);
+      }
+      const inBundleDir =
+        opts.bundleUrl &&
+        /^https?:\/\//i.test(opts.bundleUrl) &&
+        decodedPath.startsWith(new URL('./', opts.bundleUrl).pathname);
+      if (!sandboxAssetPathRe.test(decodedPath) && !inBundleDir) {
+        throw new PackValidationError(
+          'PATH_TRAVERSAL',
+          `Asset URL path '${parsed.pathname}' is outside allowed sandbox asset routes.`
+        );
+      }
+      return parsed.href;
+    }
+
+    const normalizedRel = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+    if (normalizedRel.includes('..') || normalizedRel.split('/').some((seg) => seg === '.' || seg === '..')) {
+      throw new PackValidationError('PATH_TRAVERSAL', `Relative asset URL '${rawUrl}' contains traversal.`);
+    }
+    if (trimmed.startsWith('/')) {
+      if (!sandboxAssetPathRe.test(trimmed)) {
+        throw new PackValidationError(
+          'PATH_TRAVERSAL',
+          `Absolute asset path '${trimmed}' is outside allowed sandbox asset routes.`
+        );
+      }
+      return allowedOriginUrl ? new URL(trimmed, allowedOriginUrl).href : trimmed;
+    }
+    if (sandboxAssetPathRe.test(`/${trimmed}`)) {
+      return allowedOriginUrl ? new URL(`/${trimmed}`, allowedOriginUrl).href : trimmed;
+    }
+    validateSafePackRelativePath(trimmed, { fieldName: 'asset.url' });
+    if (opts.bundleUrl) {
+      return new URL(trimmed, opts.bundleUrl).href;
+    }
+    return trimmed;
+  }
+
+  private async resolvePackAssetBytes(
+    asset: SandboxPackAssetInput,
+    bundleUrl?: string,
+    sandboxBaseUrl?: string
+  ): Promise<Uint8Array> {
+    const cleanPath = validateSafePackRelativePath(asset.path, { fieldName: 'asset.path' });
+    if (asset.bytes instanceof Uint8Array) {
+      return asset.bytes;
+    }
+    if (ArrayBuffer.isView(asset.bytes as any)) {
+      const v = asset.bytes as unknown as ArrayBufferView;
+      return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+    }
+    if (typeof asset.base64 === 'string') {
+      return this.decodeBase64Bytes(asset.base64, cleanPath);
+    }
+    if (typeof asset.text === 'string') {
+      return new TextEncoder().encode(asset.text);
+    }
+    if (typeof asset.url === 'string' && asset.url.trim()) {
+      const safeUrl = this.resolveSafePackAssetFetchUrl(asset.url, { bundleUrl, sandboxBaseUrl });
+      return await this.loadBytes(safeUrl);
+    }
+    if (bundleUrl) {
+      return await this.loadBytes(new URL(cleanPath, bundleUrl).href);
+    }
+    throw new PackValidationError(
+      'DANGLING_ASSET_REF',
+      `Asset '${cleanPath}' missing bytes/base64/text/url payload.`
+    );
+  }
+
+  private buildMountedPackRecord(prepared: PreparedSandboxPack): MountedPackRecord {
+    const fileDigestsObj: Record<string, string> = {};
+    for (const [k, v] of prepared.validated.fileDigests.entries()) {
+      fileDigestsObj[k] = v;
+    }
+    return {
+      kind: prepared.kind,
+      id: prepared.id,
+      digest: prepared.fullSha256,
+      contentSha256: prepared.contentSha256,
+      mountDir: prepared.mountDir,
+      files: Array.from(prepared.validated.fileDigests.keys()).sort(),
+      fileDigests: fileDigestsObj,
+      totalBytes: prepared.validated.totalBytes,
+      meshCount: prepared.validated.totalMeshCount,
+      vertexCount: prepared.validated.totalVertices,
+    };
+  }
+
+  private cloneMountedPackRecord(record: MountedPackRecord): MountedPackRecord {
+    return {
+      ...record,
+      files: [...record.files],
+      fileDigests: { ...record.fileDigests },
+    };
+  }
+
+  private evictUnusedMountedPacks(protectKeys: ReadonlySet<string>): void {
+    const mj = this.mujoco;
+    while (this.mountedPacks.size >= MAX_MOUNTED_PACKS) {
+      let evictedKey: string | null = null;
+      let evictedDir: string | null = null;
+      for (const [key, rec] of this.mountedPacks.entries()) {
+        if (protectKeys.has(key)) continue;
+        if (this.activeSceneMount?.mountDir === rec.mountDir) continue;
+        if (this.activeToolMount?.mountDir === rec.mountDir) continue;
+        evictedKey = key;
+        evictedDir = rec.mountDir;
+        break;
+      }
+      if (!evictedKey) break;
+      this.mountedPacks.delete(evictedKey);
+      if (mj?.FS && evictedDir) {
+        this.removeVfsDirRecursive(mj, evictedDir);
+      }
+    }
+  }
+
+  private rollbackCommittedPack(kind: 'scene' | 'tool', id: string, digest: string, mountDir: string): void {
+    const key = `${kind}/${id}/${digest}`;
+    this.mountedPacks.delete(key);
+    this.removeVfsDirRecursive(this.mujoco, mountDir);
+  }
+
+  private commitPreparedPack(prepared: PreparedSandboxPack): MountedPackRecord {
+    if (prepared.reusedExisting) {
+      // Refresh LRU ordering
+      this.mountedPacks.delete(prepared.mountKey);
+      this.mountedPacks.set(prepared.mountKey, prepared.reusedExisting);
+      return this.cloneMountedPackRecord(prepared.reusedExisting);
+    }
+
+    const protect = new Set<string>([prepared.mountKey]);
+    this.evictUnusedMountedPacks(protect);
+
+    const mj = this.mujoco;
+    if (mj?.FS && !prepared.diskAlreadyVerified) {
+      let mountDirPreExisted = false;
+      try {
+        mj.FS.stat(prepared.mountDir);
+        mountDirPreExisted = true;
+      } catch (_) {}
+
+      const writtenFiles: string[] = [];
+      try {
+        this.ensureVfsDirRecursive(mj, prepared.mountDir);
+        for (const [relPath, bytes] of prepared.bytesByPath.entries()) {
+          const slashIdx = relPath.lastIndexOf('/');
+          if (slashIdx > 0) {
+            this.ensureVfsDirRecursive(mj, `${prepared.mountDir}/${relPath.slice(0, slashIdx)}`);
+          }
+          const fullPath = `${prepared.mountDir}/${relPath}`;
+          mj.FS.writeFile(fullPath, bytes);
+          writtenFiles.push(fullPath);
+        }
+      } catch (err) {
+        for (const f of writtenFiles) {
+          try {
+            mj.FS.unlink(f);
+          } catch (_) {}
+        }
+        if (!mountDirPreExisted) {
+          this.removeVfsDirRecursive(mj, prepared.mountDir);
+        }
+        throw err;
+      }
+    }
+
+    const record = this.buildMountedPackRecord(prepared);
+    this.mountedPacks.set(prepared.mountKey, record);
+    return this.cloneMountedPackRecord(record);
+  }
+
+  private async prepareSandboxPack(params: {
+    kind: 'scene' | 'tool';
+    id: string;
+    digest?: string;
+    xml?: string | null;
+    files?: ReadonlyArray<SandboxPackAssetInput>;
+    bundleUrl?: string;
+    sandboxBaseUrl?: string;
+    requireRefClosure?: boolean;
+    allowedExternalRefs?: ReadonlySet<string>;
+    requireAssetSha256?: boolean;
+  }): Promise<PreparedSandboxPack> {
+    const kind = params.kind;
+    if (kind !== 'scene' && kind !== 'tool') {
+      throw new PackValidationError('INVALID_PACK_ID', `Invalid pack kind '${String(kind)}'.`);
+    }
+    const id = validatePackId(params.id, `${kind}_id`);
+
+    const decodedFiles: SandboxPackFileInput[] = [];
+    const bytesByPath = new Map<string, Uint8Array>();
+
+    for (const rawAsset of params.files ?? []) {
+      const cleanPath = validateSafePackRelativePath(rawAsset.path, { fieldName: 'pack.asset.path' });
+      const bytes = await this.resolvePackAssetBytes(rawAsset, params.bundleUrl, params.sandboxBaseUrl);
+      if (bytesByPath.has(cleanPath)) {
+        throw new PackValidationError('INVALID_MESH', `Duplicate pack asset path '${cleanPath}'.`);
+      }
+      bytesByPath.set(cleanPath, bytes);
+      decodedFiles.push({
+        path: cleanPath,
+        bytes,
+        ...(rawAsset.sha256 !== undefined ? { sha256: rawAsset.sha256 } : {}),
+      });
+    }
+
+    const validated = await validateSandboxPack({
+      packId: id,
+      xml: params.xml,
+      files: decodedFiles,
+      requireRefClosure: params.requireRefClosure,
+      allowedExternalRefs: params.allowedExternalRefs,
+      requireAssetSha256: params.requireAssetSha256,
+    });
+
+    const contentSha256 = await computeFramedPackDigest(bytesByPath);
+    const fullSha256 =
+      params.digest !== undefined
+        ? validateFullSha256Hex(params.digest, `${kind}_digest`)
+        : contentSha256;
+
+    const mountKey = `${kind}/${id}/${fullSha256}`;
+    const mountDir = `/working/packs/${kind}/${id}/${fullSha256}`;
+    const mj = this.mujoco;
+
+    // Before reusing an existing mount directory, verify full 64-char SHA-256 digest matches (in memory)
+    const existingRecord = this.mountedPacks.get(mountKey);
+    if (existingRecord) {
+      if (existingRecord.contentSha256 !== contentSha256) {
+        throw new PackValidationError(
+          'PACK_DIGEST_CONFLICT',
+          `Mount '${mountDir}' already exists with digest ${existingRecord.contentSha256}, conflicting with incoming ${contentSha256}.`
+        );
+      }
+      if (mj?.FS) {
+        const diskFiles = this.listVfsFilesRecursive(mj, mountDir);
+        const expectedFiles = Array.from(validated.fileDigests.keys()).sort();
+        if (
+          diskFiles.length !== expectedFiles.length ||
+          diskFiles.some((f, idx) => f !== expectedFiles[idx])
+        ) {
+          throw new PackValidationError(
+            'PACK_DIGEST_CONFLICT',
+            `Mounted VFS directory '${mountDir}' file set conflicts with incoming pack.`
+          );
+        }
+        for (const rel of expectedFiles) {
+          const diskBytes = mj.FS.readFile(`${mountDir}/${rel}`) as Uint8Array;
+          const diskSha = await this.computeSha256Hex(diskBytes);
+          if (diskSha !== validated.fileDigests.get(rel)) {
+            throw new PackValidationError(
+              'PACK_DIGEST_CONFLICT',
+              `Mounted VFS file '${mountDir}/${rel}' digest ${diskSha} conflicts with incoming ${validated.fileDigests.get(rel)}.`
+            );
+          }
+        }
+      }
+      return {
+        kind,
+        id,
+        fullSha256,
+        contentSha256,
+        mountKey,
+        mountDir,
+        bytesByPath,
+        validated,
+        reusedExisting: existingRecord,
+        diskAlreadyVerified: true,
+      };
+    }
+
+    let diskAlreadyVerified = false;
+    if (mj?.FS) {
+      let dirExists = false;
+      try {
+        mj.FS.stat(mountDir);
+        dirExists = true;
+      } catch (_) {}
+      if (dirExists) {
+        const diskFiles = this.listVfsFilesRecursive(mj, mountDir);
+        if (diskFiles.length > 0) {
+          const diskMap = new Map<string, Uint8Array>();
+          for (const rel of diskFiles) {
+            diskMap.set(rel, mj.FS.readFile(`${mountDir}/${rel}`) as Uint8Array);
+          }
+          const diskContentSha = await computeFramedPackDigest(diskMap);
+          if (diskContentSha !== contentSha256) {
+            throw new PackValidationError(
+              'PACK_DIGEST_CONFLICT',
+              `Pre-existing VFS directory '${mountDir}' has digest ${diskContentSha}, conflicting with incoming ${contentSha256}.`
+            );
+          }
+          diskAlreadyVerified = true;
+        }
+      }
+    }
+
+    return {
+      kind,
+      id,
+      fullSha256,
+      contentSha256,
+      mountKey,
+      mountDir,
+      bytesByPath,
+      validated,
+      reusedExisting: null,
+      diskAlreadyVerified,
+    };
+  }
+
+  public async mountSandboxPack(params: {
+    kind: 'scene' | 'tool';
+    id: string;
+    digest?: string;
+    xml?: string | null;
+    files?: ReadonlyArray<SandboxPackAssetInput>;
+    bundleUrl?: string;
+    sandboxBaseUrl?: string;
+    requireRefClosure?: boolean;
+  }): Promise<MountedPackRecord> {
+    if (!this.mujoco?.FS) {
+      throw new PackValidationError(
+        'WASM_NOT_INITIALIZED',
+        'MuJoCo VFS is not initialized; call init() before mounting packs.'
+      );
+    }
+    const prepared = await this.prepareSandboxPack({
+      kind: params.kind,
+      id: params.id,
+      digest: params.digest,
+      xml: params.xml,
+      files: params.files,
+      bundleUrl: params.bundleUrl,
+      sandboxBaseUrl: params.sandboxBaseUrl,
+      requireRefClosure: params.requireRefClosure,
+    });
+    return this.commitPreparedPack(prepared);
+  }
+
+  private buildXmlAssetIndex(xml?: string | null): XmlAssetIndex | null {
+    if (!xml || !xml.trim()) return null;
+    try {
+      const info = validateMjcfXml(xml);
+      const byTagAndName = new Set<string>();
+      const resolvedPaths = new Set<string>();
+      for (const ref of info.assetRefs) {
+        resolvedPaths.add(ref.resolvedPath);
+        if (ref.nameAttr) {
+          byTagAndName.add(`${ref.tag}\0${ref.nameAttr}`);
+        }
+      }
+      return { byTagAndName, resolvedPaths };
+    } catch {
+      return null;
+    }
+  }
+
+  private resolveNamespacedAssetVfsPath(
+    ref: Pick<MjcfAssetReference, 'tag' | 'attr' | 'rawPath' | 'resolvedPath' | 'nameAttr'>,
+    opts: {
+      sceneMount?: MountedPackRecord | null;
+      toolMount?: MountedPackRecord | null;
+      sceneIndex?: XmlAssetIndex | null;
+      toolIndex?: XmlAssetIndex | null;
+      allowBuiltinSo101?: boolean;
+    }
+  ): string {
+    const has = (rec: MountedPackRecord | null | undefined, p: string) =>
+      Boolean(rec && Object.prototype.hasOwnProperty.call(rec.fileDigests, p));
+
+    // 1. Explicit scene/ or tool/ namespace prefixes always route directly to their mount
+    if (ref.resolvedPath.startsWith('scene/')) {
+      const stripped = ref.resolvedPath.slice('scene/'.length);
+      if (has(opts.sceneMount, stripped)) {
+        return `${opts.sceneMount!.mountDir}/${stripped}`;
+      }
+    }
+    if (ref.resolvedPath.startsWith('tool/')) {
+      const stripped = ref.resolvedPath.slice('tool/'.length);
+      if (has(opts.toolMount, stripped)) {
+        return `${opts.toolMount!.mountDir}/${stripped}`;
+      }
+    }
+
+    // 2. Disambiguate identical relative paths via scene vs tool XML element identity
+    const inSceneMount = has(opts.sceneMount, ref.resolvedPath);
+    const inToolMount = has(opts.toolMount, ref.resolvedPath);
+    if (inSceneMount && inToolMount) {
+      const key = ref.nameAttr ? `${ref.tag}\0${ref.nameAttr}` : '';
+      const claimedByTool =
+        (key && opts.toolIndex?.byTagAndName.has(key) && !opts.sceneIndex?.byTagAndName.has(key)) ||
+        (opts.toolIndex?.resolvedPaths.has(ref.resolvedPath) && !opts.sceneIndex?.resolvedPaths.has(ref.resolvedPath));
+      const claimedByScene =
+        (key && opts.sceneIndex?.byTagAndName.has(key) && !opts.toolIndex?.byTagAndName.has(key)) ||
+        (opts.sceneIndex?.resolvedPaths.has(ref.resolvedPath) && !opts.toolIndex?.resolvedPaths.has(ref.resolvedPath));
+      if (claimedByTool && !claimedByScene) {
+        return `${opts.toolMount!.mountDir}/${ref.resolvedPath}`;
+      }
+      if (claimedByScene && !claimedByTool) {
+        return `${opts.sceneMount!.mountDir}/${ref.resolvedPath}`;
+      }
+      throw new PackValidationError(
+        'DANGLING_ASSET_REF',
+        `MJCF <${ref.tag} ${ref.attr}="${ref.rawPath}"> matches both scene and tool mounts without namespace disambiguation.`
+      );
+    }
+
+    if (inSceneMount) {
+      return `${opts.sceneMount!.mountDir}/${ref.resolvedPath}`;
+    }
+    if (inToolMount) {
+      return `${opts.toolMount!.mountDir}/${ref.resolvedPath}`;
+    }
+    if (opts.allowBuiltinSo101 && BUILTIN_SO101_REL_PATHS.has(ref.resolvedPath)) {
+      return `/working/${ref.resolvedPath}`;
+    }
+    throw new PackValidationError(
+      'DANGLING_ASSET_REF',
+      `MJCF <${ref.tag} ${ref.attr}="${ref.rawPath}"> resolves to '${ref.resolvedPath}', which is missing from mounted scene/tool packs.`
+    );
+  }
+
+  private assertCombinedPackBudgetsAndClosure(params: {
+    mjcfXml: string;
+    mjcfInfo: ValidatedMjcfXmlInfo;
+    scenePack?: PreparedSandboxPack | MountedPackRecord | null;
+    toolPack?: PreparedSandboxPack | MountedPackRecord | null;
+    disambig: {
+      sceneMount?: MountedPackRecord | null;
+      toolMount?: MountedPackRecord | null;
+      sceneXmlText?: string | null;
+      toolXmlText?: string | null;
+      allowBuiltinSo101?: boolean;
+    };
+  }): void {
+    const readStats = (p?: PreparedSandboxPack | MountedPackRecord | null) => {
+      if (!p) {
+        return { bytes: 0, meshFiles: 0, inlineMeshes: 0, inlineVerts: 0, totalVerts: 0, matchesXml: false };
+      }
+      if ('validated' in p) {
+        const xmlBytes = new TextEncoder().encode(params.mjcfXml);
+        let matchesXml = false;
+        for (const [k, b] of p.bytesByPath.entries()) {
+          if (k.toLowerCase().endsWith('.xml') && b.byteLength === xmlBytes.byteLength && dec.decode(b) === params.mjcfXml) {
+            matchesXml = true;
+            break;
+          }
+        }
+        return {
+          bytes: p.validated.totalBytes,
+          meshFiles: p.validated.meshFileCount,
+          inlineMeshes: p.validated.inlineMeshCount,
+          inlineVerts: p.validated.inlineVertexCount,
+          totalVerts: p.validated.totalVertices,
+          matchesXml,
+        };
+      }
+      return {
+        bytes: p.totalBytes,
+        meshFiles: p.files.filter((f) => f.toLowerCase().endsWith('.stl') || f.toLowerCase().endsWith('.obj')).length,
+        inlineMeshes: 0,
+        inlineVerts: 0,
+        totalVerts: p.vertexCount,
+        matchesXml: false,
+      };
+    };
+
+    const s = readStats(params.scenePack);
+    const t = readStats(params.toolPack);
+    const primaryXmlExtra = s.matchesXml || t.matchesXml ? 0 : params.mjcfInfo.byteLength;
+    const combinedBytes = s.bytes + t.bytes + primaryXmlExtra;
+    if (combinedBytes > MAX_TOTAL_PACK_BYTES) {
+      throw new PackValidationError(
+        'PACK_BUDGET_EXCEEDED',
+        `Combined pack size (${combinedBytes} bytes) exceeds 10 MiB (${MAX_TOTAL_PACK_BYTES} bytes).`
+      );
+    }
+
+    const combinedMeshFiles = s.meshFiles + t.meshFiles;
+    const combinedInlineMeshes = Math.max(params.mjcfInfo.inlineMeshCount, s.inlineMeshes + t.inlineMeshes);
+    const combinedMeshes = Math.max(params.mjcfInfo.meshCount, combinedMeshFiles + combinedInlineMeshes);
+    if (combinedMeshes > MAX_PACK_MESH_COUNT) {
+      throw new PackValidationError(
+        'MESH_BUDGET_EXCEEDED',
+        `Combined mesh count (${combinedMeshes}) exceeds maximum of ${MAX_PACK_MESH_COUNT}.`
+      );
+    }
+
+    const meshOnlyVerts = (s.totalVerts - s.inlineVerts) + (t.totalVerts - t.inlineVerts);
+    const inlineVerts = Math.max(params.mjcfInfo.inlineVertexCount, s.inlineVerts + t.inlineVerts);
+    const combinedVerts = meshOnlyVerts + inlineVerts;
+    if (combinedVerts > MAX_PACK_TOTAL_VERTICES) {
+      throw new PackValidationError(
+        'VERTEX_BUDGET_EXCEEDED',
+        `Combined vertex count (${combinedVerts}) exceeds maximum of ${MAX_PACK_TOTAL_VERTICES}.`
+      );
+    }
+
+    const sceneIndex = this.buildXmlAssetIndex(params.disambig.sceneXmlText);
+    const toolIndex = this.buildXmlAssetIndex(params.disambig.toolXmlText);
+    for (const ref of params.mjcfInfo.assetRefs) {
+      this.resolveNamespacedAssetVfsPath(ref, {
+        sceneMount: params.disambig.sceneMount,
+        toolMount: params.disambig.toolMount,
+        sceneIndex,
+        toolIndex,
+        allowBuiltinSo101: params.disambig.allowBuiltinSo101,
+      });
+    }
+  }
+
+  private stageXmlToIsolatedTx(
+    xml: string,
+    opts: {
+      sceneMount?: MountedPackRecord | null;
+      toolMount?: MountedPackRecord | null;
+      sceneXmlText?: string | null;
+      toolXmlText?: string | null;
+      allowBuiltinSo101?: boolean;
+    } = {}
+  ): { txId: string; stagingDir: string; stagedXmlPath: string; stagedXml: string } {
+    validateMjcfXml(xml);
+    const sceneIndex = this.buildXmlAssetIndex(opts.sceneXmlText);
+    const toolIndex = this.buildXmlAssetIndex(opts.toolXmlText);
+    const rewrittenXml = rewriteMjcfXmlAssetPaths(xml, (resolvedRelPath, tag, attr, nameAttr) => {
+      return this.resolveNamespacedAssetVfsPath(
+        {
+          tag: tag as MjcfAssetReference['tag'],
+          attr,
+          rawPath: resolvedRelPath,
+          resolvedPath: resolvedRelPath,
+          nameAttr,
+        },
+        {
+          sceneMount: opts.sceneMount,
+          toolMount: opts.toolMount,
+          sceneIndex,
+          toolIndex,
+          allowBuiltinSo101: opts.allowBuiltinSo101,
+        }
+      );
+    });
+
+    const txId = `tx_${++this.stagingTxSeq}`;
+    const stagingDir = `/working/staging/${txId}`;
+    const stagedXmlPath = `${stagingDir}/scene.xml`;
+    const mj = this.mujoco;
+    if (mj?.FS) {
+      this.ensureVfsDirRecursive(mj, stagingDir);
+      mj.FS.writeFile(stagedXmlPath, rewrittenXml);
+    }
+    return { txId, stagingDir, stagedXmlPath, stagedXml: rewrittenXml };
+  }
+
+  private extractBundlePackPayloads(bundle: BundleFile): {
+    hasPackPayload: boolean;
+    sceneDigest?: string;
+    toolDigest?: string;
+    sceneAssets: SandboxPackAssetInput[];
+    toolAssets: SandboxPackAssetInput[];
+  } {
+    const b = bundle as any;
+    const rawSceneDigest = b.scene_digest ?? b.sceneDigest ?? b.scene_manifest?.digest;
+    const rawToolDigest =
+      b.tool_digest ??
+      b.toolDigest ??
+      b.tool_packs?.[bundle.tool_id]?.tool_digest ??
+      b.tool_manifest?.digest;
+
+    const sceneAssets: SandboxPackAssetInput[] = [];
+    const toolAssets: SandboxPackAssetInput[] = [];
+    const seenScenePaths = new Map<string, SandboxPackAssetInput>();
+    const seenToolPaths = new Map<string, SandboxPackAssetInput>();
+
+    const addEntry = (entry: SandboxPackAssetInput) => {
+      const targetList = entry.kind === 'tool' ? toolAssets : sceneAssets;
+      const seenMap = entry.kind === 'tool' ? seenToolPaths : seenScenePaths;
+      const prev = seenMap.get(entry.path);
+      if (prev) {
+        if (!prev.bytes && entry.bytes) prev.bytes = entry.bytes;
+        if (!prev.base64 && entry.base64) prev.base64 = entry.base64;
+        if (!prev.text && entry.text) prev.text = entry.text;
+        if (!prev.url && entry.url) prev.url = entry.url;
+        if (!prev.sha256 && entry.sha256) prev.sha256 = entry.sha256;
+        return;
+      }
+      seenMap.set(entry.path, entry);
+      targetList.push(entry);
+    };
+
+    const pushNormalized = (rawList: unknown, defaultKind: 'scene' | 'tool') => {
+      if (!rawList) return;
+      if (Array.isArray(rawList)) {
+        for (const item of rawList) {
+          if (!item || typeof item !== 'object') continue;
+          const p = item.path ?? item.rel_path ?? item.name;
+          if (typeof p !== 'string' || !p) continue;
+          const k: 'scene' | 'tool' = item.kind === 'tool' ? 'tool' : item.kind === 'scene' ? 'scene' : defaultKind;
+          addEntry({
+            path: p,
+            kind: k,
+            ...(typeof item.sha256 === 'string' ? { sha256: item.sha256 } : {}),
+            ...(item.bytes instanceof Uint8Array ? { bytes: item.bytes } : {}),
+            ...(typeof item.base64 === 'string'
+              ? { base64: item.base64 }
+              : typeof item.content_base64 === 'string'
+                ? { base64: item.content_base64 }
+                : {}),
+            ...(typeof item.text === 'string' ? { text: item.text } : {}),
+            ...(typeof item.url === 'string' ? { url: item.url } : {}),
+          });
+        }
+      } else if (isPlainRecord(rawList)) {
+        for (const [p, val] of Object.entries(rawList)) {
+          if (typeof val === 'string') {
+            addEntry({ path: p, kind: defaultKind, sha256: val });
+          } else if (val instanceof Uint8Array) {
+            addEntry({ path: p, kind: defaultKind, bytes: val });
+          } else if (isPlainRecord(val)) {
+            addEntry({
+              path: p,
+              kind: val.kind === 'tool' ? 'tool' : val.kind === 'scene' ? 'scene' : defaultKind,
+              ...(typeof val.sha256 === 'string' ? { sha256: val.sha256 } : {}),
+              ...(val.bytes instanceof Uint8Array ? { bytes: val.bytes } : {}),
+              ...(typeof val.base64 === 'string'
+                ? { base64: val.base64 }
+                : typeof val.content_base64 === 'string'
+                  ? { base64: val.content_base64 }
+                  : {}),
+              ...(typeof val.text === 'string' ? { text: val.text } : {}),
+              ...(typeof val.url === 'string' ? { url: val.url } : {}),
+            });
+          }
+        }
+      }
+    };
+
+    pushNormalized(b.scene_assets ?? b.sceneAssets, 'scene');
+    pushNormalized(b.tool_assets ?? b.toolAssets, 'tool');
+    pushNormalized(b.tool_packs?.[bundle.tool_id]?.assets, 'tool');
+    pushNormalized(b.assets, 'scene');
+    pushNormalized(b.files, 'scene');
+    pushNormalized(b.pack_files, 'scene');
+
+    if (isPlainRecord(b.asset_digests ?? b.assetDigests)) {
+      const digestMap = (b.asset_digests ?? b.assetDigests) as Record<string, unknown>;
+      for (const list of [sceneAssets, toolAssets]) {
+        for (const item of list) {
+          if (!item.sha256 && typeof digestMap[item.path] === 'string') {
+            item.sha256 = digestMap[item.path] as string;
+          }
+        }
+      }
+    }
+
+    const hasPackPayload = Boolean(
+      rawSceneDigest !== undefined ||
+        rawToolDigest !== undefined ||
+        sceneAssets.length > 0 ||
+        toolAssets.length > 0 ||
+        b.scene_pack ||
+        b.tool_pack
+    );
+
+    return {
+      hasPackPayload,
+      ...(rawSceneDigest !== undefined ? { sceneDigest: String(rawSceneDigest) } : {}),
+      ...(rawToolDigest !== undefined ? { toolDigest: String(rawToolDigest) } : {}),
+      sceneAssets,
+      toolAssets,
+    };
   }
 
   private async loadArtifactBytes(relPath: string, fallbackCandidates: string[] = []): Promise<Uint8Array> {
@@ -8164,6 +9324,19 @@ export function createWorkerMessageHandler(
           postReply({ id, ok: true });
           break;
         }
+        case 'mountSandboxPack': {
+          const mountRec = await engineInstance.mountSandboxPack(payload);
+          postReply({ id, ok: true, data: mountRec });
+          break;
+        }
+        case 'getMountedPacks': {
+          postReply({ id, ok: true, data: engineInstance.getMountedPacks() });
+          break;
+        }
+        case 'getLastStagedXmlPath': {
+          postReply({ id, ok: true, data: engineInstance.getLastStagedXmlPath() });
+          break;
+        }
         case 'reset': {
           engineInstance.resetScene(payload?.seed);
           postReply({ id, ok: true });
@@ -8234,6 +9407,7 @@ export function createWorkerMessageHandler(
       const mutating =
         type === 'init' ||
         type === 'loadBundle' ||
+        type === 'mountSandboxPack' ||
         type === 'reset' ||
         type === 'setConfig' ||
         type === 'setIo' ||
