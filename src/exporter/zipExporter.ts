@@ -5,6 +5,11 @@
  */
 
 import { strToU8, zipSync } from 'fflate';
+import {
+  CANONICAL_POSE_ROLE_MAP,
+  resolveCanonicalPoseName,
+  type ArmdPoseBinding,
+} from '../adapters/ArmdLiveAdapter.ts';
 import type {
   BundleFile,
   CustomSandboxAssetV1,
@@ -47,6 +52,7 @@ export interface DeployProfileV1 {
   tool_id: string;
   created_at: string;
   poses: Record<string, number[]>;
+  pose_bindings?: Record<string, ArmdPoseBinding>;
   keepout_boxes: Array<{
     name: string;
     min_m: [number, number, number];
@@ -118,7 +124,8 @@ export function buildDeployProfileJson(
   levelOrTemplate: LevelSpec | SandboxTemplateSpec,
   _result?: EpisodeRunResult,
   bundle?: BundleFile,
-  customAsset?: CustomSandboxAssetV1 | null
+  customAsset?: CustomSandboxAssetV1 | null,
+  poseBindings?: ReadonlyArray<ArmdPoseBinding> | Record<string, ArmdPoseBinding> | null
 ): DeployProfileV1 {
   const robot: RobotId = customAsset?.robot ?? ('robot' in levelOrTemplate ? levelOrTemplate.robot : 'b601dm');
 
@@ -222,6 +229,7 @@ export function buildDeployProfileJson(
     customAsset?.targetLabel?.trim() ||
     undefined;
 
+  const normalizedBindings = normalizePoseBindingsMap(poseBindings);
   const profile: DeployProfileV1 = {
     format: 'rebot-deploy-profile/v1',
     profile_id: `job_${levelOrTemplate.id}_${Date.now()}`,
@@ -230,6 +238,7 @@ export function buildDeployProfileJson(
     tool_id: config.toolId,
     created_at: new Date().toISOString(),
     poses,
+    ...(Object.keys(normalizedBindings).length > 0 ? { pose_bindings: normalizedBindings } : {}),
     keepout_boxes: keepoutBoxes,
     motion: {
       speed_scale: safeSpeedScale,
@@ -302,7 +311,233 @@ function pyStr(s: string): string {
   return JSON.stringify(String(s));
 }
 
-const SANDBOX_RUNTIME_HELPERS_PY = `def run_step(arm: Arm, label: str, fn):
+function normalizePoseBindingsMap(
+  poseBindings?: ReadonlyArray<ArmdPoseBinding> | Record<string, ArmdPoseBinding> | null
+): Record<string, ArmdPoseBinding> {
+  const out: Record<string, ArmdPoseBinding> = {};
+  if (!poseBindings) return out;
+  const items = Array.isArray(poseBindings) ? poseBindings : Object.values(poseBindings);
+  for (const item of items) {
+    if (!item || typeof item.name !== 'string' || !item.name.trim()) continue;
+    const rawName = item.name.trim();
+    const rawRole = typeof item.role === 'string' ? item.role.trim() : '';
+    const canonicalName = Object.prototype.hasOwnProperty.call(CANONICAL_POSE_ROLE_MAP, rawName)
+      ? resolveCanonicalPoseName(rawName)
+      : rawRole && Object.prototype.hasOwnProperty.call(CANONICAL_POSE_ROLE_MAP, rawRole)
+        ? resolveCanonicalPoseName(rawRole)
+        : rawName;
+    out[canonicalName] = {
+      name: canonicalName,
+      ...(item.role ? { role: item.role } : {}),
+      pose_id: String(item.pose_id ?? '').trim(),
+      content_sha256: String(item.content_sha256 ?? '').trim(),
+      ...(Array.isArray(item.joint_names) ? { joint_names: item.joint_names.map(String) } : {}),
+    };
+  }
+  return out;
+}
+
+function buildRequiredPosesList(
+  requiredPoseNames: string[],
+  poseBindings?: ReadonlyArray<ArmdPoseBinding> | Record<string, ArmdPoseBinding> | null
+): Array<{
+  name: string;
+  pose_id: string | null;
+  content_sha256: string | null;
+  joint_names: string[] | null;
+}> {
+  const bindingsMap = normalizePoseBindingsMap(poseBindings);
+  const orderedNames: string[] = [];
+  for (const rawName of requiredPoseNames) {
+    const clean = rawName.trim();
+    if (clean && !orderedNames.includes(clean)) orderedNames.push(clean);
+  }
+
+  return orderedNames.map((name) => {
+    const bound = bindingsMap[name];
+    return {
+      name,
+      pose_id: bound?.pose_id || null,
+      content_sha256: bound?.content_sha256 || null,
+      joint_names: bound?.joint_names ? [...bound.joint_names] : null,
+    };
+  });
+}
+
+function renderRequiredPosesPy(
+  entries: Array<{
+    name: string;
+    pose_id: string | null;
+    content_sha256: string | null;
+    joint_names: string[] | null;
+  }>
+): string {
+  const lines = entries.map((e) => {
+    const pid = e.pose_id ? pyStr(e.pose_id) : 'None';
+    const sha = e.content_sha256 ? pyStr(e.content_sha256) : 'None';
+    const jn = e.joint_names ? `[${e.joint_names.map((j) => pyStr(j)).join(', ')}]` : 'None';
+    return `    {"name": ${pyStr(e.name)}, "pose_id": ${pid}, "content_sha256": ${sha}, "joint_names": ${jn}},`;
+  });
+  return `REQUIRED_POSES = [\n${lines.join('\n')}\n]`;
+}
+
+const SANDBOX_RUNTIME_HELPERS_PY = `def _resolve_armd_base_url() -> str:
+    raw = (os.environ.get("REBOT_HOST") or "127.0.0.1").strip()
+    if not raw:
+        raw = "127.0.0.1"
+    if "://" in raw:
+        return raw.rstrip("/")
+    if raw.startswith("["):
+        if "]:" in raw:
+            return f"http://{raw}"
+        return f"http://{raw.split(']', 1)[0]}]:8765"
+    if raw.count(":") == 1:
+        return f"http://{raw}"
+    if ":" in raw:
+        return f"http://[{raw}]:8765"
+    return f"http://{raw}:8765"
+
+
+def _get_preflight_auth_headers(base_url: str) -> Dict[str, str]:
+    headers: Dict[str, str] = {"Accept": "application/json"}
+    env_token = (os.environ.get("REBOT_OPERATOR_TOKEN") or "").strip()
+    if not env_token:
+        return headers
+    parsed = urllib.parse.urlparse(base_url)
+    host = (parsed.hostname or "").lower()
+    is_loopback = host in ("127.0.0.1", "localhost", "::1")
+    allow_insecure = os.environ.get("REBOT_ALLOW_INSECURE_OPERATOR_AUTH", "") == "1"
+    if parsed.scheme != "https" and not is_loopback and not allow_insecure:
+        raise RuntimeError(
+            "INSECURE_TRANSPORT: Refusing to send REBOT_OPERATOR_TOKEN over plain http:// "
+            "to non-loopback host without REBOT_ALLOW_INSECURE_OPERATOR_AUTH=1"
+        )
+    headers["Authorization"] = f"Bearer {env_token}"
+    return headers
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise RuntimeError(
+            f"REDIRECT_BLOCKED: Refusing HTTP {code} redirect while reading {req.full_url}"
+        )
+
+
+def _fetch_poses_payload(base_url: str, headers: Dict[str, str]) -> Dict[str, Any]:
+    req = urllib.request.Request(f"{base_url}/api/v1/poses", headers=headers, method="GET")
+    opener = urllib.request.build_opener(_NoRedirectHandler())
+    try:
+        with opener.open(req, timeout=5.0) as resp:
+            if resp.status >= 400:
+                raise RuntimeError(f"HTTP {resp.status} reading {base_url}/api/v1/poses")
+            data = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as err:
+        raise RuntimeError(f"HTTP {err.code} reading {base_url}/api/v1/poses: {err.reason}") from err
+    except (urllib.error.URLError, OSError) as err:
+        raise RuntimeError(f"Failed to read {base_url}/api/v1/poses: {err}") from err
+    if not isinstance(data, dict) or not isinstance(data.get("poses"), list):
+        raise RuntimeError("Invalid /api/v1/poses response: expected JSON object with 'poses' list")
+    return data
+
+
+def _is_hex_sha256(value: Any) -> bool:
+    if not isinstance(value, str) or len(value) != 64:
+        return False
+    for ch in value:
+        if ch not in "0123456789abcdefABCDEF":
+            return False
+    return True
+
+
+def verify_poses_preflight(
+    required_poses: List[Dict[str, Any]],
+    expected_snapshot: Optional[Dict[str, Dict[str, Any]]] = None,
+    base_url: Optional[str] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Read-only GET /api/v1/poses check verifying pose_id, content_sha256, joint_names, and not stale."""
+    resolved_base = base_url if base_url else _resolve_armd_base_url()
+    headers = _get_preflight_auth_headers(resolved_base)
+    data = _fetch_poses_payload(resolved_base, headers)
+    top_joint_names = data.get("joint_names")
+    by_name: Dict[str, Dict[str, Any]] = {}
+    for entry in data.get("poses", []):
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+            by_name[entry["name"]] = entry
+
+    verified: Dict[str, Dict[str, Any]] = {}
+    for req in required_poses:
+        name = str(req["name"])
+        exp_id = req.get("pose_id")
+        if not isinstance(exp_id, str) or not exp_id.strip():
+            raise RuntimeError(f"POSE_BINDING_MISSING: Pose '{name}' missing expected pose_id binding")
+        exp_sha = req.get("content_sha256")
+        if not _is_hex_sha256(exp_sha):
+            raise RuntimeError(
+                f"POSE_BINDING_MISSING: Pose '{name}' missing expected 64-char content_sha256 binding"
+            )
+        exp_joints = req.get("joint_names")
+        if (
+            not isinstance(exp_joints, list)
+            or len(exp_joints) == 0
+            or not all(isinstance(j, str) and j for j in exp_joints)
+        ):
+            raise RuntimeError(f"POSE_BINDING_MISSING: Pose '{name}' missing expected joint_names binding")
+
+        if name not in by_name:
+            raise RuntimeError(f"POSE_NOT_FOUND: Required pose '{name}' not found in /api/v1/poses")
+        actual = by_name[name]
+        stale_val = actual.get("stale")
+        if stale_val is not None and stale_val is not False:
+            raise RuntimeError(f"DATA_STALE: Pose '{name}' is stale ({stale_val}); re-teach before running")
+
+        actual_id = actual.get("pose_id") or actual.get("id")
+        if not isinstance(actual_id, str) or not actual_id.strip():
+            raise RuntimeError(f"POSE_ID_MISSING: Pose '{name}' missing pose_id/id")
+        if actual_id != exp_id:
+            raise RuntimeError(
+                f"POSE_ID_MISMATCH: Pose '{name}' pose_id mismatch (expected {exp_id}, got {actual_id})"
+            )
+
+        actual_sha = actual.get("content_sha256")
+        if not _is_hex_sha256(actual_sha):
+            raise RuntimeError(f"POSE_HASH_MISSING: Pose '{name}' missing valid 64-char content_sha256")
+        if actual_sha != exp_sha:
+            raise RuntimeError(
+                f"POSE_HASH_MISMATCH: Pose '{name}' content_sha256 mismatch (expected {exp_sha}, got {actual_sha})"
+            )
+
+        actual_joints = actual.get("joint_names") if actual.get("joint_names") is not None else top_joint_names
+        if (
+            not isinstance(actual_joints, list)
+            or len(actual_joints) == 0
+            or not all(isinstance(j, str) and j for j in actual_joints)
+        ):
+            raise RuntimeError(f"POSE_JOINTS_MISSING: Pose '{name}' missing valid joint_names")
+        if list(actual_joints) != list(exp_joints):
+            raise RuntimeError(
+                f"POSE_JOINTS_MISMATCH: Pose '{name}' joint_names mismatch (expected {exp_joints}, got {actual_joints})"
+            )
+
+        if expected_snapshot is not None and name in expected_snapshot:
+            prev = expected_snapshot[name]
+            if (
+                actual_id != prev["pose_id"]
+                or actual_sha != prev["content_sha256"]
+                or list(actual_joints) != list(prev["joint_names"])
+            ):
+                raise RuntimeError(
+                    f"POSE_CHANGED_BETWEEN_PHASES: Pose '{name}' changed between Phase 1 and Phase 2 preflight"
+                )
+
+        verified[name] = {
+            "pose_id": actual_id,
+            "content_sha256": actual_sha,
+            "joint_names": list(actual_joints),
+        }
+    return verified
+
+
+def run_step(arm: Arm, label: str, fn):
     """Execute a single motion/action step, retrying only this step once on COLLISION."""
     arm.feed()
     print(f"-> {label}...")
@@ -378,6 +613,7 @@ function renderSandboxPython38Script(params: {
   scene: SandboxSceneSpec;
   blocks: SandboxBlock[];
   requiredHardwareIo?: string[];
+  poseBindings?: Record<string, ArmdPoseBinding> | ReadonlyArray<ArmdPoseBinding> | null;
 }): string {
   const {
     templateId,
@@ -444,11 +680,14 @@ function renderSandboxPython38Script(params: {
   const fmtTuple = (p: [number, number, number]): string =>
     `(${p[0].toFixed(3)}, ${p[1].toFixed(3)}, ${p[2].toFixed(3)})`;
 
+  const usesVision = blocks.some((b) => b.kind === 'detect' && (b.vision ?? 'fixed') !== 'fixed');
   const stepLines: string[] = [
     `    detected = None`,
     `    is_ng = False`,
     `    placed = False`,
-    `    run_step(arm, "Move to scan pose", lambda: arm.move_to_pose("scan", speed_scale=speed_scale, tag="scan"))`,
+    ...(usesVision
+      ? [`    run_step(arm, "Move to scan pose", lambda: arm.move_to_pose(${pyStr(resolveCanonicalPoseName('scan'))}, speed_scale=speed_scale, tag="scan"))`]
+      : []),
   ];
 
   blocks.forEach((block, idx) => {
@@ -627,21 +866,22 @@ function renderSandboxPython38Script(params: {
       case 'place': {
         const target = block.target ?? 'primary';
         if (target === 'ng_bin') {
+          const ngPose = resolveCanonicalPoseName('ng_bin');
           if (hasPrimaryPlace) {
             stepLines.push(
               `    if is_ng and not placed:`,
-              `        run_step(arm, "Place NG workpiece in bin_ng", lambda: arm.place(pose="bin_ng", speed_scale=speed_scale, tag=${pyStr(`${tagPrefix} (bin_ng)`)}))`,
+              `        run_step(arm, "Place NG workpiece in ${ngPose}", lambda: arm.place(pose=${pyStr(ngPose)}, speed_scale=speed_scale, tag=${pyStr(`${tagPrefix} (${ngPose})`)}))`,
               `        placed = True`
             );
           } else {
             stepLines.push(
               `    if not placed:`,
-              `        run_step(arm, "Quarantine workpiece in bin_ng", lambda: arm.place(pose="bin_ng", speed_scale=speed_scale, tag=${pyStr(`${tagPrefix} (bin_ng)`)}))`,
+              `        run_step(arm, "Quarantine workpiece in ${ngPose}", lambda: arm.place(pose=${pyStr(ngPose)}, speed_scale=speed_scale, tag=${pyStr(`${tagPrefix} (${ngPose})`)}))`,
               `        placed = True`
             );
           }
         } else {
-          const poseName = target === 'tray' ? 'tray' : 'primary';
+          const poseName = resolveCanonicalPoseName(target);
           if (hasNgPlace) {
             stepLines.push(
               `    if not is_ng and not placed:`,
@@ -664,7 +904,7 @@ function renderSandboxPython38Script(params: {
   });
 
   stepLines.push('');
-  stepLines.push(`    run_step(arm, "Return to home pose", lambda: arm.move_to_pose("home", speed_scale=speed_scale, tag="return home"))`);
+  stepLines.push(`    run_step(arm, "Return to home pose", lambda: arm.move_to_pose(${pyStr(resolveCanonicalPoseName('home'))}, speed_scale=speed_scale, tag="return home"))`);
 
   const blocksConfigLiteral = blocks
     .map((b) => {
@@ -681,6 +921,15 @@ function renderSandboxPython38Script(params: {
     .join('\n');
 
   const safeTemplateComment = commentSafe(templateId).replace(/"""/g, '\\"\\"\\"');
+  const scriptPoseNames: string[] = usesVision ? [resolveCanonicalPoseName('scan')] : [];
+  for (const blk of blocks) {
+    if (blk.kind === 'place') {
+      scriptPoseNames.push(resolveCanonicalPoseName(blk.target ?? 'primary'));
+    }
+  }
+  scriptPoseNames.push(resolveCanonicalPoseName('home'));
+  const normalizedBindings = normalizePoseBindingsMap(params.poseBindings);
+  const requiredPoseEntries = buildRequiredPosesList(scriptPoseNames, normalizedBindings);
 
   return `#!/usr/bin/env python3
 """Auto-generated sandbox deployment script for reBot companion arm.
@@ -692,13 +941,17 @@ import json
 import os
 import sys
 import time
+from typing import Any, Dict, List, Optional
 import urllib.error
+import urllib.parse
 import urllib.request
 from rebot import ActionFailed, Arm, ArmFaultError, RebotError
 
 SCENE_ID = ${pyStr(templateId)}
 TOOL_ID = ${pyStr(toolId)}
+ROBOT = ${pyStr(robot)}
 REQUIRED_HARDWARE_IO = ${ioListLiteral}
+${renderRequiredPosesPy(requiredPoseEntries)}
 
 # Beginner-friendly configuration: edit values here before running on the real arm.
 CONFIG = {
@@ -743,30 +996,46 @@ ${stepLines.join('\n')}
 
 def main() -> int:
     print(f"=== Starting reBot Sandbox Runner [{SCENE_ID}, speed_scale={CONFIG['speed_scale']}] ===")
-    print("Connecting to arm (REBOT_HOST or 127.0.0.1)...")
+    armd_base_url = _resolve_armd_base_url()
+    try:
+        phase1_poses = verify_poses_preflight(REQUIRED_POSES, base_url=armd_base_url)
+    except Exception as exc:
+        print(f"[PREFLIGHT_PHASE1_FAILED] {exc}", file=sys.stderr)
+        return 3
 
-    with Arm(force=False) as arm:
-        safety = arm.safety()
-        hardware = safety.get("hardware", {})
-        if not hardware.get("physical_estop", True):
-            print("WARNING: Arm has no physical E-stop. Software stops only; operator must be ready to cut power.")
+    print(f"Connecting to arm ({armd_base_url})...")
+    with Arm(host=armd_base_url, enable=False, park_on_exit=False, force=False) as arm:
+        try:
+            verify_poses_preflight(REQUIRED_POSES, expected_snapshot=phase1_poses, base_url=armd_base_url)
+        except Exception as exc:
+            print(f"[PREFLIGHT_PHASE2_FAILED] {exc}", file=sys.stderr)
+            return 4
 
-        arm.home()
-        arm.guard(CONFIG["guard_timeout_s"])
+        try:
+            arm.enable()
+            safety = arm.safety()
+            hardware = safety.get("hardware", {})
+            if not hardware.get("physical_estop", True):
+                print("WARNING: Arm has no physical E-stop. Software stops only; operator must be ready to cut power.")
 
-        for cycle in range(1, CONFIG["max_cycles"] + 1):
-            print(f"\\n--- Cycle {cycle}/{CONFIG['max_cycles']} ---")
-            arm.feed()
-            try:
-                run_single_cycle(arm)
-            except ActionFailed as exc:
-                print(f"Action failed with code {exc.code}: {exc.message}")
-                return 1
-            except ArmFaultError as exc:
-                print(f"Fatal arm fault {exc.code}: {exc.message}. Please check arm cockpit.")
-                return 2
+            arm.home()
+            arm.guard(CONFIG["guard_timeout_s"])
 
-            time.sleep(0.5)
+            for cycle in range(1, CONFIG["max_cycles"] + 1):
+                print(f"\\n--- Cycle {cycle}/{CONFIG['max_cycles']} ---")
+                arm.feed()
+                try:
+                    run_single_cycle(arm)
+                except ActionFailed as exc:
+                    print(f"Action failed with code {exc.code}: {exc.message}")
+                    return 1
+                except ArmFaultError as exc:
+                    print(f"Fatal arm fault {exc.code}: {exc.message}. Please check arm cockpit.")
+                    return 2
+
+                time.sleep(0.5)
+        finally:
+            arm.park()
 
     print("\\n=== All planned sandbox cycles completed safely. Arm parked. ===")
     return 0
@@ -777,7 +1046,11 @@ if __name__ == "__main__":
 `;
 }
 
-export function generateSandboxPythonScript(templateId: string, config: JobRunConfig): string {
+export function generateSandboxPythonScript(
+  templateId: string,
+  config: JobRunConfig,
+  poseBindings?: ReadonlyArray<ArmdPoseBinding> | Record<string, ArmdPoseBinding> | null
+): string {
   const tid = isSandboxTemplateId(templateId) ? templateId : 'template_pcb';
   const scene = normalizeSandboxSceneForTemplate(
     tid,
@@ -804,6 +1077,7 @@ export function generateSandboxPythonScript(templateId: string, config: JobRunCo
     scene,
     blocks,
     requiredHardwareIo: config.requiredHardwareIo,
+    poseBindings,
   });
 }
 
@@ -826,6 +1100,7 @@ export function buildPython38MainPy(profile: DeployProfileV1): string {
       cycles: Math.max(1, Math.round(finiteOr(profile.program.cycles, 10))),
       scene: normalizeSandboxSceneForTemplate(sceneId, profile.program.sandbox_scene),
       blocks: profile.program.sandbox_blocks.map((b) => ({ ...b })),
+      poseBindings: profile.pose_bindings,
     });
   }
 
@@ -1111,6 +1386,13 @@ ${skipStation ? `    # Station bypassed (stationMode='skip_station')` : `    run
     run_step(arm, "Retract to home", lambda: arm.move_to_pose("home", speed_scale=speed_scale))`;
   }
 
+  const normalizedBindings = normalizePoseBindingsMap(profile.pose_bindings);
+  const defaultNonSandboxPoses = [
+    resolveCanonicalPoseName('scan'),
+    resolveCanonicalPoseName('home'),
+  ];
+  const requiredPoseEntries = buildRequiredPosesList(defaultNonSandboxPoses, normalizedBindings);
+
   return `#!/usr/bin/env python3
 """Auto-generated deployment script for reBot companion arm.
 Generated by reBot Cyclops. Compatible with Python 3.8+ stdlib and rebot SDK only.
@@ -1121,12 +1403,17 @@ import json
 import os
 import sys
 import time
+from typing import Any, Dict, List, Optional
 import urllib.error
+import urllib.parse
 import urllib.request
 from rebot import ActionFailed, Arm, ArmFaultError, RebotError
 
 SCENE_ID = ${pyStr(sceneId)}
 TOOL_ID = ${pyStr(toolId)}
+ROBOT = ${pyStr(profile.robot)}
+REQUIRED_HARDWARE_IO = []
+${renderRequiredPosesPy(requiredPoseEntries)}
 
 CONFIG = {
     "speed_scale": ${speedScale.toFixed(2)},
@@ -1167,30 +1454,46 @@ ${cycleBody}
 
 def main() -> int:
     print(f"=== Starting reBot Companion Runner [speed_scale={CONFIG['speed_scale']}] ===")
-    print("Connecting to arm (REBOT_HOST or 127.0.0.1)...")
+    armd_base_url = _resolve_armd_base_url()
+    try:
+        phase1_poses = verify_poses_preflight(REQUIRED_POSES, base_url=armd_base_url)
+    except Exception as exc:
+        print(f"[PREFLIGHT_PHASE1_FAILED] {exc}", file=sys.stderr)
+        return 3
 
-    with Arm(force=False) as arm:
-        safety = arm.safety()
-        hardware = safety.get("hardware", {})
-        if not hardware.get("physical_estop", True):
-            print("WARNING: Arm has no physical E-stop. Software stops only; operator must be ready to cut power.")
+    print(f"Connecting to arm ({armd_base_url})...")
+    with Arm(host=armd_base_url, enable=False, park_on_exit=False, force=False) as arm:
+        try:
+            verify_poses_preflight(REQUIRED_POSES, expected_snapshot=phase1_poses, base_url=armd_base_url)
+        except Exception as exc:
+            print(f"[PREFLIGHT_PHASE2_FAILED] {exc}", file=sys.stderr)
+            return 4
 
-        arm.home()
-        arm.guard(CONFIG["guard_timeout_s"])
+        try:
+            arm.enable()
+            safety = arm.safety()
+            hardware = safety.get("hardware", {})
+            if not hardware.get("physical_estop", True):
+                print("WARNING: Arm has no physical E-stop. Software stops only; operator must be ready to cut power.")
 
-        for cycle in range(1, CONFIG["max_cycles"] + 1):
-            print(f"\\n--- Cycle {cycle}/{CONFIG['max_cycles']} ---")
-            arm.feed()
-            try:
-                run_single_cycle(arm)
-            except ActionFailed as exc:
-                print(f"Action failed with code {exc.code}: {exc.message}")
-                return 1
-            except ArmFaultError as exc:
-                print(f"Fatal arm fault {exc.code}: {exc.message}. Please check arm cockpit.")
-                return 2
+            arm.home()
+            arm.guard(CONFIG["guard_timeout_s"])
 
-            time.sleep(0.5)
+            for cycle in range(1, CONFIG["max_cycles"] + 1):
+                print(f"\\n--- Cycle {cycle}/{CONFIG['max_cycles']} ---")
+                arm.feed()
+                try:
+                    run_single_cycle(arm)
+                except ActionFailed as exc:
+                    print(f"Action failed with code {exc.code}: {exc.message}")
+                    return 1
+                except ArmFaultError as exc:
+                    print(f"Fatal arm fault {exc.code}: {exc.message}. Please check arm cockpit.")
+                    return 2
+
+                time.sleep(0.5)
+        finally:
+            arm.park()
 
     print("\\n=== All planned cycles completed safely. Arm parked. ===")
     return 0

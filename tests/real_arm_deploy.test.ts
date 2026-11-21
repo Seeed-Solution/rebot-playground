@@ -2,7 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ArmdLiveAdapter } from '../src/adapters/ArmdLiveAdapter.ts';
+import {
+  ArmdLiveAdapter,
+  CANONICAL_POSE_ROLE_MAP,
+  resolveCanonicalPoseName,
+  type ArmdPoseBinding,
+} from '../src/adapters/ArmdLiveAdapter.ts';
 import type {
   ArmdDetectionResult,
   ArmdProbeResult,
@@ -887,6 +892,12 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
       let syncedKeepouts: any[] = [];
       let syncedCollisionGuard: unknown = null;
       let capturedRunOpts: any = null;
+      const mockPoses = [
+        { name: 'pick_target', pose_id: '01JPICK0000000000000000001', content_sha256: '1'.repeat(64), joint_names: ['j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper'], stale: null },
+        { name: 'scan', pose_id: '01JSCAN0000000000000000002', content_sha256: '2'.repeat(64), joint_names: ['j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper'], stale: null },
+        { name: 'primary', pose_id: '01JPRIM0000000000000000003', content_sha256: '3'.repeat(64), joint_names: ['j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper'], stale: null },
+        { name: 'home', pose_id: '01JHOME0000000000000000004', content_sha256: '4'.repeat(64), joint_names: ['j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper'], stale: null },
+      ];
       const fakeAdapter = {
         configureEndpoint: () => {},
         getApiBaseUrl: () => 'http://192.168.42.1:8765',
@@ -897,10 +908,15 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
           dof: 7,
           capabilities: { poses: true, place: true, grasp: true, keepout: true },
           safety: { physical_estop: true },
-          poses: [{ name: 'pick_target' }, { name: 'scan' }, { name: 'primary' }],
+          poses: mockPoses,
           keepoutCount: syncedKeepouts.length,
           observation: { safety_state: 'idle' },
         }),
+        savePose: async (name: string) => {
+          const found = mockPoses.find((p) => p.name === name)!;
+          return { pose_id: found.pose_id, content_sha256: found.content_sha256, name };
+        },
+        listPoses: async () => mockPoses,
         setKeepout: async (boxes: any[]) => {
           syncedKeepouts = boxes;
           return { ok: true };
@@ -975,6 +991,15 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
       const syncedDivider = syncedKeepouts.find((k) => k.name === 'divider_wall')!;
       expect(syncedDivider.max_m[2]).toBeCloseTo(0.055, 6);
       expect(syncedCollisionGuard).toBe(Boolean(tpl.initialConfig.collisionGuard));
+
+      // Step 3: verify scan, primary, home poses before Step 4 run
+      wizModal.querySelector('[data-testid="wizard-step-3"]')!.click();
+      wizModal.querySelector('[data-testid="wizard-pose-save-scan"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      wizModal.querySelector('[data-testid="wizard-pose-save-primary"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      wizModal.querySelector('[data-testid="wizard-pose-save-home"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
 
       wizModal.querySelector('[data-testid="wizard-step-4"]')!.click();
       const runBtnReady = wizModal.querySelector('[data-testid="wizard-run-first-btn"]')!;
@@ -1209,6 +1234,13 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
             ok: false,
             status: 404,
             json: async () => ({ error: "Scene pack 'missing_scene' not found" }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ epoch_id: 1, t: 0, safety_state: 'idle', q: [0, 0, 0, 0, 0, 0, 0] }),
           } as Response;
         }
         return { ok: true, status: 200, json: async () => ({}) } as Response;
@@ -1706,7 +1738,8 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
           onExportZip: () => {},
         });
         expect(body.querySelector('[data-testid="wizard-check-workspace_stale"]')).toBeNull();
-        expect((body.querySelector('[data-testid="wizard-cli-export-btn"]') as TestDomNode).disabled).toBe(false);
+        // Blocker 2: both export buttons are disabled until required workflow poses are verified
+        expect((body.querySelector('[data-testid="wizard-cli-export-btn"]') as TestDomNode).disabled).toBe(true);
 
         rev = 2;
         revCb?.();
@@ -2044,6 +2077,12 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
       let capturedSignal: AbortSignal | undefined;
       let resolveRun!: (r: any) => void;
 
+      const mockPoses2 = [
+        { name: 'pick_target', pose_id: '01JPICK0000000000000000001', content_sha256: '1'.repeat(64), joint_names: ['j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper'], stale: null },
+        { name: 'scan', pose_id: '01JSCAN0000000000000000002', content_sha256: '2'.repeat(64), joint_names: ['j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper'], stale: null },
+        { name: 'primary', pose_id: '01JPRIM0000000000000000003', content_sha256: '3'.repeat(64), joint_names: ['j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper'], stale: null },
+        { name: 'home', pose_id: '01JHOME0000000000000000004', content_sha256: '4'.repeat(64), joint_names: ['j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper'], stale: null },
+      ];
       const adapter = {
         configureEndpoint: (url: string) => {
           currentEndpoint = url.endsWith('/') ? url : `${url}/`;
@@ -2056,10 +2095,15 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
           dof: 7,
           capabilities: { poses: true, place: true, grasp: true, keepout: true },
           safety: { physical_estop: true },
-          poses: [{ name: 'pick_target' }, { name: 'scan' }, { name: 'primary' }],
+          poses: mockPoses2,
           keepoutCount: 0,
           observation: { safety_state: 'idle' },
         }),
+        savePose: async (name: string) => {
+          const found = mockPoses2.find((p) => p.name === name)!;
+          return { pose_id: found.pose_id, content_sha256: found.content_sha256, name };
+        },
+        listPoses: async () => mockPoses2,
         setKeepout: async () => ({ ok: true }),
         setCollisionGuard: async () => ({ ok: true }),
         runSandboxBlocksLive: (_b: any, _c: any, opts: any) => {
@@ -2116,6 +2160,13 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
       await new Promise((r) => setTimeout(r, 15));
       modal.querySelector('[data-testid="wizard-step-2"]')!.click();
       modal.querySelector('[data-testid="wizard-sync-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      modal.querySelector('[data-testid="wizard-step-3"]')!.click();
+      modal.querySelector('[data-testid="wizard-pose-save-pick_target"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      modal.querySelector('[data-testid="wizard-pose-save-primary"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      modal.querySelector('[data-testid="wizard-pose-save-home"]')!.click();
       await new Promise((r) => setTimeout(r, 15));
       modal.querySelector('[data-testid="wizard-step-4"]')!.click();
       const ack = modal.querySelector('[data-testid="wizard-safety-ack"]')!;
@@ -2320,7 +2371,14 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
           if (u.includes('/api/v1/workspace/keepout')) {
             return { ok: true, status: 200, json: async () => ({ boxes: [], revision: 1 }) } as Response;
           }
-          return { ok: true, status: 200, json: async () => ({}) } as Response;
+          if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ epoch_id: 1, t: 0, safety_state: 'idle', q: [0, 0, 0, 0, 0, 0, 0] }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({}) } as Response;
         }) as typeof fetch;
 
         const adapter = new ArmdLiveAdapter();
@@ -2456,7 +2514,14 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
           if (u.includes('/api/v1/workspace/keepout')) {
             return { ok: true, status: 200, json: async () => ({ boxes: [], revision: 1 }) } as Response;
           }
-          return { ok: true, status: 200, json: async () => ({}) } as Response;
+          if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ epoch_id: 1, t: 0, safety_state: 'idle', q: [0, 0, 0, 0, 0, 0, 0] }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({}) } as Response;
         }) as typeof fetch;
 
         const adapter = new ArmdLiveAdapter();
@@ -2573,7 +2638,14 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
           if (u.includes('/api/v1/workspace/keepout')) {
             return { ok: true, status: 200, json: async () => ({ boxes: [], revision: 1 }) } as Response;
           }
-          return { ok: true, status: 200, json: async () => ({}) } as Response;
+          if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ epoch_id: 1, t: 0, safety_state: 'idle', q: [0, 0, 0, 0, 0, 0, 0] }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({}) } as Response;
         }) as typeof fetch;
 
         const adapter = new ArmdLiveAdapter();
@@ -2639,7 +2711,14 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
           if (u.includes('/api/v1/workspace/keepout')) {
             return { ok: true, status: 200, json: async () => ({ boxes: [], revision: 1 }) } as Response;
           }
-          return { ok: true, status: 200, json: async () => ({}) } as Response;
+          if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ epoch_id: 1, t: 0, safety_state: 'idle', q: [0, 0, 0, 0, 0, 0, 0] }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({}) } as Response;
         }) as typeof fetch;
 
         const adapter = new ArmdLiveAdapter();
@@ -3150,7 +3229,14 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
           if (u.includes('/api/v1/workspace/keepout')) {
             return { ok: true, status: 200, json: async () => ({ boxes: [], revision: 1 }) } as Response;
           }
-          return { ok: true, status: 200, json: async () => ({}) } as Response;
+          if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ epoch_id: 1, t: 0, safety_state: 'idle', q: [0, 0, 0, 0, 0, 0, 0] }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({}) } as Response;
         }) as typeof fetch;
 
         const realAdapter = new ArmdLiveAdapter();
@@ -3253,7 +3339,14 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
           if (u.includes('/api/v1/workspace/keepout')) {
             return { ok: true, status: 200, json: async () => ({ boxes: [], revision: 1 }) } as Response;
           }
-          return { ok: true, status: 200, json: async () => ({}) } as Response;
+          if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ epoch_id: 1, t: 0, safety_state: 'idle', q: [0, 0, 0, 0, 0, 0, 0] }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({}) } as Response;
         }) as typeof fetch;
 
         const adapter = new ArmdLiveAdapter();
@@ -3640,7 +3733,14 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
           if (u.includes('/api/v1/workspace/keepout')) {
             return { ok: true, status: 200, json: async () => ({ boxes: [], revision: 1 }) } as Response;
           }
-          return { ok: true, status: 200, json: async () => ({}) } as Response;
+          if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ epoch_id: 1, t: 0, safety_state: 'idle', q: [0, 0, 0, 0, 0, 0, 0] }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({}) } as Response;
         }) as typeof fetch;
 
         const adapter = new ArmdLiveAdapter();
@@ -3749,7 +3849,14 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
             activateUrls.push(u);
             return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
           }
-          return { ok: true, status: 200, json: async () => ({}) } as Response;
+          if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ epoch_id: 1, t: 0, safety_state: 'idle', q: [0, 0, 0, 0, 0, 0, 0] }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({}) } as Response;
         }) as typeof fetch;
 
         const raceAdapter = new ArmdLiveAdapter();
@@ -3773,7 +3880,14 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
           if (u.includes('api/v1/safety/describe')) {
             return { ok: true, status: 200, json: async () => ({ device: { follower: 'sim', dof: 7 } }) } as Response;
           }
-          return { ok: true, status: 200, json: async () => ({}) } as Response;
+          if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ epoch_id: 1, t: 0, safety_state: 'idle', q: [0, 0, 0, 0, 0, 0, 0] }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({}) } as Response;
         }) as typeof fetch;
         await raceAdapter.probeDevice();
         expect(raceAdapter.getFollower()).toBe('sim');
@@ -3787,7 +3901,14 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
           if (u.includes('api/v1/sandbox/activate')) {
             activateUrls.push(u);
           }
-          return { ok: true, status: 200, json: async () => ({}) } as Response;
+          if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ epoch_id: 1, t: 0, safety_state: 'idle', q: [0, 0, 0, 0, 0, 0, 0] }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({}) } as Response;
         }) as typeof fetch;
         await raceAdapter.probeDevice();
         expect(raceAdapter.getFollower()).toBeNull();
@@ -3885,7 +4006,14 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
           if (u.includes('api/v1/observation')) {
             return { ok: true, status: 200, json: async () => ({ epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }) } as Response;
           }
-          return { ok: true, status: 200, json: async () => ({}) } as Response;
+          if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ epoch_id: 1, t: 0, safety_state: 'idle', q: [0, 0, 0, 0, 0, 0, 0] }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({}) } as Response;
         }) as typeof fetch;
 
         const realAdapter = new ArmdLiveAdapter();
@@ -4006,7 +4134,14 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
               json: async () => ({ mode: 'none', active_scene: 'template_coffee' }),
             } as Response;
           }
-          return { ok: true, status: 200, json: async () => ({}) } as Response;
+          if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ epoch_id: 1, t: 0, safety_state: 'idle', q: [0, 0, 0, 0, 0, 0, 0] }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({}) } as Response;
         }) as typeof fetch;
 
         const missingToolAdapter = new ArmdLiveAdapter();
@@ -4039,7 +4174,14 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
               resolveSlowState = r;
             });
           }
-          return { ok: true, status: 200, json: async () => ({}) } as Response;
+          if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ epoch_id: 1, t: 0, safety_state: 'idle', q: [0, 0, 0, 0, 0, 0, 0] }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({}) } as Response;
         }) as typeof fetch;
 
         const switchSyncAdapter = new ArmdLiveAdapter();
@@ -4089,7 +4231,14 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
               resolveSlowKeepoutGet = r;
             });
           }
-          return { ok: true, status: 200, json: async () => ({}) } as Response;
+          if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ epoch_id: 1, t: 0, safety_state: 'idle', q: [0, 0, 0, 0, 0, 0, 0] }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({}) } as Response;
         }) as typeof fetch;
 
         const revRaceAdapter = new ArmdLiveAdapter();
@@ -4147,7 +4296,7 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
       const adapter = new ArmdLiveAdapter();
       expect(adapter.getApiBaseUrl()).toBe('http://127.0.0.1:8765');
       expect(adapter.resolveApiUrl('api/v1/observation')).toBe('http://127.0.0.1:8765/api/v1/observation');
-      expect(adapter.resolveWsUrl()).toBe('ws://127.0.0.1:8765/api/v1/ws?obs_hz=10');
+      expect(adapter.resolveWsUrl()).toBe('ws://127.0.0.1:8765/api/v1/ws?obs_hz=10&auth=explicit');
 
       const req = deriveRealArmRequirements({
         templateId: 'template_coffee',
@@ -4192,14 +4341,14 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
       expect(adapter.resolveApiUrl('api/v1/safety/describe')).toBe(
         'http://192.168.42.1:8080/armd-proxy/api/v1/safety/describe'
       );
-      expect(adapter.resolveWsUrl()).toBe('ws://192.168.42.1:8080/api/v1/ws?obs_hz=10');
+      expect(adapter.resolveWsUrl()).toBe('ws://192.168.42.1:8080/armd-proxy/api/v1/ws?obs_hz=10&auth=explicit');
       expect(new URL(adapter.resolveApiUrl('api/v1/safety/describe')).port).toBe(
         new URL(adapter.resolveWsUrl()).port
       );
 
       adapter.configureEndpoint('https://armd.local:8443/edge');
       expect(adapter.resolveApiUrl('api/v1/observation')).toBe('https://armd.local:8443/edge/api/v1/observation');
-      expect(adapter.resolveWsUrl()).toBe('wss://armd.local:8443/api/v1/ws?obs_hz=10');
+      expect(adapter.resolveWsUrl()).toBe('wss://armd.local:8443/edge/api/v1/ws?obs_hz=10&auth=explicit');
 
       await withTestDom(async ({ body }) => {
         const wiz = openRealArmWizardModal({
@@ -4215,6 +4364,1354 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
         expect(wizInput.value).toBe('http://192.168.42.1:8080/custom-armd');
         wiz.close();
       });
+    });
+  });
+
+  describe('P0-3 (Contract A.2 + A.4): Bearer Session Isolation, auth_ack, content_sha256 Pose Binding & Two-Phase Preflight', () => {
+    it('sends set_cookie: false on unlock, Bearer on authenticated HTTP calls & lock, and isolates endpoint switching', async () => {
+      const origFetch = globalThis.fetch;
+      const origWs = (globalThis as any).WebSocket;
+      const calls: Array<{ url: string; method: string; authHeader: string | null; body?: any }> = [];
+
+      (globalThis as any).WebSocket = undefined;
+      globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(url);
+        const method = init?.method || 'GET';
+        const hdrs = (init?.headers ?? {}) as Record<string, string>;
+        const authHeader = hdrs.Authorization ?? hdrs.authorization ?? null;
+        let parsedBody: any = undefined;
+        if (typeof init?.body === 'string') {
+          try {
+            parsedBody = JSON.parse(init.body);
+          } catch {
+            parsedBody = init.body;
+          }
+        }
+        calls.push({ url: u, method, authHeader, body: parsedBody });
+
+        if (u.endsWith('/api/v1/auth/unlock')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              role: 'operator',
+              token: u.includes('192.168.42.10') ? 'tok_ep1_secret' : 'tok_ep2_secret',
+              expires_in_s: 1800,
+            }),
+          } as Response;
+        }
+        if (u.endsWith('/api/v1/auth/lock')) {
+          return { ok: true, status: 200, json: async () => ({ role: 'program' }) } as Response;
+        }
+        if (u.includes('/api/v1/poses')) {
+          return { ok: true, status: 200, json: async () => ({ poses: [], revision: 1 }) } as Response;
+        }
+        if (u.includes('/api/v1/detection/trigger')) {
+          return { ok: true, status: 200, json: async () => ({ detections: [] }) } as Response;
+        }
+        if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ epoch_id: 1, t: 0, safety_state: 'idle', q: [0, 0, 0, 0, 0, 0, 0] }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({}) } as Response;
+      }) as typeof fetch;
+
+      try {
+        const adapter = new ArmdLiveAdapter();
+        adapter.configureEndpoint('http://192.168.42.10:8765');
+        const genBefore = adapter.getSocketGeneration();
+
+        const unlockRes = await adapter.unlockOperator('123456');
+        expect(unlockRes.ok).toBe(true);
+        expect(unlockRes.role).toBe('operator');
+        expect(adapter.getOperatorToken()).toBe('tok_ep1_secret');
+
+        const unlockCall = calls.find((c) => c.url.endsWith('/api/v1/auth/unlock'));
+        expect(unlockCall?.method).toBe('POST');
+        expect(unlockCall?.body).toEqual({ pin: '123456', set_cookie: false });
+
+        await adapter.listPoses();
+        await adapter.triggerDetection({ minScore: 0.3 });
+        const ep1AuthedCalls = calls.filter(
+          (c) => c.url.startsWith('http://192.168.42.10:8765/') && !c.url.endsWith('/auth/unlock')
+        );
+        expect(ep1AuthedCalls.length).toBeGreaterThanOrEqual(2);
+        for (const c of ep1AuthedCalls) {
+          expect(c.authHeader).toBe('Bearer tok_ep1_secret');
+        }
+
+        // Switch endpoint: immediately clears local token, bumps socketGeneration,
+        // sends POST /api/v1/auth/lock with oldToken ONLY to oldEndpoint, NEVER sends oldToken to newEndpoint
+        adapter.configureEndpoint('http://192.168.42.20:8765');
+        expect(adapter.getOperatorToken()).toBeNull();
+        expect(adapter.getAuthState().role).toBe('program');
+        expect(adapter.isWsOperatorAuthenticated()).toBe(false);
+        expect(adapter.getSocketGeneration()).toBeGreaterThan(genBefore);
+
+        await new Promise((r) => setTimeout(r, 10));
+        const lockCalls = calls.filter((c) => c.url.endsWith('/api/v1/auth/lock'));
+        expect(lockCalls).toHaveLength(1);
+        expect(lockCalls[0].url).toBe('http://192.168.42.10:8765/api/v1/auth/lock');
+        expect(lockCalls[0].method).toBe('POST');
+        expect(lockCalls[0].authHeader).toBe('Bearer tok_ep1_secret');
+
+        await adapter.listPoses();
+        const ep2Calls = calls.filter((c) => c.url.startsWith('http://192.168.42.20:8765/'));
+        expect(ep2Calls.length).toBeGreaterThanOrEqual(1);
+        for (const c of ep2Calls) {
+          expect(c.authHeader).toBeNull();
+        }
+        expect(calls.some((c) => c.url.includes('192.168.42.20') && c.authHeader === 'Bearer tok_ep1_secret')).toBe(
+          false
+        );
+
+        // Explicit lockOperator on new endpoint sends Bearer token and clears local state
+        await adapter.unlockOperator('654321');
+        expect(adapter.getOperatorToken()).toBe('tok_ep2_secret');
+        await adapter.lockOperator();
+        expect(adapter.getOperatorToken()).toBeNull();
+        const ep2Lock = calls.find(
+          (c) => c.url === 'http://192.168.42.20:8765/api/v1/auth/lock'
+        );
+        expect(ep2Lock?.authHeader).toBe('Bearer tok_ep2_secret');
+
+        await adapter.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+        (globalThis as any).WebSocket = origWs;
+      }
+    });
+
+    it('rejects/ignores stale WS auth_ack (mismatched seq, socketGeneration, or non-operator role) and accepts exact match', async () => {
+      const origFetch = globalThis.fetch;
+      const origWs = (globalThis as any).WebSocket;
+      const wsInstances: any[] = [];
+
+      class ControlledWs {
+        static OPEN = 1;
+        readyState = 1;
+        onopen: (() => void) | null = null;
+        onmessage: ((e: { data: string }) => void) | null = null;
+        onerror: (() => void) | null = null;
+        onclose: (() => void) | null = null;
+        sent: any[] = [];
+        constructor(public url: string) {
+          wsInstances.push(this);
+          setTimeout(() => this.onopen?.(), 0);
+        }
+        send(raw: string) {
+          this.sent.push(JSON.parse(raw));
+        }
+        emit(obj: any) {
+          this.onmessage?.({ data: JSON.stringify(obj) });
+        }
+        close() {
+          this.readyState = 3;
+        }
+      }
+
+      (globalThis as any).WebSocket = ControlledWs;
+      globalThis.fetch = (async (url: RequestInfo | URL) => {
+        const u = String(url);
+        if (u.endsWith('/api/v1/auth/unlock')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ role: 'operator', token: 'ws_tok_1', expires_in_s: 1800 }),
+          } as Response;
+        }
+        if (u.endsWith('/api/v1/auth/lock')) {
+          return { ok: true, status: 200, json: async () => ({ role: 'program' }) } as Response;
+        }
+        if (u.includes('/api/v1/safety/describe')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ hardware: { operator_auth_enforced: true } }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ epoch_id: 1, t: 0, safety_state: 'idle', q: [0, 0, 0, 0, 0, 0, 0] }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({}) } as Response;
+      }) as typeof fetch;
+
+      try {
+        const adapter = new ArmdLiveAdapter();
+        await adapter.init('./', { apiBaseUrl: 'http://192.168.42.30:8765' });
+        await new Promise((r) => setTimeout(r, 10));
+        expect(wsInstances).toHaveLength(1);
+        const ws1 = wsInstances[0];
+        expect(ws1.url).toBe('ws://192.168.42.30:8765/api/v1/ws?obs_hz=10&auth=explicit');
+        const sockGen1 = adapter.getSocketGeneration();
+
+        // WS starts unauthenticated regardless of any upgrade cookie
+        expect(adapter.isWsOperatorAuthenticated()).toBe(false);
+
+        // 1. Mismatched seq is ignored; matching seq with role !== 'operator' rejects
+        const unlockPromise1 = adapter.unlockOperator('111111');
+        await new Promise((r) => setTimeout(r, 10));
+        const authMsg1 = ws1.sent.find((m: any) => m.type === 'auth');
+        expect(authMsg1).toBeDefined();
+        expect(authMsg1.token).toBe('ws_tok_1');
+        expect(typeof authMsg1.seq).toBe('number');
+
+        // Inject wrong seq with operator role -> must NOT authenticate
+        ws1.emit({ type: 'auth_ack', seq: authMsg1.seq + 99, role: 'operator', auth_enforced: true });
+        expect(adapter.isWsOperatorAuthenticated()).toBe(false);
+
+        // Inject matching seq with role === 'program' -> rejects and stays unauthenticated
+        ws1.emit({ type: 'auth_ack', seq: authMsg1.seq, role: 'program', auth_enforced: true });
+        await expect(unlockPromise1).rejects.toThrow(/role=program/);
+        expect(adapter.isWsOperatorAuthenticated()).toBe(false);
+
+        // 2. Stale socketGeneration (from old socket after endpoint change) is ignored
+        const authPromise2 = adapter.authenticateWs(500);
+        await new Promise((r) => setTimeout(r, 10));
+        const authMsg2 = ws1.sent.filter((m: any) => m.type === 'auth')[1];
+        adapter.configureEndpoint('http://192.168.42.31:8765');
+        expect(adapter.getSocketGeneration()).toBeGreaterThan(sockGen1);
+        // Old socket receives delayed operator ack -> must be ignored/rejected
+        ws1.emit({ type: 'auth_ack', seq: authMsg2.seq, role: 'operator', auth_enforced: true });
+        await expect(authPromise2).rejects.toThrow();
+        expect(adapter.isWsOperatorAuthenticated()).toBe(false);
+
+        // 3. Matching (endpoint, socketGeneration, seq, role='operator') succeeds
+        const unlockPromise3 = adapter.unlockOperator('222222').catch(() => null);
+        await adapter.authenticateWs(1000).catch(() => {});
+        // Re-test on fresh open WS from init on new endpoint
+        await adapter.init('./', { apiBaseUrl: 'http://192.168.42.32:8765' });
+        await unlockPromise3;
+        await new Promise((r) => setTimeout(r, 10));
+        const ws2 = wsInstances[wsInstances.length - 1];
+        const unlockPromise4 = adapter.unlockOperator('333333');
+        await new Promise((r) => setTimeout(r, 10));
+        const authMsg4 = ws2.sent.find((m: any) => m.type === 'auth');
+        expect(authMsg4).toBeDefined();
+        ws2.emit({
+          type: 'auth_ack',
+          seq: authMsg4.seq,
+          role: 'operator',
+          auth_enforced: true,
+          expires_in_s: 1800,
+        });
+        const okRes = await unlockPromise4;
+        expect(okRes.ok).toBe(true);
+        expect(adapter.isWsOperatorAuthenticated()).toBe(true);
+
+        await adapter.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+        (globalThis as any).WebSocket = origWs;
+      }
+    });
+
+    it('uses canonical role mapping, verifies Step 3 content_sha256 without overwriting/drift or unrelated poses, and requires home on both export buttons', async () => {
+      expect(CANONICAL_POSE_ROLE_MAP).toEqual({
+        home: 'home',
+        scan: 'scan',
+        pick: 'pick_target',
+        pick_target: 'pick_target',
+        place: 'primary',
+        primary: 'primary',
+        ng_bin: 'bin_ng',
+        bin_ng: 'bin_ng',
+        tray: 'tray',
+      });
+      expect(resolveCanonicalPoseName('ng_bin')).toBe('bin_ng');
+      expect(resolveCanonicalPoseName('place')).toBe('primary');
+      expect(resolveCanonicalPoseName('pick')).toBe('pick_target');
+
+      await withTestDom(async ({ body }) => {
+        const tpl = getTemplate('template_pcb')!;
+        const shaHome = '0'.repeat(64);
+        const shaScan = 'a'.repeat(64);
+        const shaPrimary = 'b'.repeat(64);
+        const shaBinNg = 'c'.repeat(64);
+        const shaUnrelated = 'd'.repeat(64);
+        const shaBad = 'f'.repeat(64);
+        let returnMismatchForScan = true;
+        let returnStaleForPrimary = false;
+        let driftScanOnReadback = false;
+        let includeVerifiedInProbe = false;
+        let currentEp = 'https://gw.local/edge/';
+        let exportedBindings: ArmdPoseBinding[] | undefined;
+        let exportCount = 0;
+        let runCount = 0;
+
+        const fakeAdapter = {
+          getApiBaseUrl: () => currentEp,
+          configureEndpoint: (u: string) => {
+            currentEp = u.endsWith('/') ? u : `${u}/`;
+          },
+          getAuthState: () => ({
+            authEnforced: true,
+            role: 'operator',
+            hasToken: true,
+            expiresInS: 1800,
+            wsAuthenticated: true,
+          }),
+          probeDevice: async () => ({
+            reachable: true,
+            apiBaseUrl: currentEp,
+            robot: 'b601dm' as const,
+            dof: 7,
+            capabilities: { poses: true, place: true, grasp: true, keepout: true },
+            safety: { physical_estop: true },
+            poses: includeVerifiedInProbe
+              ? [
+                  { name: 'home', pose_id: '01JHOME0000000000000000000', content_sha256: shaHome, joint_names: ['j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper'], stale: null },
+                  { name: 'scan', pose_id: '01JSCAN0000000000000000001', content_sha256: shaScan, joint_names: ['j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper'], stale: null },
+                  { name: 'primary', pose_id: '01JPRIM0000000000000000002', content_sha256: shaPrimary, joint_names: ['j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper'], stale: null },
+                  { name: 'bin_ng', pose_id: '01JNG000000000000000000003', content_sha256: shaBinNg, joint_names: ['j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper'], stale: null },
+                  { name: 'calib_check', pose_id: '01JCAL00000000000000000099', content_sha256: shaUnrelated, joint_names: ['j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper'], stale: null },
+                ]
+              : [
+                  // Unrelated maintenance pose present in initial probe must NEVER be bound or required (Major 11)
+                  {
+                    name: 'calib_check',
+                    pose_id: '01JCAL00000000000000000099',
+                    content_sha256: shaUnrelated,
+                    joint_names: ['j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper'],
+                    stale: null,
+                  },
+                ],
+            keepoutCount: 0,
+            observation: { safety_state: 'idle' },
+            authEnforced: true,
+          }),
+          setKeepout: async () => ({ ok: true }),
+          setCollisionGuard: async () => ({ ok: true }),
+          runSandboxBlocksLive: async () => {
+            runCount += 1;
+            return {
+              success: true,
+              code: null,
+              cycleTimeS: 1.0,
+              simTimeS: 1.0,
+              stagesCompleted: {},
+              collisionOccurred: false,
+              torqueHoldOccurred: false,
+              finalIo: {},
+            };
+          },
+          savePose: async (name: string) => {
+            if (name === 'home') return { pose_id: '01JHOME0000000000000000000', content_sha256: shaHome, name };
+            if (name === 'scan') return { pose_id: '01JSCAN0000000000000000001', content_sha256: shaScan, name };
+            if (name === 'primary') return { pose_id: '01JPRIM0000000000000000002', content_sha256: shaPrimary, name };
+            return { pose_id: '01JNG000000000000000000003', content_sha256: shaBinNg, name };
+          },
+          listPoses: async () => [
+            {
+              name: 'home',
+              pose_id: '01JHOME0000000000000000000',
+              content_sha256: shaHome,
+              joint_names: ['j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper'],
+              stale: null,
+            },
+            {
+              name: 'scan',
+              pose_id: '01JSCAN0000000000000000001',
+              content_sha256: returnMismatchForScan || driftScanOnReadback ? shaBad : shaScan,
+              joint_names: ['j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper'],
+              stale: null,
+            },
+            {
+              name: 'primary',
+              pose_id: '01JPRIM0000000000000000002',
+              content_sha256: shaPrimary,
+              joint_names: ['j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper'],
+              stale: returnStaleForPrimary ? { reason: 'joint_zero' } : null,
+            },
+            {
+              name: 'bin_ng',
+              pose_id: '01JNG000000000000000000003',
+              content_sha256: shaBinNg,
+              joint_names: ['j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper'],
+              stale: null,
+            },
+            {
+              name: 'calib_check',
+              pose_id: '01JCAL00000000000000000099',
+              content_sha256: shaUnrelated,
+              joint_names: ['j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper'],
+              stale: null,
+            },
+          ],
+          triggerDetection: async () => ({
+            ok: true,
+            detections: [{ label: 'pcb', score: 0.95, box_norm: [0.3, 0.3, 0.5, 0.5] }],
+            allLabels: ['pcb'],
+          }),
+          releaseLease: async () => {},
+          lockOperator: async () => {},
+          destroy: async () => {},
+        } as unknown as ArmdLiveAdapter;
+
+        const wizard = openRealArmWizardModal({
+          templateId: 'template_pcb',
+          config: { ...tpl.initialConfig, toolId: 'default', keepoutActive: true },
+          scene: { dividerHeightMm: 50, aoiColumnEnabled: false, shuttleMode: 'off', jitterMm: 0, ngRatePct: 0 },
+          blocks: [
+            { id: 'd1', kind: 'detect', vision: 'yolo', targetLabel: 'pcb' },
+            { id: 'p1', kind: 'pick' },
+            { id: 'pl1', kind: 'place', target: 'primary' },
+            { id: 'pl2', kind: 'place', target: 'ng_bin' },
+          ],
+          sandboxPassed: true,
+          defaultArmdUrl: 'https://gw.local/edge',
+          createAdapter: () => fakeAdapter,
+          onExportZip: (bindings) => {
+            exportCount += 1;
+            exportedBindings = bindings;
+          },
+        });
+
+        const modal = body.querySelector('[data-testid="real-arm-wizard-modal"]')!;
+        // Finding 6 (R2): CLI commands preserve full normalized endpoint URL including scheme + path
+        expect(modal.querySelector('.wizard-cli-box')?.textContent).toContain('REBOT_HOST=https://gw.local/edge');
+        // Blocker 2: Step 1 export button starts disabled when poses aren't verified
+        expect(modal.querySelector('[data-testid="wizard-cli-export-btn"]')!.disabled).toBe(true);
+
+        modal.querySelector('[data-testid="wizard-probe-btn"]')!.click();
+        await new Promise((r) => setTimeout(r, 15));
+
+        // Step 3: Save scan when readback content_sha256 mismatches -> blocks export!
+        modal.querySelector('[data-testid="wizard-step-3"]')!.click();
+        modal.querySelector('[data-testid="wizard-pose-save-scan"]')!.click();
+        await new Promise((r) => setTimeout(r, 15));
+
+        expect(modal.querySelector('[data-testid="wizard-pose-binding-error"]')?.textContent).toContain('POSE_HASH_MISMATCH');
+        expect(modal.querySelector('[data-testid="wizard-pose-scan"]')?.getAttribute('data-pose-sha256')).toBeNull();
+        modal.querySelector('[data-testid="wizard-step-4"]')!.click();
+        const exportBtnBlocked = modal.querySelector('[data-testid="wizard-export-zip-btn"]')!;
+        expect(exportBtnBlocked.disabled).toBe(true);
+        exportBtnBlocked.click();
+        expect(exportCount).toBe(0);
+
+        // Now fix scan readback, but return stale for primary -> saving scan succeeds, saving primary fails on DATA_STALE
+        returnMismatchForScan = false;
+        returnStaleForPrimary = true;
+        modal.querySelector('[data-testid="wizard-step-3"]')!.click();
+        modal.querySelector('[data-testid="wizard-pose-save-scan"]')!.click();
+        await new Promise((r) => setTimeout(r, 15));
+        expect(modal.querySelector('[data-testid="wizard-pose-scan"]')?.getAttribute('data-pose-sha256')).toBe(shaScan);
+        modal.querySelector('[data-testid="wizard-pose-save-primary"]')!.click();
+        await new Promise((r) => setTimeout(r, 15));
+        expect(modal.querySelector('[data-testid="wizard-pose-binding-error"]')?.textContent).toContain('DATA_STALE');
+        modal.querySelector('[data-testid="wizard-step-4"]')!.click();
+        expect(modal.querySelector('[data-testid="wizard-export-zip-btn"]')!.disabled).toBe(true);
+
+        // Major 4: If scan drifts in readback while saving bin_ng, surface POSE_DRIFT_DETECTED,
+        // NEVER silently replace scan's verified binding, and block BOTH export AND live first-cycle run (R2 Blocker)!
+        returnStaleForPrimary = false;
+        driftScanOnReadback = true;
+        modal.querySelector('[data-testid="wizard-step-2"]')!.click();
+        modal.querySelector('[data-testid="wizard-sync-btn"]')!.click();
+        await new Promise((r) => setTimeout(r, 15));
+        modal.querySelector('[data-testid="wizard-step-3"]')!.click();
+        modal.querySelector('[data-testid="wizard-pose-save-primary"]')!.click();
+        await new Promise((r) => setTimeout(r, 15));
+        modal.querySelector('[data-testid="wizard-pose-save-bin_ng"]')!.click();
+        await new Promise((r) => setTimeout(r, 15));
+        expect(modal.querySelector('[data-testid="wizard-pose-binding-error"]')?.textContent).toContain('POSE_DRIFT_DETECTED');
+        expect(modal.querySelector('[data-testid="wizard-pose-scan"]')?.getAttribute('data-pose-sha256')).toBe(shaScan);
+        modal.querySelector('[data-testid="wizard-step-4"]')!.click();
+        const ackInputDrift = modal.querySelector('[data-testid="wizard-safety-ack"]')!;
+        ackInputDrift.checked = true;
+        ackInputDrift.dispatchEvent({ type: 'change' });
+        const runBtnDrift = modal.querySelector('[data-testid="wizard-run-first-btn"]')!;
+        expect(runBtnDrift.disabled).toBe(true);
+        runBtnDrift.click();
+        await new Promise((r) => setTimeout(r, 10));
+        expect(runCount).toBe(0);
+        expect(modal.querySelector('[data-testid="wizard-export-zip-btn"]')!.disabled).toBe(true);
+
+        // Restore scan readback and save scan, primary, bin_ng (omitting home first -> still blocked!)
+        driftScanOnReadback = false;
+        modal.querySelector('[data-testid="wizard-step-3"]')!.click();
+        modal.querySelector('[data-testid="wizard-pose-save-scan"]')!.click();
+        await new Promise((r) => setTimeout(r, 15));
+        modal.querySelector('[data-testid="wizard-pose-save-primary"]')!.click();
+        await new Promise((r) => setTimeout(r, 15));
+        modal.querySelector('[data-testid="wizard-pose-save-bin_ng"]')!.click();
+        await new Promise((r) => setTimeout(r, 15));
+
+        expect(modal.querySelector('[data-testid="wizard-pose-binding-error"]')).toBeNull();
+        // Blocker 1 & 2: home is not yet verified, so both export buttons and live run remain disabled!
+        modal.querySelector('[data-testid="wizard-step-1"]')!.click();
+        expect(modal.querySelector('[data-testid="wizard-cli-export-btn"]')!.disabled).toBe(true);
+        modal.querySelector('[data-testid="wizard-step-4"]')!.click();
+        expect(modal.querySelector('[data-testid="wizard-export-zip-btn"]')!.disabled).toBe(true);
+        expect(modal.querySelector('[data-testid="wizard-run-first-btn"]')!.disabled).toBe(true);
+
+        // Save home too -> all 4 poses verified -> verify POSE_DRIFT_DETECTED even with all 4 poses saved still blocks run
+        modal.querySelector('[data-testid="wizard-step-3"]')!.click();
+        modal.querySelector('[data-testid="wizard-pose-save-home"]')!.click();
+        await new Promise((r) => setTimeout(r, 15));
+        driftScanOnReadback = true;
+        modal.querySelector('[data-testid="wizard-pose-save-bin_ng"]')!.click();
+        await new Promise((r) => setTimeout(r, 15));
+        expect(modal.querySelector('[data-testid="wizard-pose-binding-error"]')?.textContent).toContain('POSE_DRIFT_DETECTED');
+        modal.querySelector('[data-testid="wizard-step-4"]')!.click();
+        expect(modal.querySelector('[data-testid="wizard-run-first-btn"]')!.disabled).toBe(true);
+        modal.querySelector('[data-testid="wizard-run-first-btn"]')!.click();
+        expect(runCount).toBe(0);
+
+        // Fix drift and re-save bin_ng -> all 4 workflow poses clean and ready!
+        driftScanOnReadback = false;
+        modal.querySelector('[data-testid="wizard-step-3"]')!.click();
+        modal.querySelector('[data-testid="wizard-pose-save-bin_ng"]')!.click();
+        await new Promise((r) => setTimeout(r, 15));
+
+        expect(modal.querySelector('[data-testid="wizard-pose-binding-error"]')).toBeNull();
+        expect(modal.querySelector('[data-testid="wizard-pose-scan"]')?.getAttribute('data-pose-sha256')).toBe(shaScan);
+        expect(modal.querySelector('[data-testid="wizard-pose-bin_ng"]')?.getAttribute('data-pose-sha256')).toBe(shaBinNg);
+        expect(modal.querySelector('[data-testid="wizard-pose-home"]')?.getAttribute('data-pose-sha256')).toBe(shaHome);
+
+        modal.querySelector('[data-testid="wizard-step-1"]')!.click();
+        expect(modal.querySelector('[data-testid="wizard-cli-export-btn"]')!.disabled).toBe(false);
+
+        // R2 Minor 8: same-endpoint reprobe preserves and verifies existing pose bindings instead of clearing them
+        includeVerifiedInProbe = true;
+        modal.querySelector('[data-testid="wizard-probe-btn"]')!.click();
+        await new Promise((r) => setTimeout(r, 15));
+        expect(modal.querySelector('[data-testid="wizard-cli-export-btn"]')!.disabled).toBe(false);
+        modal.querySelector('[data-testid="wizard-step-3"]')!.click();
+        expect(modal.querySelector('[data-testid="wizard-pose-scan"]')?.getAttribute('data-pose-sha256')).toBe(shaScan);
+
+        modal.querySelector('[data-testid="wizard-step-4"]')!.click();
+        const exportBtnReady = modal.querySelector('[data-testid="wizard-export-zip-btn"]')!;
+        expect(exportBtnReady.disabled).toBe(false);
+        exportBtnReady.click();
+        expect(exportCount).toBe(1);
+        expect(exportedBindings?.map((b) => b.name).sort()).toEqual(['bin_ng', 'home', 'primary', 'scan']);
+        expect(exportedBindings?.find((b) => b.name === 'bin_ng')?.content_sha256).toBe(shaBinNg);
+
+        // Switching to a different endpoint clears verified bindings
+        modal.querySelector('[data-testid="wizard-step-1"]')!.click();
+        const urlInputDiff = modal.querySelector('[data-testid="wizard-armd-url"]') as TestDomNode;
+        urlInputDiff.value = 'http://192.168.42.99:8765';
+        urlInputDiff.dispatchEvent({ type: 'input' });
+        expect(modal.querySelector('[data-testid="wizard-cli-export-btn"]')!.disabled).toBe(true);
+
+        wizard.close();
+      });
+    });
+
+    it('executes two-phase pose preflight in BOTH renderSandboxPython38Script and buildPython38MainPy (negative Phase 2 mutation = 0 side effects; positive = enable+motion+park)', () => {
+      const tpl = getTemplate('template_coffee')!;
+      const lvl = getLevel(1)!;
+      const jointNames = ['j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper'];
+      const bindings: ArmdPoseBinding[] = [
+        { name: 'home', role: 'home', pose_id: '01JHOME0000000000000000001', content_sha256: '1'.repeat(64), joint_names: jointNames },
+        { name: 'scan', role: 'scan', pose_id: '01JSCAN0000000000000000002', content_sha256: '2'.repeat(64), joint_names: jointNames },
+        { name: 'primary', role: 'place', pose_id: '01JPRIM0000000000000000003', content_sha256: '3'.repeat(64), joint_names: jointNames },
+        // Major 11: unrelated pose in supplied bindings must NOT be added to REQUIRED_POSES
+        { name: 'calib_check', role: 'maintenance', pose_id: '01JCAL00000000000000000099', content_sha256: '4'.repeat(64), joint_names: jointNames },
+      ];
+
+      // 1. Sandbox script (renderSandboxPython38Script via generateSandboxPythonScript)
+      const sandboxPy = generateSandboxPythonScript(
+        'template_coffee',
+        {
+          ...tpl.initialConfig,
+          toolId: 'default',
+          sandboxBlocks: [
+            { id: 'd1', kind: 'detect', vision: 'yolo', targetLabel: 'cup' },
+            { id: 'p1', kind: 'pick' },
+            { id: 'pl1', kind: 'place', target: 'primary' },
+          ],
+        },
+        bindings
+      );
+
+      // 2. Non-sandbox script (buildPython38MainPy for level1_coffee)
+      const nonSandboxProfile = buildDeployProfileJson(
+        { ...lvl.initialConfig, toolId: 'wide_cup_gripper' },
+        lvl,
+        undefined,
+        undefined,
+        null,
+        [bindings[0], bindings[1], bindings[3]]
+      );
+      const nonSandboxPy = buildPython38MainPy(nonSandboxProfile);
+
+      // Blocker 1 & 2: omitting home from bindings still keeps home in REQUIRED_POSES (fails closed with None binding!)
+      const sandboxMissingHomePy = generateSandboxPythonScript(
+        'template_coffee',
+        {
+          ...tpl.initialConfig,
+          toolId: 'default',
+          sandboxBlocks: [
+            { id: 'd1', kind: 'detect', vision: 'yolo', targetLabel: 'cup' },
+            { id: 'p1', kind: 'pick' },
+            { id: 'pl1', kind: 'place', target: 'primary' },
+          ],
+        },
+        bindings.filter((b) => b.name !== 'home')
+      );
+      const nonSandboxMissingHomePy = buildPython38MainPy(
+        buildDeployProfileJson(
+          { ...lvl.initialConfig, toolId: 'wide_cup_gripper' },
+          lvl,
+          undefined,
+          undefined,
+          null,
+          [bindings[1]]
+        )
+      );
+
+      for (const src of [sandboxPy, nonSandboxPy, sandboxMissingHomePy, nonSandboxMissingHomePy]) {
+        execFileSync(
+          'python3',
+          ['-c', 'import sys, ast; ast.parse(sys.stdin.read(), feature_version=(3, 8))'],
+          { input: src, encoding: 'utf8' }
+        );
+        expect(src).toContain('with Arm(host=armd_base_url, enable=False, park_on_exit=False, force=False) as arm:');
+        // Major 11: unrelated calib_check never injected into REQUIRED_POSES
+        expect(src).not.toContain('calib_check');
+      }
+      expect(sandboxMissingHomePy).toContain('"name": "home", "pose_id": None');
+      expect(nonSandboxMissingHomePy).toContain('"name": "home", "pose_id": None');
+
+      const pyHarness = `
+import http.server, json, os, subprocess, sys, tempfile, threading
+
+scripts = json.loads(sys.stdin.read())
+joint_names = ${JSON.stringify(jointNames)}
+base_poses = [
+    {"name": "home", "id": "01JHOME0000000000000000001", "content_sha256": "${'1'.repeat(64)}", "joint_names": joint_names, "stale": None},
+    {"name": "scan", "id": "01JSCAN0000000000000000002", "content_sha256": "${'2'.repeat(64)}", "joint_names": joint_names, "stale": None},
+    {"name": "primary", "id": "01JPRIM0000000000000000003", "content_sha256": "${'3'.repeat(64)}", "joint_names": joint_names, "stale": None},
+]
+
+MOCK_REBOT = """
+import json, os
+
+def _record(event, **kw):
+    path = os.environ["MOCK_REBOT_LOG"]
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"event": event, **kw}) + "\\\\n")
+
+class RebotError(Exception):
+    def __init__(self, code="ERROR", message=""):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+class ActionFailed(RebotError):
+    pass
+
+class ArmFaultError(RebotError):
+    pass
+
+class _Result:
+    holding = True
+
+class _Det:
+    label = "cup"
+    score = 0.95
+
+class Arm:
+    def __init__(self, host=None, port=None, enable=True, park_on_exit=True, force=False, **kw):
+        _record("init", host=host, enable=enable, park_on_exit=park_on_exit, force=force)
+        self.enable_called = False
+        if enable:
+            self.enable()
+    def __enter__(self):
+        _record("lease_acquired")
+        return self
+    def __exit__(self, *exc):
+        _record("lease_released")
+    def enable(self):
+        self.enable_called = True
+        _record("enable")
+        if os.environ.get("MOCK_FAIL_ENABLE") == "1":
+            raise RebotError("ENABLE_PARTIAL_FAIL", "simulated partial enable failure")
+    def safety(self):
+        _record("safety")
+        return {"hardware": {"physical_estop": True}}
+    def home(self):
+        _record("home")
+    def guard(self, t):
+        _record("guard", t=t)
+    def feed(self):
+        pass
+    def park(self):
+        _record("park")
+    def move_to_pose(self, name, **kw):
+        _record("motion", fn="move_to_pose", name=name)
+    def move_to(self, xyz, **kw):
+        _record("motion", fn="move_to", xyz=list(xyz))
+    def place(self, **kw):
+        _record("motion", fn="place", **kw)
+    def detect(self, **kw):
+        return [_Det()]
+    def grasp(self, d, **kw):
+        _record("motion", fn="grasp")
+        return _Result()
+    def gripper_open(self, **kw):
+        _record("motion", fn="gripper_open")
+    def gripper_close(self, **kw):
+        _record("motion", fn="gripper_close")
+        return _Result()
+"""
+
+state = {"mode": "positive", "get_count": 0, "unlock_count": 0, "paths": [], "auth_headers": []}
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_POST(self):
+        if self.path.endswith("/api/v1/auth/unlock"):
+            state["unlock_count"] += 1
+        self.send_response(200)
+        self.end_headers()
+    def do_GET(self):
+        if not self.path.endswith("/api/v1/poses"):
+            self.send_response(404)
+            self.end_headers()
+            return
+        state["get_count"] += 1
+        state["paths"].append(self.path)
+        state["auth_headers"].append(self.headers.get("Authorization"))
+        poses = [dict(p) for p in base_poses]
+        if state["mode"] == "phase2_mutate" and state["get_count"] >= 2:
+            poses[1]["content_sha256"] = "${'9'.repeat(64)}"
+        body = json.dumps({"poses": poses, "revision": state["get_count"]}).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+port = srv.server_address[1]
+t = threading.Thread(target=srv.serve_forever, daemon=True)
+t.start()
+
+try:
+    with tempfile.TemporaryDirectory() as tmp:
+        pkg = os.path.join(tmp, "rebot")
+        os.makedirs(pkg)
+        with open(os.path.join(pkg, "__init__.py"), "w", encoding="utf-8") as f:
+            f.write(MOCK_REBOT)
+
+        out = {}
+        for label, src in [("sandbox", scripts["sandbox"]), ("non_sandbox", scripts["non_sandbox"])]:
+            src1 = src.replace('"max_cycles": 10,', '"max_cycles": 1,')
+            script_path = os.path.join(tmp, f"{label}.py")
+            with open(script_path, "w", encoding="utf-8") as f:
+                f.write(src1)
+
+            # A. Phase 2 mutation negative test + Major 5 (REBOT_OPERATOR_PIN must NOT trigger unlock in preflight)
+            state["mode"] = "phase2_mutate"
+            state["get_count"] = 0
+            state["unlock_count"] = 0
+            state["paths"] = []
+            state["auth_headers"] = []
+            log_neg = os.path.join(tmp, f"{label}_neg.jsonl")
+            env_neg = dict(os.environ, PYTHONPATH=tmp, REBOT_HOST=f"127.0.0.1:{port}", REBOT_OPERATOR_TOKEN="tok_py_test", REBOT_OPERATOR_PIN="9999", MOCK_REBOT_LOG=log_neg)
+            res_neg = subprocess.run([sys.executable, script_path], env=env_neg, capture_output=True, text=True, timeout=15)
+            events_neg = [json.loads(line) for line in open(log_neg, encoding="utf-8")] if os.path.exists(log_neg) else []
+            counts_neg = {}
+            for ev in events_neg:
+                counts_neg[ev["event"]] = counts_neg.get(ev["event"], 0) + 1
+            out[f"{label}_neg"] = {
+                "rc": res_neg.returncode,
+                "stderr": res_neg.stderr,
+                "get_count": state["get_count"],
+                "unlock_count": state["unlock_count"],
+                "auth_headers": list(state["auth_headers"]),
+                "counts": counts_neg,
+                "init_args": [ev for ev in events_neg if ev["event"] == "init"],
+            }
+
+            # B. Positive test with full subpath URL (Blocker 3: http://127.0.0.1:<port>/armd-sub)
+            state["mode"] = "positive"
+            state["get_count"] = 0
+            state["unlock_count"] = 0
+            state["paths"] = []
+            state["auth_headers"] = []
+            log_pos = os.path.join(tmp, f"{label}_pos.jsonl")
+            subpath_host = f"http://127.0.0.1:{port}/armd-sub"
+            env_pos = dict(os.environ, PYTHONPATH=tmp, REBOT_HOST=subpath_host, REBOT_OPERATOR_TOKEN="tok_py_test", MOCK_REBOT_LOG=log_pos)
+            res_pos = subprocess.run([sys.executable, script_path], env=env_pos, capture_output=True, text=True, timeout=15)
+            events_pos = [json.loads(line) for line in open(log_pos, encoding="utf-8")] if os.path.exists(log_pos) else []
+            counts_pos = {}
+            for ev in events_pos:
+                counts_pos[ev["event"]] = counts_pos.get(ev["event"], 0) + 1
+            out[f"{label}_pos"] = {
+                "rc": res_pos.returncode,
+                "stderr": res_pos.stderr,
+                "get_count": state["get_count"],
+                "paths": list(state["paths"]),
+                "expected_host": subpath_host,
+                "init_args": [ev for ev in events_pos if ev["event"] == "init"],
+                "counts": counts_pos,
+            }
+
+        # C. Blocker 1 + 2: Missing home binding fails closed in Phase 1 before Arm()
+        miss_path = os.path.join(tmp, "missing_home.py")
+        with open(miss_path, "w", encoding="utf-8") as f:
+            f.write(scripts["missing_home"])
+        state["mode"] = "positive"
+        state["get_count"] = 0
+        log_miss = os.path.join(tmp, "miss.jsonl")
+        env_miss = dict(os.environ, PYTHONPATH=tmp, REBOT_HOST=f"127.0.0.1:{port}", MOCK_REBOT_LOG=log_miss)
+        res_miss = subprocess.run([sys.executable, miss_path], env=env_miss, capture_output=True, text=True, timeout=15)
+        out["missing_home"] = {
+            "rc": res_miss.returncode,
+            "stderr": res_miss.stderr,
+            "arm_events": len(open(log_miss, encoding="utf-8").readlines()) if os.path.exists(log_miss) else 0,
+        }
+
+        # D. Major 6: Plain http:// non-loopback with REBOT_OPERATOR_TOKEN refuses INSECURE_TRANSPORT (0 HTTP calls)
+        state["get_count"] = 0
+        log_insec = os.path.join(tmp, "insec.jsonl")
+        env_insec = dict(os.environ, PYTHONPATH=tmp, REBOT_HOST="http://192.168.42.1:8765", REBOT_OPERATOR_TOKEN="tok_secret", MOCK_REBOT_LOG=log_insec)
+        env_insec.pop("REBOT_ALLOW_INSECURE_OPERATOR_AUTH", None)
+        res_insec = subprocess.run([sys.executable, os.path.join(tmp, "sandbox.py")], env=env_insec, capture_output=True, text=True, timeout=15)
+        out["insecure_transport"] = {
+            "rc": res_insec.returncode,
+            "stderr": res_insec.stderr,
+            "get_count": state["get_count"],
+        }
+
+        # E. Major 7: Arm.enable() failure still runs finally: arm.park()
+        log_en_fail = os.path.join(tmp, "en_fail.jsonl")
+        env_en_fail = dict(os.environ, PYTHONPATH=tmp, REBOT_HOST=f"127.0.0.1:{port}", MOCK_FAIL_ENABLE="1", MOCK_REBOT_LOG=log_en_fail)
+        res_en_fail = subprocess.run([sys.executable, os.path.join(tmp, "sandbox.py")], env=env_en_fail, capture_output=True, text=True, timeout=15)
+        events_en = [json.loads(line) for line in open(log_en_fail, encoding="utf-8")] if os.path.exists(log_en_fail) else []
+        counts_en = {}
+        for ev in events_en:
+            counts_en[ev["event"]] = counts_en.get(ev["event"], 0) + 1
+        out["enable_fail_parks"] = {
+            "rc": res_en_fail.returncode,
+            "stderr": res_en_fail.stderr,
+            "counts": counts_en,
+        }
+
+        # F. Minor 13: IPv6 _resolve_armd_base_url parity with rebot._http.host_url
+        ns = {}
+        src_lines = []
+        capturing = False
+        for ln in scripts["sandbox"].splitlines():
+            if ln.startswith("def _resolve_armd_base_url"):
+                capturing = True
+            if ln.startswith("def _get_preflight_auth_headers"):
+                break
+            if capturing:
+                src_lines.append(ln)
+        exec("import os, urllib.parse\\n" + "\\n".join(src_lines), ns)
+        resolve_fn = ns["_resolve_armd_base_url"]
+        ipv6_cases = {}
+        for raw in ["::1", "[::1]", "[::1]:9000", "http://[::1]:8765/base/"]:
+            os.environ["REBOT_HOST"] = raw
+            ipv6_cases[raw] = resolve_fn()
+        out["ipv6_cases"] = ipv6_cases
+
+        print(json.dumps(out))
+finally:
+    srv.shutdown()
+`;
+
+      const rawReport = execFileSync('python3', ['-c', pyHarness], {
+        input: JSON.stringify({
+          sandbox: sandboxPy,
+          non_sandbox: nonSandboxPy,
+          missing_home: sandboxMissingHomePy,
+        }),
+        encoding: 'utf8',
+      });
+      const report = JSON.parse(rawReport);
+
+      for (const label of ['sandbox', 'non_sandbox']) {
+        const neg = report[`${label}_neg`];
+        expect(neg.rc).not.toBe(0);
+        expect(neg.stderr).toContain('POSE_HASH_MISMATCH');
+        expect(neg.get_count).toBe(2);
+        expect(neg.unlock_count).toBe(0);
+        expect(neg.auth_headers).toEqual(['Bearer tok_py_test', 'Bearer tok_py_test']);
+        expect(neg.init_args[0]).toMatchObject({ enable: false, park_on_exit: false, force: false });
+        expect(neg.counts.lease_acquired ?? 0).toBe(1);
+        expect(neg.counts.lease_released ?? 0).toBe(1);
+        expect(neg.counts.enable ?? 0).toBe(0);
+        expect(neg.counts.home ?? 0).toBe(0);
+        expect(neg.counts.park ?? 0).toBe(0);
+        expect(neg.counts.motion ?? 0).toBe(0);
+
+        const pos = report[`${label}_pos`];
+        expect(pos.rc).toBe(0);
+        expect(pos.get_count).toBe(2);
+        expect(pos.paths).toEqual(['/armd-sub/api/v1/poses', '/armd-sub/api/v1/poses']);
+        expect(pos.init_args[0].host).toBe(pos.expected_host);
+        expect(pos.counts.lease_acquired).toBe(1);
+        expect(pos.counts.enable).toBe(1);
+        expect(pos.counts.home).toBeGreaterThanOrEqual(1);
+        expect(pos.counts.motion).toBeGreaterThan(0);
+        expect(pos.counts.park).toBe(1);
+        expect(pos.counts.lease_released).toBe(1);
+      }
+
+      expect(report.missing_home.rc).not.toBe(0);
+      expect(report.missing_home.stderr).toContain('POSE_BINDING_MISSING');
+      expect(report.missing_home.arm_events).toBe(0);
+
+      expect(report.insecure_transport.rc).not.toBe(0);
+      expect(report.insecure_transport.stderr).toContain('INSECURE_TRANSPORT');
+      expect(report.insecure_transport.get_count).toBe(0);
+
+      expect(report.enable_fail_parks.rc).not.toBe(0);
+      expect(report.enable_fail_parks.counts.enable).toBe(1);
+      expect(report.enable_fail_parks.counts.park).toBe(1);
+      expect(report.enable_fail_parks.counts.lease_released).toBe(1);
+
+      expect(report.ipv6_cases).toEqual({
+        '::1': 'http://[::1]:8765',
+        '[::1]': 'http://[::1]:8765',
+        '[::1]:9000': 'http://[::1]:9000',
+        'http://[::1]:8765/base/': 'http://[::1]:8765/base',
+      });
+    });
+
+    it('enforces credentials: omit on all fetches, rejects unlock/lock races & same-endpoint init token leaks, and requires safe-integer WS auth_ack seq', async () => {
+      const origFetch = globalThis.fetch;
+      const origWs = (globalThis as any).WebSocket;
+      const fetchLogs: Array<{ url: string; method: string; credentials: any; authHeader: string | null }> = [];
+      const wsInstances: any[] = [];
+      let delayUnlockResolve: ((res: Response) => void) | null = null;
+      let unlockSeq = 0;
+
+      class StrictSeqWs {
+        static OPEN = 1;
+        readyState = 1;
+        onopen: (() => void) | null = null;
+        onmessage: ((e: { data: string }) => void) | null = null;
+        onerror: (() => void) | null = null;
+        onclose: (() => void) | null = null;
+        sent: any[] = [];
+        constructor(public url: string) {
+          wsInstances.push(this);
+          setTimeout(() => this.onopen?.(), 0);
+        }
+        send(raw: string) {
+          this.sent.push(JSON.parse(raw));
+        }
+        emit(obj: any) {
+          this.onmessage?.({ data: JSON.stringify(obj) });
+        }
+        close() {
+          this.readyState = 3;
+        }
+      }
+
+      (globalThis as any).WebSocket = StrictSeqWs;
+      globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(url);
+        const method = init?.method || 'GET';
+        const hdrs = (init?.headers ?? {}) as Record<string, string>;
+        fetchLogs.push({
+          url: u,
+          method,
+          credentials: init?.credentials,
+          authHeader: hdrs.Authorization ?? hdrs.authorization ?? null,
+        });
+
+        if (u.endsWith('/api/v1/auth/unlock')) {
+          unlockSeq += 1;
+          const myToken = `tok_race_${unlockSeq}`;
+          if (delayUnlockResolve) {
+            return await new Promise<Response>((resolve) => {
+              delayUnlockResolve = resolve;
+            });
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ role: 'operator', token: myToken, expires_in_s: 1800 }),
+          } as Response;
+        }
+        if (u.endsWith('/api/v1/auth/lock')) {
+          return { ok: true, status: 200, json: async () => ({ role: 'program' }) } as Response;
+        }
+        if (u.includes('/api/v1/safety/describe')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ hardware: { operator_auth_enforced: true } }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/poses')) {
+          return { ok: true, status: 200, json: async () => ({ poses: [], revision: 1 }) } as Response;
+        }
+        if (u.includes('/api/v1/detection/trigger')) {
+          return { ok: true, status: 200, json: async () => ({ detections: [] }) } as Response;
+        }
+        if (u.includes('/api/v1/observation')) {
+          return { ok: true, status: 200, json: async () => ({ t: 0, safety_state: 'idle', q: [0, 0, 0, 0, 0, 0, 0] }) } as Response;
+        }
+        if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ epoch_id: 1, t: 0, safety_state: 'idle', q: [0, 0, 0, 0, 0, 0, 0] }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({}) } as Response;
+      }) as typeof fetch;
+
+      try {
+        const adapter = new ArmdLiveAdapter();
+        await adapter.init('./', { apiBaseUrl: 'http://192.168.42.50:8765' });
+        await new Promise((r) => setTimeout(r, 10));
+
+        // 1. Minor 12: non-integer seq (boolean true, string "1") in auth_ack must be ignored
+        const ws1 = wsInstances[0];
+        const authPromise = adapter.authenticateWs(400);
+        await new Promise((r) => setTimeout(r, 5));
+        const sentAuth = ws1.sent.find((m: any) => m.type === 'auth');
+        expect(typeof sentAuth.seq).toBe('number');
+        ws1.emit({ type: 'auth_ack', seq: true, role: 'operator', auth_enforced: true });
+        ws1.emit({ type: 'auth_ack', seq: String(sentAuth.seq), role: 'operator', auth_enforced: true });
+        expect(adapter.isWsOperatorAuthenticated()).toBe(false);
+        ws1.emit({ type: 'auth_ack', seq: sentAuth.seq, role: 'operator', auth_enforced: true });
+        await authPromise;
+        expect(adapter.isWsOperatorAuthenticated()).toBe(true);
+
+        // 2. Major 10: same-endpoint init() while holding a token MUST revoke the old token on that endpoint
+        const fastUnlockPromise = adapter.unlockOperator('1234');
+        await new Promise((r) => setTimeout(r, 10));
+        const fastAuthMsg = ws1.sent.filter((m: any) => m.type === 'auth').pop();
+        expect(fastAuthMsg).toBeDefined();
+        ws1.emit({ type: 'auth_ack', seq: fastAuthMsg.seq, role: 'operator', auth_enforced: true, expires_in_s: 1800 });
+        const fastUnlock = await fastUnlockPromise;
+        expect(fastUnlock.ok).toBe(true);
+        const firstTok = adapter.getOperatorToken();
+        expect(firstTok).toBeTruthy();
+
+        await adapter.init('./', { apiBaseUrl: 'http://192.168.42.50:8765' });
+        await new Promise((r) => setTimeout(r, 10));
+        expect(adapter.getOperatorToken()).toBeNull();
+        expect(
+          fetchLogs.some(
+            (c) =>
+              c.url === 'http://192.168.42.50:8765/api/v1/auth/lock' &&
+              c.authHeader === `Bearer ${firstTok}`
+          )
+        ).toBe(true);
+
+        // 3. Major 9: delayed unlockOperator raced by lockOperator() discards & revokes leaked token
+        delayUnlockResolve = () => {};
+        const racedUnlockPromise = adapter.unlockOperator('1234');
+        await new Promise((r) => setTimeout(r, 5));
+        await adapter.lockOperator();
+        delayUnlockResolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ role: 'operator', token: 'tok_raced_leak', expires_in_s: 1800 }),
+        } as Response);
+        delayUnlockResolve = null;
+        const racedRes = await racedUnlockPromise;
+        await new Promise((r) => setTimeout(r, 10));
+        expect(racedRes.ok).toBe(false);
+        expect(racedRes.code).toBe('AUTH_ABORTED');
+        expect(adapter.getOperatorToken()).toBeNull();
+        expect(
+          fetchLogs.some(
+            (c) =>
+              c.url === 'http://192.168.42.50:8765/api/v1/auth/lock' &&
+              c.authHeader === 'Bearer tok_raced_leak'
+          )
+        ).toBe(true);
+
+        // 4. Major 8: exercise remaining HTTP methods and assert credentials === 'omit' on EVERY fetch
+        await adapter.listPoses();
+        await adapter.triggerDetection({ minScore: 0.3 });
+        await adapter.loadBundle({ id: 'b', version: 1, title: 'b', initialConfig: {} } as any, undefined, { skipRemoteActivate: false }).catch(() => {});
+        await adapter.setIo('conveyor', true).catch(() => {});
+        await adapter.getSnapshot().catch(() => {});
+        await adapter.emergencyStop().catch(() => {});
+
+        expect(fetchLogs.length).toBeGreaterThanOrEqual(8);
+        for (const entry of fetchLogs) {
+          expect(entry.credentials).toBe('omit');
+        }
+
+        await adapter.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+        (globalThis as any).WebSocket = origWs;
+      }
+    });
+
+    it('blocks HTTP 302 redirects in Python preflight, omits scan on fixed-vision export, preserves /edge WS path, enforces strict joint_names/endpoint checks, and revokes tokens on replace/destroy/lock error', async () => {
+      // 1. R2 Major 5: Fixed-vision sandbox workflow omits scan from both cycle motion & REQUIRED_POSES
+      const tplCoffee = getTemplate('template_coffee')!;
+      const jointNames = ['j1', 'j2', 'j3', 'j4', 'j5', 'j6', 'gripper'];
+      const fixedPy = generateSandboxPythonScript(
+        'template_coffee',
+        {
+          ...tplCoffee.initialConfig,
+          toolId: 'default',
+          sandboxBlocks: [
+            { id: 'd_fix', kind: 'detect', vision: 'fixed' },
+            { id: 'p_fix', kind: 'pick' },
+            { id: 'pl_fix', kind: 'place', target: 'primary' },
+          ],
+        },
+        [
+          { name: 'primary', role: 'place', pose_id: '01JPRIM0000000000000000003', content_sha256: '3'.repeat(64), joint_names: jointNames },
+          { name: 'home', role: 'home', pose_id: '01JHOME0000000000000000001', content_sha256: '1'.repeat(64), joint_names: jointNames },
+        ]
+      );
+      execFileSync(
+        'python3',
+        ['-c', 'import sys, ast; ast.parse(sys.stdin.read(), feature_version=(3, 8))'],
+        { input: fixedPy, encoding: 'utf8' }
+      );
+      expect(fixedPy).not.toContain('move_to_pose("scan"');
+      expect(fixedPy).not.toContain('"name": "scan"');
+      expect(fixedPy).toContain('"name": "primary"');
+      expect(fixedPy).toContain('"name": "home"');
+
+      // 2. R2 Major 2: HTTP 302 redirect in Python preflight MUST abort (REDIRECT_BLOCKED) without sending Bearer to redirect target
+      const redirectReportRaw = execFileSync(
+        'python3',
+        [
+          '-c',
+          `
+import http.server, json, os, subprocess, sys, tempfile, threading
+script_src = sys.stdin.read()
+target_hits = []
+class TargetHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_GET(self):
+        target_hits.append({"path": self.path, "auth": self.headers.get("Authorization")})
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'{"poses":[]}')
+
+target_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), TargetHandler)
+target_port = target_srv.server_address[1]
+threading.Thread(target=target_srv.serve_forever, daemon=True).start()
+
+class RedirectHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_GET(self):
+        self.send_response(302)
+        self.send_header("Location", f"http://127.0.0.1:{target_port}/api/v1/poses")
+        self.end_headers()
+
+redir_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+redir_port = redir_srv.server_address[1]
+threading.Thread(target=redir_srv.serve_forever, daemon=True).start()
+
+try:
+    with tempfile.TemporaryDirectory() as tmp:
+        pkg = os.path.join(tmp, "rebot")
+        os.makedirs(pkg)
+        with open(os.path.join(pkg, "__init__.py"), "w") as f:
+            f.write("class RebotError(Exception): pass\\nclass ActionFailed(RebotError): pass\\nclass ArmFaultError(RebotError): pass\\nclass Arm: pass\\n")
+        sp = os.path.join(tmp, "main.py")
+        with open(sp, "w") as f:
+            f.write(script_src)
+        env = dict(os.environ, PYTHONPATH=tmp, REBOT_HOST=f"127.0.0.1:{redir_port}", REBOT_OPERATOR_TOKEN="tok_secret_redir")
+        res = subprocess.run([sys.executable, sp], env=env, capture_output=True, text=True, timeout=10)
+        print(json.dumps({"rc": res.returncode, "stderr": res.stderr, "target_hits": target_hits}))
+finally:
+    redir_srv.shutdown()
+    target_srv.shutdown()
+`,
+        ],
+        { input: fixedPy, encoding: 'utf8' }
+      );
+      const redirReport = JSON.parse(redirectReportRaw);
+      expect(redirReport.rc).not.toBe(0);
+      expect(redirReport.stderr).toContain('REDIRECT_BLOCKED');
+      expect(redirReport.target_hits).toEqual([]);
+
+      // 3. R2 Major 3, 4, 7: /edge WS path, strict joint_names / endpoint change in saveAndBindPose,
+      //    and revocation on unlock replacement, destroy(), and failed lock HTTP 500
+      const origFetch = globalThis.fetch;
+      const origWs = (globalThis as any).WebSocket;
+      const wsUrls: string[] = [];
+      const lockCalls: Array<{ url: string; auth: string | null }> = [];
+      let lockShouldFail500 = false;
+      let unlockCounter = 0;
+      let listPosesMode: 'bad_type' | 'missing' | 'valid' | 'switch_mid' = 'bad_type';
+      let adapterRef: ArmdLiveAdapter | null = null;
+
+      class PathMockWs {
+        static OPEN = 1;
+        readyState = 1;
+        onopen: (() => void) | null = null;
+        onmessage: ((e: { data: string }) => void) | null = null;
+        onerror: (() => void) | null = null;
+        onclose: (() => void) | null = null;
+        constructor(public url: string) {
+          wsUrls.push(url);
+          setTimeout(() => this.onopen?.(), 0);
+        }
+        send(raw: string) {
+          const msg = JSON.parse(raw);
+          if (msg.type === 'auth') {
+            setTimeout(() => {
+              this.onmessage?.({
+                data: JSON.stringify({
+                  type: 'auth_ack',
+                  seq: msg.seq,
+                  role: msg.token ? 'operator' : 'program',
+                  auth_enforced: true,
+                }),
+              });
+            }, 0);
+          } else if (msg.type === 'acquire_lease') {
+            setTimeout(() => {
+              this.onmessage?.({
+                data: JSON.stringify({
+                  type: 'lease_granted',
+                  seq: msg.seq,
+                  generation: 1,
+                }),
+              });
+            }, 0);
+          } else if (msg.type === 'command' && msg.path === '/api/v1/poses/save') {
+            setTimeout(() => {
+              this.onmessage?.({
+                data: JSON.stringify({
+                  type: 'command_ack',
+                  request_id: msg.request_id,
+                  ok: true,
+                  pose_id: '01JTEST0000000000000000001',
+                  content_sha256: 'a'.repeat(64),
+                  joint_names: ['ack_should_not_be_used'],
+                }),
+              });
+            }, 0);
+          }
+        }
+        close() {
+          this.readyState = 3;
+        }
+      }
+
+      (globalThis as any).WebSocket = PathMockWs;
+      globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(url);
+        const hdrs = (init?.headers ?? {}) as Record<string, string>;
+        if (u.endsWith('/api/v1/auth/unlock')) {
+          unlockCounter += 1;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ role: 'operator', token: `tok_${unlockCounter}`, expires_in_s: 1800 }),
+          } as Response;
+        }
+        if (u.endsWith('/api/v1/auth/lock')) {
+          lockCalls.push({ url: u, auth: hdrs.Authorization ?? null });
+          return { ok: !lockShouldFail500, status: lockShouldFail500 ? 500 : 200, json: async () => ({}) } as Response;
+        }
+        if (u.includes('/api/v1/safety/describe')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ hardware: { operator_auth_enforced: true } }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/poses')) {
+          if (listPosesMode === 'switch_mid') {
+            adapterRef?.configureEndpoint('https://other-gw.local/edge2');
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              revision: 1,
+              poses: [
+                {
+                  name: 'scan',
+                  pose_id: '01JTEST0000000000000000001',
+                  content_sha256: 'a'.repeat(64),
+                  ...(listPosesMode === 'bad_type'
+                    ? { joint_names: ['j1', 123] }
+                    : listPosesMode === 'missing'
+                      ? {}
+                      : { joint_names: ['j1', 'j2'] }),
+                  stale: null,
+                },
+              ],
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ epoch_id: 1, t: 0, safety_state: 'idle', q: [0, 0, 0, 0, 0, 0, 0] }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({}) } as Response;
+      }) as typeof fetch;
+
+      try {
+        const adapter = new ArmdLiveAdapter();
+        adapterRef = adapter;
+        await adapter.init('./', { apiBaseUrl: 'https://gw.local/edge' });
+        await new Promise((r) => setTimeout(r, 15));
+        expect(wsUrls[0]).toBe('wss://gw.local/edge/api/v1/ws?obs_hz=10&auth=explicit');
+
+        // R2 Major 7: unlock replacing existing token on same endpoint revokes old token
+        const u1 = await adapter.unlockOperator('1111');
+        expect(u1.ok).toBe(true);
+        const u2 = await adapter.unlockOperator('1111');
+        expect(u2.ok).toBe(true);
+        expect(lockCalls).toContainEqual({
+          url: 'https://gw.local/edge/api/v1/auth/lock',
+          auth: 'Bearer tok_1',
+        });
+
+        // R2 Major 4: non-string or missing GET joint_names throws POSE_JOINTS_MISSING (never coerces or falls back to ack)
+        listPosesMode = 'bad_type';
+        await expect(adapter.saveAndBindPose('scan')).rejects.toMatchObject({ code: 'POSE_JOINTS_MISSING' });
+        listPosesMode = 'missing';
+        await expect(adapter.saveAndBindPose('scan')).rejects.toMatchObject({ code: 'POSE_JOINTS_MISSING' });
+
+        // Valid GET joint_names succeeds, while mid-readback endpoint change throws ENDPOINT_CHANGED
+        listPosesMode = 'valid';
+        const boundOk = await adapter.saveAndBindPose('scan');
+        expect(boundOk.joint_names).toEqual(['j1', 'j2']);
+        listPosesMode = 'switch_mid';
+        await expect(adapter.saveAndBindPose('scan')).rejects.toMatchObject({ code: 'ENDPOINT_CHANGED' });
+
+        // Re-unlock on new endpoint, verify lockOperator() surfaces HTTP 500 failure (returns false & sets flag),
+        // and destroy() revokes active token
+        await adapter.unlockOperator('2222');
+        lockShouldFail500 = true;
+        const lockOk = await adapter.lockOperator();
+        expect(lockOk).toBe(false);
+        expect(adapter.getAuthState().lastLockRevocationFailed).toBe(true);
+
+        lockShouldFail500 = false;
+        await adapter.unlockOperator('2222');
+        const activeTok = adapter.getOperatorToken();
+        expect(activeTok).toBeTruthy();
+        await adapter.destroy();
+        expect(lockCalls).toContainEqual({
+          url: 'https://other-gw.local/edge2/api/v1/auth/lock',
+          auth: `Bearer ${activeTok}`,
+        });
+      } finally {
+        globalThis.fetch = origFetch;
+        (globalThis as any).WebSocket = origWs;
+      }
     });
   });
 });

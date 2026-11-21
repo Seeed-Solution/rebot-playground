@@ -21,7 +21,7 @@ import type {
   SimSnapshot,
 } from './adapters/types.ts';
 import { StaticWasmAdapter } from './adapters/StaticWasmAdapter.ts';
-import { ArmdLiveAdapter } from './adapters/ArmdLiveAdapter.ts';
+import { ArmdLiveAdapter, type ArmdPoseBinding } from './adapters/ArmdLiveAdapter.ts';
 import {
   BridgeRpcError,
   SANDBOX_BRIDGE_PROTOCOL,
@@ -246,6 +246,7 @@ class App {
   private mutationToken = 0;
   private applyingAsset = false;
   private wizardRevisionListeners = new Set<() => void>();
+  private wizardPoseBindings: ArmdPoseBinding[] | null = null;
   private lastArmdUrl: string | null = (() => {
     try {
       const q = new URLSearchParams(window.location.search).get('armdUrl');
@@ -259,6 +260,7 @@ class App {
 
   private bumpWorkspaceRevision(): void {
     this.workspaceRevision++;
+    this.wizardPoseBindings = null;
     for (const fn of Array.from(this.wizardRevisionListeners)) {
       try {
         fn();
@@ -2307,6 +2309,9 @@ class App {
         };
       },
       onArmdUrlChange: (url) => {
+        if (this.lastArmdUrl !== url) {
+          this.wizardPoseBindings = null;
+        }
         this.lastArmdUrl = url;
       },
       onTargetLabelChange: (label) => {
@@ -2318,14 +2323,17 @@ class App {
         );
         void this.onSandboxWorkbenchChange(nextBlocks, this.sandboxScene);
       },
-      onExportZip: () => {
+      onExportZip: (poseBindings) => {
         if (this.workspaceRevision !== openRev) return;
-        this.exportZip(true);
+        if (poseBindings && poseBindings.length > 0) {
+          this.wizardPoseBindings = poseBindings.map((p) => ({ ...p }));
+        }
+        this.exportZip(true, poseBindings);
       },
     });
   }
 
-  private exportZip(force = false): void {
+  private exportZip(force = false, poseBindings?: ArmdPoseBinding[]): void {
     if (!force && (!this.reportReady() || !this.result)) return;
     const fallbackResult: EpisodeRunResult = this.result ?? {
       success: false,
@@ -2342,7 +2350,8 @@ class App {
       this.spec,
       fallbackResult,
       this.bundle ?? undefined,
-      this.customSandboxAsset
+      this.customSandboxAsset,
+      poseBindings ?? this.wizardPoseBindings
     );
     const summary = computeFeasibilityAndBom(this.config, fallbackResult, this.spec);
     const zip = createJobBundleZip(profile, summary);

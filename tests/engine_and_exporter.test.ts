@@ -885,7 +885,7 @@ describe('ArmdLiveAdapter Relative URLs & Lease Logic', () => {
       const adapter = new ArmdLiveAdapter();
       expect(adapter.getApiBaseUrl()).toBe('http://127.0.0.1:8765');
       expect(adapter.resolveApiUrl('api/v1/sandbox/state')).toBe('http://127.0.0.1:8765/api/v1/sandbox/state');
-      expect(adapter.resolveWsUrl()).toBe('ws://127.0.0.1:8765/api/v1/ws?obs_hz=10');
+      expect(adapter.resolveWsUrl()).toBe('ws://127.0.0.1:8765/api/v1/ws?obs_hz=10&auth=explicit');
 
       await adapter.init('./');
 
@@ -893,19 +893,19 @@ describe('ArmdLiveAdapter Relative URLs & Lease Logic', () => {
       expect(apiUrl).toBe('http://127.0.0.1:8765/api/v1/sandbox/state');
 
       const wsUrl = adapter.resolveWsUrl();
-      expect(wsUrl).toBe('ws://127.0.0.1:8765/api/v1/ws?obs_hz=10');
+      expect(wsUrl).toBe('ws://127.0.0.1:8765/api/v1/ws?obs_hz=10&auth=explicit');
       expect(new URL(apiUrl).port).toBe(new URL(wsUrl).port);
 
       // Explicit override (:8080) & subpath resolution: in reverse proxy /armd-proxy/, api/v1 resolves under subpath while WS uses host:port
       const subAdapter = new ArmdLiveAdapter();
       await subAdapter.init('/rebot-cyclops/', { apiBaseUrl: 'http://127.0.0.1:8080' });
       expect(subAdapter.resolveApiUrl('api/v1/safety/describe')).toBe('http://127.0.0.1:8080/api/v1/safety/describe');
-      expect(subAdapter.resolveWsUrl()).toBe('ws://127.0.0.1:8080/api/v1/ws?obs_hz=10');
+      expect(subAdapter.resolveWsUrl()).toBe('ws://127.0.0.1:8080/api/v1/ws?obs_hz=10&auth=explicit');
 
       const proxyAdapter = new ArmdLiveAdapter();
       await proxyAdapter.init('/rebot-cyclops/', { apiBaseUrl: 'https://robot.local:8080/armd-proxy' });
       expect(proxyAdapter.resolveApiUrl('api/v1/safety/describe')).toBe('https://robot.local:8080/armd-proxy/api/v1/safety/describe');
-      expect(proxyAdapter.resolveWsUrl()).toBe('wss://robot.local:8080/api/v1/ws?obs_hz=10');
+      expect(proxyAdapter.resolveWsUrl()).toBe('wss://robot.local:8080/armd-proxy/api/v1/ws?obs_hz=10&auth=explicit');
 
       // ?armdUrl= query override with explicit :8080 and subpath preserves original semantics
       const hadWin = 'window' in globalThis;
@@ -925,7 +925,7 @@ describe('ArmdLiveAdapter Relative URLs & Lease Logic', () => {
         const queryAdapter = new ArmdLiveAdapter();
         await queryAdapter.init('./');
         expect(queryAdapter.resolveApiUrl('api/v1/observation')).toBe('http://192.168.42.1:8080/sub/api/v1/observation');
-        expect(queryAdapter.resolveWsUrl()).toBe('ws://192.168.42.1:8080/api/v1/ws?obs_hz=10');
+        expect(queryAdapter.resolveWsUrl()).toBe('ws://192.168.42.1:8080/sub/api/v1/ws?obs_hz=10&auth=explicit');
       } finally {
         if (hadWin) (globalThis as any).window = origWin;
         else delete (globalThis as any).window;
@@ -3882,7 +3882,7 @@ describe('Sandbox workbench, bridge, spec & Python 3.8 exporter', () => {
 
     const py = generateSandboxPythonScript('template_pcb', cfg);
     expect(py).toContain('CONFIG = {');
-    expect(py).toContain('with Arm(force=False) as arm:');
+    expect(py).toContain('with Arm(host=armd_base_url, enable=False, park_on_exit=False, force=False) as arm:');
     expect(py).toContain('arm.guard(CONFIG["guard_timeout_s"])');
     expect(py).toContain('arm.feed()');
 
@@ -4004,7 +4004,7 @@ describe('Sandbox workbench, bridge, spec & Python 3.8 exporter', () => {
       expect(modal).not.toBeNull();
       const codeEl = modal!.querySelector('[data-testid="python-modal-code"]');
       expect(codeEl).not.toBeNull();
-      expect(codeEl!.textContent).toContain('with Arm(force=False) as arm:');
+      expect(codeEl!.textContent).toContain('with Arm(host=armd_base_url, enable=False, park_on_exit=False, force=False) as arm:');
       expect(codeEl!.textContent.length).toBeGreaterThan(200);
 
       modal!.querySelector('[data-testid="python-modal-close-btn"]')!.click();
@@ -4188,7 +4188,7 @@ describe('Sandbox workbench, bridge, spec & Python 3.8 exporter', () => {
     expect(rExport?.ok).toBe(true);
     const artifact = rExport?.result as SandboxArtifactExport;
     expect(artifact.protocol).toBe('rebot-sandbox/v1');
-    expect(artifact.pythonScript).toContain('with Arm(force=False) as arm:');
+    expect(artifact.pythonScript).toContain('with Arm(host=armd_base_url, enable=False, park_on_exit=False, force=False) as arm:');
 
     // 6. UNKNOWN_METHOD
     const rUnknown = await sendRpc({

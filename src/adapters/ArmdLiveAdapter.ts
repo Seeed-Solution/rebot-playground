@@ -29,13 +29,69 @@ import {
 
 const POSE_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const SANDBOX_PACK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
+
+/**
+ * Single canonical pose role -> armd pose name mapping shared across adapter, wizard, and exporter.
+ */
+export const CANONICAL_POSE_ROLE_MAP = {
+  home: 'home',
+  scan: 'scan',
+  pick: 'pick_target',
+  pick_target: 'pick_target',
+  place: 'primary',
+  primary: 'primary',
+  ng_bin: 'bin_ng',
+  bin_ng: 'bin_ng',
+  tray: 'tray',
+} as const;
+
+export type CanonicalPoseRole = keyof typeof CANONICAL_POSE_ROLE_MAP;
+export type CanonicalPoseName = (typeof CANONICAL_POSE_ROLE_MAP)[CanonicalPoseRole];
+
+export function resolveCanonicalPoseName(roleOrTarget: string): CanonicalPoseName {
+  const key = String(roleOrTarget ?? '').trim() as CanonicalPoseRole;
+  if (Object.prototype.hasOwnProperty.call(CANONICAL_POSE_ROLE_MAP, key)) {
+    return CANONICAL_POSE_ROLE_MAP[key];
+  }
+  return 'primary';
+}
+
+export interface ArmdPoseEntry {
+  id?: string;
+  pose_id?: string;
+  name: string;
+  positions?: number[];
+  content_sha256?: string;
+  joint_names?: string[];
+  stale?: unknown;
+}
+
+export interface ArmdPoseBinding {
+  name: string;
+  role?: string;
+  pose_id: string;
+  content_sha256: string;
+  joint_names?: string[];
+}
+
+export interface ArmdUnlockResult {
+  ok: boolean;
+  role: 'program' | 'operator';
+  token?: string | null;
+  expiresInS?: number | null;
+  authEnforced?: boolean;
+  code?: string;
+  error?: string;
+  retryAfterS?: number;
+}
 
 export class ArmdLiveAdapter implements SimAdapter {
   public readonly mode: SimMode = 'armd';
   private baseUrl = './';
   private apiBaseUrl = 'http://127.0.0.1:8765';
   private ws: WebSocket | null = null;
-  private wsUrl = 'ws://127.0.0.1:8765/api/v1/ws?obs_hz=10';
+  private wsUrl = 'ws://127.0.0.1:8765/api/v1/ws?obs_hz=10&auth=explicit';
   private connected = false;
 
   private clientId = `cyclops_${Math.random().toString(36).substring(2, 9)}`;
@@ -45,6 +101,18 @@ export class ArmdLiveAdapter implements SimAdapter {
   private epochId = 0;
   private epochSeen = false;
   private heartbeatTimer: any = null;
+
+  private operatorToken: string | null = null;
+  private authRole: 'program' | 'operator' = 'program';
+  private authEnforced: boolean | null = null;
+  private authExpiresInS: number | null = null;
+  private authGeneration = 0;
+  private socketGeneration = 0;
+  private authSeq = 0;
+  private wsAuthenticated = false;
+  private wsAuthEndpoint: string | null = null;
+  private wsAuthGeneration: number | null = null;
+  private wsAuthSeq: number | null = null;
 
   private leaseHolder: string | null = null;
   private leaseBusy = false;
@@ -59,6 +127,23 @@ export class ArmdLiveAdapter implements SimAdapter {
   private posesRevision: number | null = null;
   private latestSnapshot: SimSnapshot | null = null;
 
+  private pendingAuth = new Map<
+    number,
+    {
+      endpoint: string;
+      socketGeneration: number;
+      seq: number;
+      timer: any;
+      resolve: (val: {
+        ok: boolean;
+        role: 'operator';
+        seq: number;
+        auth_enforced?: boolean;
+        expires_in_s?: number | null;
+      }) => void;
+      reject: (err: any) => void;
+    }
+  >();
   private pendingLease = new Map<number, { resolve: (val: any) => void; reject: (err: any) => void }>();
   private pendingCommands = new Map<number, { resolve: (val: any) => void; reject: (err: any) => void }>();
   private pendingActions = new Map<string | number, { resolve: (val?: any) => void; reject: (err: any) => void }>();
@@ -103,6 +188,160 @@ export class ArmdLiveAdapter implements SimAdapter {
     return this.posesRevision;
   }
 
+  public getSocketGeneration(): number {
+    return this.socketGeneration;
+  }
+
+  public getAuthSeq(): number {
+    return this.authSeq;
+  }
+
+  public getOperatorToken(): string | null {
+    return this.operatorToken;
+  }
+
+  public getAuthState(): {
+    authEnforced: boolean | null;
+    role: 'program' | 'operator';
+    hasToken: boolean;
+    expiresInS: number | null;
+    wsAuthenticated: boolean;
+    wsAuthSeq: number | null;
+    lastLockRevocationFailed: boolean;
+    lastLockRevocationError: string | null;
+  } {
+    return {
+      authEnforced: this.authEnforced,
+      role: this.authRole,
+      hasToken: Boolean(this.operatorToken),
+      expiresInS: this.authExpiresInS,
+      wsAuthenticated: this.isWsOperatorAuthenticated(),
+      wsAuthSeq: this.wsAuthSeq,
+      lastLockRevocationFailed: Boolean(this.lastLockRevocationError),
+      lastLockRevocationError: this.lastLockRevocationError,
+    };
+  }
+
+  public isWsOperatorAuthenticated(): boolean {
+    return (
+      this.wsAuthenticated &&
+      this.ws !== null &&
+      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === 1) &&
+      this.wsAuthEndpoint === this.apiBaseUrl &&
+      this.wsAuthGeneration === this.socketGeneration &&
+      this.wsAuthSeq !== null
+    );
+  }
+
+  private clearLocalAuthState(): void {
+    this.authGeneration += 1;
+    this.operatorToken = null;
+    this.authRole = 'program';
+    this.authExpiresInS = null;
+    this.wsAuthenticated = false;
+    this.wsAuthEndpoint = null;
+    this.wsAuthGeneration = null;
+    this.wsAuthSeq = null;
+    for (const pending of this.pendingAuth.values()) {
+      clearTimeout(pending.timer);
+      const err: any = new Error('Auth state reset');
+      err.code = 'ENDPOINT_CHANGED';
+      pending.reject(err);
+    }
+    this.pendingAuth.clear();
+  }
+
+  private fetchNoCookies(url: string, init?: RequestInit): Promise<Response> {
+    return fetch(url, { ...(init ?? {}), credentials: 'omit' });
+  }
+
+  private rejectPendingWsRequests(code: string): void {
+    for (const pending of this.pendingAuth.values()) {
+      clearTimeout(pending.timer);
+      const err: any = new Error(code);
+      err.code = code;
+      pending.reject(err);
+    }
+    this.pendingAuth.clear();
+    for (const p of this.pendingLease.values()) {
+      const err: any = new Error(code);
+      err.code = code;
+      p.reject(err);
+    }
+    this.pendingLease.clear();
+    for (const p of this.pendingCommands.values()) {
+      const err: any = new Error(code);
+      err.code = code;
+      p.reject(err);
+    }
+    this.pendingCommands.clear();
+    for (const p of this.pendingActions.values()) {
+      const err: any = new Error(code);
+      err.code = code;
+      p.reject(err);
+    }
+    this.pendingActions.clear();
+  }
+
+  private isMixedContentBlockedUrl(baseUrl: string): boolean {
+    if (typeof window === 'undefined' || typeof location === 'undefined') return false;
+    try {
+      const target = new URL(baseUrl);
+      const isLoopback =
+        target.hostname === '127.0.0.1' ||
+        target.hostname === 'localhost' ||
+        target.hostname === '[::1]';
+      return location.protocol === 'https:' && target.protocol === 'http:' && !isLoopback;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  private withAuthHeaders(headers?: Record<string, string>): Record<string, string> | undefined {
+    if (!this.operatorToken) {
+      return headers;
+    }
+    return {
+      ...(headers ?? {}),
+      Authorization: `Bearer ${this.operatorToken}`,
+    };
+  }
+
+  private lastLockRevocationError: string | null = null;
+
+  private async postLockOnEndpoint(endpointUrl: string, token: string): Promise<boolean> {
+    if (!token || !endpointUrl || this.isMixedContentBlockedUrl(endpointUrl)) {
+      this.lastLockRevocationError = 'LOCK_REVOCATION_BLOCKED';
+      return false;
+    }
+    const base = endpointUrl.endsWith('/') ? endpointUrl : `${endpointUrl}/`;
+    let lockUrl: string;
+    try {
+      lockUrl = new URL('api/v1/auth/lock', base).href;
+    } catch (_) {
+      this.lastLockRevocationError = 'INVALID_LOCK_URL';
+      return false;
+    }
+    try {
+      const res = await this.fetchNoCookies(this.toFetchUrl(lockUrl), {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+      });
+      if (!res?.ok) {
+        this.lastLockRevocationError = `HTTP_${res?.status ?? 'UNKNOWN'}`;
+        return false;
+      }
+      this.lastLockRevocationError = null;
+      return true;
+    } catch (err: any) {
+      this.lastLockRevocationError = err?.message || 'LOCK_REVOCATION_FAILED';
+      return false;
+    }
+  }
+
   private parseRevision(value: unknown): number | null {
     return typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : null;
   }
@@ -120,6 +359,11 @@ export class ArmdLiveAdapter implements SimAdapter {
     if (!trimmed) return;
     const normalized = trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
     if (normalized === this.apiBaseUrl) return;
+
+    // Capture (oldEndpoint, oldToken) BEFORE mutating state
+    const oldEndpoint = this.apiBaseUrl;
+    const oldToken = this.operatorToken;
+
     this.stopHeartbeat();
     if (this.ws) {
       try {
@@ -127,6 +371,10 @@ export class ArmdLiveAdapter implements SimAdapter {
       } catch (_) {}
       this.ws = null;
     }
+    this.clearLocalAuthState();
+    this.authEnforced = null;
+    this.rejectPendingWsRequests('ENDPOINT_CHANGED');
+    this.socketGeneration += 1;
     this.generation = 0;
     this.epochId = 0;
     this.epochSeen = false;
@@ -142,12 +390,11 @@ export class ArmdLiveAdapter implements SimAdapter {
     this.keepoutRevision = null;
     this.posesRevision = null;
     this.apiBaseUrl = normalized;
-    try {
-      const u = new URL(this.apiBaseUrl);
-      const wsProto = u.protocol === 'https:' ? 'wss:' : 'ws:';
-      this.wsUrl = `${wsProto}//${u.host}/api/v1/ws?obs_hz=10`;
-    } catch (_) {
-      this.wsUrl = 'ws://127.0.0.1:8765/api/v1/ws?obs_hz=10';
+    this.wsUrl = this.buildWsUrl(this.apiBaseUrl);
+
+    // Revoke oldToken ONLY on oldEndpoint — NEVER send oldToken to newEndpoint
+    if (oldToken) {
+      void this.postLockOnEndpoint(oldEndpoint, oldToken);
     }
   }
 
@@ -159,6 +406,21 @@ export class ArmdLiveAdapter implements SimAdapter {
 
   public resolveWsUrl(): string {
     return this.wsUrl;
+  }
+
+  public getEndpointGeneration(): number {
+    return this.endpointGeneration;
+  }
+
+  private buildWsUrl(apiBaseUrl: string): string {
+    try {
+      const u = new URL(apiBaseUrl);
+      const wsProto = u.protocol === 'https:' ? 'wss:' : 'ws:';
+      const cleanPath = u.pathname.replace(/\/+$/, '');
+      return `${wsProto}//${u.host}${cleanPath}/api/v1/ws?obs_hz=10&auth=explicit`;
+    } catch (_) {
+      return 'ws://127.0.0.1:8765/api/v1/ws?obs_hz=10&auth=explicit';
+    }
   }
 
   private setupUrls(baseUrl: string, options?: { apiBaseUrl?: string }): void {
@@ -179,14 +441,7 @@ export class ArmdLiveAdapter implements SimAdapter {
     }
 
     this.apiBaseUrl = chosenApi.endsWith('/') ? chosenApi : `${chosenApi}/`;
-
-    try {
-      const u = new URL(this.apiBaseUrl);
-      const wsProto = u.protocol === 'https:' ? 'wss:' : 'ws:';
-      this.wsUrl = `${wsProto}//${u.host}/api/v1/ws?obs_hz=10`;
-    } catch (_) {
-      this.wsUrl = 'ws://127.0.0.1:8765/api/v1/ws?obs_hz=10';
-    }
+    this.wsUrl = this.buildWsUrl(this.apiBaseUrl);
   }
 
   private toFetchUrl(url: string): string {
@@ -197,7 +452,31 @@ export class ArmdLiveAdapter implements SimAdapter {
   }
 
   public async init(baseUrl: string, options?: { apiBaseUrl?: string }): Promise<void> {
+    const oldEndpoint = this.apiBaseUrl;
+    const oldToken = this.operatorToken;
     this.setupUrls(baseUrl, options);
+    const endpointChanged = oldEndpoint !== this.apiBaseUrl;
+    if (endpointChanged || oldToken || this.ws) {
+      this.stopHeartbeat();
+      if (this.ws) {
+        try {
+          this.ws.close();
+        } catch (_) {}
+        this.ws = null;
+      }
+      this.clearLocalAuthState();
+      this.authEnforced = null;
+      this.rejectPendingWsRequests('ENDPOINT_CHANGED');
+      this.socketGeneration += 1;
+      this.generation = 0;
+      this.epochId = 0;
+      this.epochSeen = false;
+      this.leaseHolder = null;
+      this.leaseBusy = false;
+    }
+    if (oldToken) {
+      await this.postLockOnEndpoint(oldEndpoint, oldToken);
+    }
     this.endpointGeneration += 1;
     const gen = this.endpointGeneration;
     this.currentBundle = null;
@@ -210,7 +489,8 @@ export class ArmdLiveAdapter implements SimAdapter {
     // Check connection via safety description
     try {
       const url = this.resolveApiUrl('api/v1/safety/describe');
-      const res = await fetch(this.toFetchUrl(url));
+      const headers = this.withAuthHeaders();
+      const res = await this.fetchNoCookies(this.toFetchUrl(url), headers ? { headers } : undefined);
       if (gen !== this.endpointGeneration) return;
       if (res.ok) {
         this.connected = true;
@@ -218,6 +498,9 @@ export class ArmdLiveAdapter implements SimAdapter {
           typeof (res as any).json === 'function' ? await res.json().catch(() => null) : null;
         if (gen !== this.endpointGeneration) return;
         this.follower = this.extractFollower(safetyData);
+        if (typeof safetyData?.hardware?.operator_auth_enforced === 'boolean') {
+          this.authEnforced = safetyData.hardware.operator_auth_enforced;
+        }
         this.safetyDescribeFetched = true;
         this.initWs();
       } else {
@@ -236,34 +519,65 @@ export class ArmdLiveAdapter implements SimAdapter {
 
   private initWs(): void {
     if (typeof WebSocket === 'undefined') return;
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch (_) {}
+      this.ws = null;
+    }
+    this.wsAuthenticated = false;
+    this.wsAuthEndpoint = null;
+    this.wsAuthGeneration = null;
+    this.wsAuthSeq = null;
+    this.socketGeneration += 1;
+    const mySocketGen = this.socketGeneration;
+    const myEndpoint = this.apiBaseUrl;
     try {
       const wsUrl = this.resolveWsUrl();
-      this.ws = new WebSocket(wsUrl);
+      const ws = new WebSocket(wsUrl);
+      this.ws = ws;
 
-      this.ws.onopen = () => {
+      ws.onopen = () => {
+        if (this.ws !== ws || mySocketGen !== this.socketGeneration || myEndpoint !== this.apiBaseUrl) {
+          return;
+        }
         this.connected = true;
       };
 
-      this.ws.onmessage = (event) => {
+      ws.onmessage = (event) => {
+        if (this.ws !== ws || mySocketGen !== this.socketGeneration || myEndpoint !== this.apiBaseUrl) {
+          return;
+        }
         try {
           const data = JSON.parse(event.data);
-          this.handleWsMessage(data);
+          this.handleWsMessage(data, myEndpoint, mySocketGen);
         } catch (_) {}
       };
 
-      this.ws.onerror = () => {
+      ws.onerror = () => {
+        if (this.ws !== ws || mySocketGen !== this.socketGeneration || myEndpoint !== this.apiBaseUrl) {
+          return;
+        }
         this.connected = false;
       };
-      this.ws.onclose = () => {
+      ws.onclose = () => {
+        if (this.ws !== ws || mySocketGen !== this.socketGeneration) {
+          return;
+        }
         this.stopHeartbeat();
         this.ws = null;
         this.connected = false;
         this.epochSeen = false;
+        this.wsAuthenticated = false;
+        this.wsAuthEndpoint = null;
+        this.wsAuthGeneration = null;
+        this.wsAuthSeq = null;
+        this.rejectPendingWsRequests('CONNECTION');
       };
     } catch (_) {}
   }
 
-  private ensureWsConnected(timeoutMs = 3000): Promise<void> {
+  private ensureWsConnectedRaw(timeoutMs = 3000): Promise<void> {
     if (typeof WebSocket === 'undefined') {
       return Promise.reject(new Error('CONNECTION'));
     }
@@ -348,12 +662,240 @@ export class ArmdLiveAdapter implements SimAdapter {
     });
   }
 
-  private handleWsMessage(data: any): void {
+  private async ensureWsConnected(timeoutMs = 3000): Promise<void> {
+    await this.ensureWsConnectedRaw(timeoutMs);
+    if (this.operatorToken && !this.isWsOperatorAuthenticated()) {
+      await this.authenticateWs(timeoutMs);
+    }
+  }
+
+  public async authenticateWs(timeoutMs = 3000): Promise<{
+    ok: boolean;
+    role: 'operator';
+    seq: number;
+    auth_enforced?: boolean;
+    expires_in_s?: number | null;
+  }> {
+    await this.ensureWsConnectedRaw(timeoutMs);
+    const ws = this.ws;
+    if (!ws || (ws.readyState !== WebSocket.OPEN && ws.readyState !== 1)) {
+      const err: any = new Error('CONNECTION');
+      err.code = 'CONNECTION';
+      throw err;
+    }
+
+    const expectedEndpoint = this.apiBaseUrl;
+    const expectedSocketGen = this.socketGeneration;
+    const seq = ++this.authSeq;
+    const token = this.operatorToken;
+
+    this.wsAuthenticated = false;
+    this.wsAuthEndpoint = null;
+    this.wsAuthGeneration = null;
+    this.wsAuthSeq = null;
+
+    return await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pendingAuth.has(seq)) {
+          this.pendingAuth.delete(seq);
+          const err: any = new Error('AUTH_TIMEOUT');
+          err.code = 'TIMEOUT';
+          reject(err);
+        }
+      }, timeoutMs);
+
+      this.pendingAuth.set(seq, {
+        endpoint: expectedEndpoint,
+        socketGeneration: expectedSocketGen,
+        seq,
+        timer,
+        resolve,
+        reject,
+      });
+
+      ws.send(
+        JSON.stringify({
+          type: 'auth',
+          seq,
+          token,
+        })
+      );
+    });
+  }
+
+  public async unlockOperator(pin: string): Promise<ArmdUnlockResult> {
+    if (this.isMixedContentBlocked()) {
+      return { ok: false, role: 'program', code: 'MIXED_CONTENT', error: 'MIXED_CONTENT' };
+    }
+    const gen = this.endpointGeneration;
+    const authGen = this.authGeneration;
+    const endpoint = this.apiBaseUrl;
+    const url = this.toFetchUrl(this.resolveApiUrl('api/v1/auth/unlock'));
+    let res: Response;
+    let data: any = null;
+    try {
+      res = await this.fetchNoCookies(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pin: String(pin ?? ''), set_cookie: false }),
+      });
+      data = typeof (res as any).json === 'function' ? await res.json().catch(() => null) : null;
+    } catch (err: any) {
+      return {
+        ok: false,
+        role: 'program',
+        code: 'CONNECTION',
+        error: err?.message || 'CONNECTION',
+      };
+    }
+
+    if (gen !== this.endpointGeneration || authGen !== this.authGeneration || endpoint !== this.apiBaseUrl) {
+      const leakedToken = typeof data?.token === 'string' && data.token ? data.token : null;
+      if (leakedToken) {
+        void this.postLockOnEndpoint(endpoint, leakedToken);
+      }
+      const isEpChanged = gen !== this.endpointGeneration || endpoint !== this.apiBaseUrl;
+      return {
+        ok: false,
+        role: 'program',
+        code: isEpChanged ? 'ENDPOINT_CHANGED' : 'AUTH_ABORTED',
+        error: isEpChanged ? 'Endpoint changed during unlock' : 'Auth locked or reset during unlock',
+      };
+    }
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        role: 'program',
+        code: data?.code || (res.status === 403 ? 'INVALID_PIN' : res.status === 429 ? 'RATE_LIMITED' : 'AUTH_FAILED'),
+        error: data?.message || data?.error || `HTTP ${res.status}`,
+        ...(typeof data?.retry_after_s === 'number' ? { retryAfterS: data.retry_after_s } : {}),
+      };
+    }
+
+    const token = typeof data?.token === 'string' && data.token ? data.token : null;
+    const role = data?.role === 'operator' ? 'operator' : 'program';
+    const expiresInS = typeof data?.expires_in_s === 'number' ? data.expires_in_s : null;
+    if (role !== 'operator') {
+      return {
+        ok: false,
+        role: 'program',
+        code: 'OPERATOR_REQUIRED',
+        error: 'Unlock response did not grant operator role.',
+      };
+    }
+
+    const prevToken = this.operatorToken;
+    this.operatorToken = token;
+    this.authRole = 'operator';
+    this.authExpiresInS = expiresInS;
+    this.authEnforced = token !== null;
+
+    if (prevToken && prevToken !== token) {
+      await this.postLockOnEndpoint(endpoint, prevToken);
+      if (gen !== this.endpointGeneration || authGen !== this.authGeneration || endpoint !== this.apiBaseUrl) {
+        if (token) {
+          void this.postLockOnEndpoint(endpoint, token);
+        }
+        return {
+          ok: false,
+          role: 'program',
+          code: 'AUTH_ABORTED',
+          error: 'Auth state changed while revoking previous operator token',
+        };
+      }
+    }
+
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === 1)) {
+      await this.authenticateWs();
+    }
+
+    return {
+      ok: true,
+      role: 'operator',
+      token,
+      expiresInS,
+      authEnforced: this.authEnforced,
+    };
+  }
+
+  public async lockOperator(): Promise<boolean> {
+    const oldEndpoint = this.apiBaseUrl;
+    const oldToken = this.operatorToken;
+    this.clearLocalAuthState();
+    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === 1)) {
+      const seq = ++this.authSeq;
+      try {
+        this.ws.send(JSON.stringify({ type: 'auth', seq, token: null }));
+      } catch (_) {}
+    }
+    if (oldToken) {
+      return await this.postLockOnEndpoint(oldEndpoint, oldToken);
+    }
+    return true;
+  }
+
+  private handleWsMessage(
+    data: any,
+    msgEndpoint: string = this.apiBaseUrl,
+    msgSocketGen: number = this.socketGeneration
+  ): void {
     if (!data || typeof data !== 'object') return;
 
     // 1. Typed control replies
     if (data.type) {
       switch (data.type) {
+        case 'auth_ack': {
+          if (typeof data.seq !== 'number' || !Number.isSafeInteger(data.seq)) return;
+          const ackSeq = data.seq;
+          const pending = this.pendingAuth.get(ackSeq);
+          if (!pending) return;
+          if (
+            msgEndpoint !== this.apiBaseUrl ||
+            msgSocketGen !== this.socketGeneration ||
+            pending.endpoint !== this.apiBaseUrl ||
+            pending.socketGeneration !== this.socketGeneration ||
+            pending.seq !== ackSeq
+          ) {
+            return;
+          }
+          clearTimeout(pending.timer);
+          this.pendingAuth.delete(ackSeq);
+          if (typeof data.auth_enforced === 'boolean') {
+            this.authEnforced = data.auth_enforced;
+          }
+          if (data.role === 'operator') {
+            this.wsAuthenticated = true;
+            this.wsAuthEndpoint = msgEndpoint;
+            this.wsAuthGeneration = msgSocketGen;
+            this.wsAuthSeq = ackSeq;
+            this.authRole = 'operator';
+            if (typeof data.expires_in_s === 'number' || data.expires_in_s === null) {
+              this.authExpiresInS = data.expires_in_s;
+            }
+            pending.resolve({
+              ok: true,
+              role: 'operator',
+              seq: ackSeq,
+              auth_enforced: data.auth_enforced,
+              expires_in_s: data.expires_in_s ?? null,
+            });
+          } else {
+            this.wsAuthenticated = false;
+            this.wsAuthEndpoint = null;
+            this.wsAuthGeneration = null;
+            this.wsAuthSeq = null;
+            this.authRole = 'program';
+            const err: any = new Error(
+              `WebSocket operator auth rejected (role=${String(data.role ?? 'unknown')})`
+            );
+            err.code = 'OPERATOR_REQUIRED';
+            err.role = data.role;
+            pending.reject(err);
+          }
+          return;
+        }
+
         case 'lease_granted': {
           this.generation = Number(data.generation) || 0;
           this.leaseBusy = false;
@@ -586,7 +1128,8 @@ export class ArmdLiveAdapter implements SimAdapter {
     if (!this.epochSeen) {
       try {
         const obsUrl = this.resolveApiUrl('api/v1/observation');
-        const obsRes = await fetch(this.toFetchUrl(obsUrl));
+        const headers = this.withAuthHeaders();
+        const obsRes = await this.fetchNoCookies(this.toFetchUrl(obsUrl), headers ? { headers } : undefined);
         if (obsRes.ok) {
           const obsData = await obsRes.json();
           if (typeof obsData.epoch_id === 'number' && Number.isFinite(obsData.epoch_id)) {
@@ -701,9 +1244,9 @@ export class ArmdLiveAdapter implements SimAdapter {
       body.seed = seed;
     }
 
-    const res = await fetch(this.toFetchUrl(url), {
+    const res = await this.fetchNoCookies(this.toFetchUrl(url), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this.withAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(body),
     });
     if (gen !== this.endpointGeneration) {
@@ -742,9 +1285,9 @@ export class ArmdLiveAdapter implements SimAdapter {
 
   public async setIo(channel: string, value: boolean | number): Promise<void> {
     const url = this.resolveApiUrl('api/v1/sandbox/io');
-    const res = await fetch(this.toFetchUrl(url), {
+    const res = await this.fetchNoCookies(this.toFetchUrl(url), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this.withAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ [channel]: value }),
     });
     if (!res.ok) {
@@ -1205,7 +1748,7 @@ export class ArmdLiveAdapter implements SimAdapter {
           if (!fixturePass) {
             if (this.currentConfig?.ngSorting) {
               await this.sendCommand('/api/v1/action/place', {
-                pose: 'ng_bin',
+                pose: resolveCanonicalPoseName('ng_bin'),
                 speed_scale: speedScale,
               });
               await this.setIo('vacuum', false);
@@ -1315,17 +1858,29 @@ export class ArmdLiveAdapter implements SimAdapter {
     await this.stop().catch(() => {});
     try {
       const url = this.resolveApiUrl('api/v1/safety/e_stop');
-      await fetch(this.toFetchUrl(url), { method: 'POST' });
+      const headers = this.withAuthHeaders();
+      await this.fetchNoCookies(
+        this.toFetchUrl(url),
+        headers ? { method: 'POST', headers } : { method: 'POST' }
+      );
     } catch (_) {}
   }
 
   private async fetchJsonSafe(relPath: string, timeoutMs = 4000): Promise<{ ok: boolean; status: number; data: any }> {
     const url = this.toFetchUrl(this.resolveApiUrl(relPath));
+    const headers = this.withAuthHeaders();
     const hasAbort = typeof AbortController !== 'undefined';
     const ctl = hasAbort ? new AbortController() : null;
     const timer = ctl ? setTimeout(() => ctl.abort(), timeoutMs) : null;
     try {
-      const res = await fetch(url, ctl ? { signal: ctl.signal } : undefined);
+      const init: RequestInit | undefined =
+        ctl || headers
+          ? {
+              ...(ctl ? { signal: ctl.signal } : {}),
+              ...(headers ? { headers } : {}),
+            }
+          : undefined;
+      const res = await this.fetchNoCookies(url, init);
       const data = await res.json().catch(() => null);
       return { ok: Boolean(res.ok), status: res.status ?? (res.ok ? 200 : 500), data };
     } catch (err: any) {
@@ -1422,6 +1977,9 @@ export class ArmdLiveAdapter implements SimAdapter {
     const safetyRaw = safetyRes.ok ? safetyRes.data : null;
     if (safetyRes.ok) {
       this.follower = this.extractFollower(safetyRaw);
+      if (typeof safetyRaw?.hardware?.operator_auth_enforced === 'boolean') {
+        this.authEnforced = safetyRaw.hardware.operator_auth_enforced;
+      }
       this.safetyDescribeFetched = true;
     } else {
       this.follower = null;
@@ -1436,11 +1994,27 @@ export class ArmdLiveAdapter implements SimAdapter {
         ? posesRes.data
         : posesRes.data?.poses ?? []
       : [];
-    const poses = rawPoses
+    const topJointNames = Array.isArray(posesRes.data?.joint_names)
+      ? posesRes.data.joint_names.map(String)
+      : undefined;
+    const poses: ArmdPoseEntry[] = rawPoses
       .filter((p: any) => p && typeof p.name === 'string')
       .map((p: any) => ({
         name: String(p.name),
+        ...(typeof p.id === 'string' && p.id ? { id: p.id } : {}),
+        ...(typeof p.pose_id === 'string' && p.pose_id
+          ? { pose_id: p.pose_id }
+          : typeof p.id === 'string' && p.id
+            ? { pose_id: p.id }
+            : {}),
         ...(Array.isArray(p.positions) ? { positions: p.positions.map(Number) } : {}),
+        ...(typeof p.content_sha256 === 'string' ? { content_sha256: p.content_sha256 } : {}),
+        ...(Array.isArray(p.joint_names)
+          ? { joint_names: p.joint_names.map(String) }
+          : topJointNames
+            ? { joint_names: topJointNames }
+            : {}),
+        ...(p.stale !== undefined ? { stale: p.stale } : {}),
       }));
 
     if (keepoutRes.ok) {
@@ -1458,7 +2032,7 @@ export class ArmdLiveAdapter implements SimAdapter {
       safetyRaw?.hardware?.physical_estop ?? safetyRaw?.physical_estop ?? true
     );
 
-    return {
+    const probeResult: ArmdProbeResult & { authEnforced?: boolean } = {
       reachable: true,
       apiBaseUrl: this.apiBaseUrl,
       robot: this.inferRobotFromSchema(schema),
@@ -1480,10 +2054,12 @@ export class ArmdLiveAdapter implements SimAdapter {
             positions: obs.positions ?? obs.state?.positions,
           }
         : undefined,
+      ...(typeof this.authEnforced === 'boolean' ? { authEnforced: this.authEnforced } : {}),
     };
+    return probeResult;
   }
 
-  public async listPoses(): Promise<Array<{ name: string; positions?: number[] }>> {
+  public async listPoses(): Promise<ArmdPoseEntry[]> {
     const gen = this.endpointGeneration;
     const res = await this.fetchJsonSafe('api/v1/poses');
     if (!res.ok) return [];
@@ -1492,12 +2068,36 @@ export class ArmdLiveAdapter implements SimAdapter {
       if (posesRev !== null) this.posesRevision = posesRev;
     }
     const raw = Array.isArray(res.data) ? res.data : res.data?.poses ?? [];
+    const isValidJointArray = (v: unknown): v is string[] =>
+      Array.isArray(v) && v.length > 0 && v.every((j) => typeof j === 'string' && j.trim().length > 0);
+    const topJointNames = isValidJointArray(res.data?.joint_names)
+      ? [...res.data.joint_names]
+      : undefined;
     return raw
       .filter((p: any) => p && typeof p.name === 'string')
-      .map((p: any) => ({
-        name: String(p.name),
-        ...(Array.isArray(p.positions) ? { positions: p.positions.map(Number) } : {}),
-      }));
+      .map((p: any) => {
+        const resolvedJoints =
+          p.joint_names !== undefined
+            ? isValidJointArray(p.joint_names)
+              ? [...p.joint_names]
+              : undefined
+            : topJointNames
+              ? [...topJointNames]
+              : undefined;
+        return {
+          name: String(p.name),
+          ...(typeof p.id === 'string' && p.id ? { id: p.id } : {}),
+          ...(typeof p.pose_id === 'string' && p.pose_id
+            ? { pose_id: p.pose_id }
+            : typeof p.id === 'string' && p.id
+              ? { pose_id: p.id }
+              : {}),
+          ...(Array.isArray(p.positions) ? { positions: p.positions.map(Number) } : {}),
+          ...(typeof p.content_sha256 === 'string' ? { content_sha256: p.content_sha256 } : {}),
+          ...(resolvedJoints ? { joint_names: resolvedJoints } : {}),
+          ...(p.stale !== undefined ? { stale: p.stale } : {}),
+        };
+      });
   }
 
   private normalizePackSummaries(rawList: unknown): ArmdSandboxPackSummary[] {
@@ -1818,6 +2418,87 @@ export class ArmdLiveAdapter implements SimAdapter {
     });
   }
 
+  public async saveAndBindPose(name: string, positions?: number[]): Promise<ArmdPoseBinding> {
+    const clean = String(name ?? '').trim();
+    const gen = this.endpointGeneration;
+    const endpoint = this.apiBaseUrl;
+    const ack = await this.savePose(clean, positions);
+    if (gen !== this.endpointGeneration || endpoint !== this.apiBaseUrl) {
+      const err: any = new Error(`Endpoint changed while saving pose '${clean}'.`);
+      err.code = 'ENDPOINT_CHANGED';
+      throw err;
+    }
+    const ackPose = ack?.pose && typeof ack.pose === 'object' ? ack.pose : null;
+    const ackPoseId = String(ack?.pose_id ?? ackPose?.pose_id ?? ackPose?.id ?? '').trim();
+    const ackSha = String(ack?.content_sha256 ?? ackPose?.content_sha256 ?? '').trim();
+
+    if (!ackSha || !SHA256_HEX_RE.test(ackSha)) {
+      const err: any = new Error(`Pose '${clean}' save ack missing valid 64-char content_sha256.`);
+      err.code = 'POSE_HASH_MISSING';
+      throw err;
+    }
+    if (!ackPoseId) {
+      const err: any = new Error(`Pose '${clean}' save ack missing pose_id.`);
+      err.code = 'POSE_ID_MISSING';
+      throw err;
+    }
+
+    const readbackList = await this.listPoses();
+    if (gen !== this.endpointGeneration || endpoint !== this.apiBaseUrl) {
+      const err: any = new Error(`Endpoint changed while reading back pose '${clean}'.`);
+      err.code = 'ENDPOINT_CHANGED';
+      throw err;
+    }
+    const readback = readbackList.find((p) => p.name === clean);
+    if (!readback) {
+      const err: any = new Error(`Pose '${clean}' not found in GET /api/v1/poses readback.`);
+      err.code = 'POSE_NOT_FOUND';
+      throw err;
+    }
+    if (readback.stale !== undefined && readback.stale !== null && readback.stale !== false) {
+      const err: any = new Error(`Pose '${clean}' is marked stale in GET /api/v1/poses readback.`);
+      err.code = 'DATA_STALE';
+      throw err;
+    }
+    const readbackSha = typeof readback.content_sha256 === 'string' ? readback.content_sha256.trim() : '';
+    if (!readbackSha || !SHA256_HEX_RE.test(readbackSha)) {
+      const err: any = new Error(`Pose '${clean}' readback missing valid 64-char content_sha256.`);
+      err.code = 'POSE_HASH_MISSING';
+      throw err;
+    }
+    if (readbackSha !== ackSha) {
+      const err: any = new Error(
+        `Pose '${clean}' content_sha256 mismatch between save ack (${ackSha}) and readback (${readbackSha}).`
+      );
+      err.code = 'POSE_HASH_MISMATCH';
+      throw err;
+    }
+    const readbackId = String(readback.pose_id ?? readback.id ?? '').trim();
+    if (!readbackId || readbackId !== ackPoseId) {
+      const err: any = new Error(
+        `Pose '${clean}' pose_id mismatch between save ack (${ackPoseId}) and readback (${readbackId || 'missing'}).`
+      );
+      err.code = 'POSE_ID_MISMATCH';
+      throw err;
+    }
+    if (
+      !Array.isArray(readback.joint_names) ||
+      readback.joint_names.length === 0 ||
+      !readback.joint_names.every((j) => typeof j === 'string' && j.trim().length > 0)
+    ) {
+      const err: any = new Error(`Pose '${clean}' GET /api/v1/poses readback missing valid string-array joint_names.`);
+      err.code = 'POSE_JOINTS_MISSING';
+      throw err;
+    }
+
+    return {
+      name: clean,
+      pose_id: readbackId,
+      content_sha256: readbackSha,
+      joint_names: [...readback.joint_names],
+    };
+  }
+
   public async moveToPose(name: string, speedScale = 0.25): Promise<any> {
     const clean = String(name ?? '').trim();
     if (!POSE_NAME_RE.test(clean)) {
@@ -1884,9 +2565,9 @@ export class ArmdLiveAdapter implements SimAdapter {
     let body: any = null;
     try {
       const trigUrl = this.toFetchUrl(this.resolveApiUrl(`api/v1/detection/trigger?wait_ms=${waitMs}`));
-      let res = await fetch(trigUrl, {
+      let res = await this.fetchNoCookies(trigUrl, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: this.withAuthHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ pipelines: ['yolo'] }),
         ...(opts?.signal ? { signal: opts.signal } : {}),
       });
@@ -1895,7 +2576,15 @@ export class ArmdLiveAdapter implements SimAdapter {
           return { ok: false, detections: [], allLabels: [], error: 'CANCELLED' };
         }
         const latestUrl = this.toFetchUrl(this.resolveApiUrl(`api/v1/detection/latest?wait_ms=${waitMs}`));
-        res = await fetch(latestUrl, opts?.signal ? { signal: opts.signal } : undefined);
+        const latestHeaders = this.withAuthHeaders();
+        const latestInit: RequestInit | undefined =
+          opts?.signal || latestHeaders
+            ? {
+                ...(opts?.signal ? { signal: opts.signal } : {}),
+                ...(latestHeaders ? { headers: latestHeaders } : {}),
+              }
+            : undefined;
+        res = await this.fetchNoCookies(latestUrl, latestInit);
       }
       if (!res.ok) {
         return {
@@ -2122,7 +2811,7 @@ export class ArmdLiveAdapter implements SimAdapter {
             } else {
               checkAbort();
               await this.sendCommand('/api/v1/action/move_to_pose', {
-                name: 'scan',
+                name: resolveCanonicalPoseName('scan'),
                 speed_scale: speedScale,
                 tag: `${stepTag} (scan)`,
               });
@@ -2164,9 +2853,9 @@ export class ArmdLiveAdapter implements SimAdapter {
               if (detectedHit.ts_ms !== undefined) dryBody.ts_ms = detectedHit.ts_ms;
               let dryRes: Response;
               try {
-                dryRes = await fetch(dryUrl, {
+                dryRes = await this.fetchNoCookies(dryUrl, {
                   method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
+                  headers: this.withAuthHeaders({ 'Content-Type': 'application/json' }),
                   body: JSON.stringify(dryBody),
                   ...(opts?.signal ? { signal: opts.signal } : {}),
                 });
@@ -2205,7 +2894,7 @@ export class ArmdLiveAdapter implements SimAdapter {
               await this.sendCommand('/api/v1/action/gripper', { command: 'open', tag: `${stepTag} (open)` });
               checkAbort();
               await this.sendCommand('/api/v1/action/move_to_pose', {
-                name: 'pick_target',
+                name: resolveCanonicalPoseName('pick_target'),
                 speed_scale: speedScale,
                 tag: `${stepTag} (pick_target)`,
               });
@@ -2249,7 +2938,7 @@ export class ArmdLiveAdapter implements SimAdapter {
           case 'place': {
             checkAbort();
             const tgt = blk.target ?? 'primary';
-            const poseName = tgt === 'ng_bin' ? 'bin_ng' : tgt === 'tray' ? 'tray' : 'primary';
+            const poseName = resolveCanonicalPoseName(tgt);
             await this.sendCommand('/api/v1/action/place', {
               pose: poseName,
               approach_height_m: approachHeightM,
@@ -2326,7 +3015,8 @@ export class ArmdLiveAdapter implements SimAdapter {
     // 1. Try sandbox state
     try {
       const url = this.resolveApiUrl('api/v1/sandbox/state');
-      const res = await fetch(this.toFetchUrl(url));
+      const headers = this.withAuthHeaders();
+      const res = await this.fetchNoCookies(this.toFetchUrl(url), headers ? { headers } : undefined);
       if (res.ok) {
         const data = await res.json();
         this.latestSnapshot = {
@@ -2347,7 +3037,8 @@ export class ArmdLiveAdapter implements SimAdapter {
     // 2. Fallback to GET /api/v1/observation
     try {
       const obsUrl = this.resolveApiUrl('api/v1/observation');
-      const obsRes = await fetch(this.toFetchUrl(obsUrl));
+      const headers = this.withAuthHeaders();
+      const obsRes = await this.fetchNoCookies(this.toFetchUrl(obsUrl), headers ? { headers } : undefined);
       if (obsRes.ok) {
         const data = await obsRes.json();
         if (typeof data.epoch_id === 'number' && Number.isFinite(data.epoch_id)) {
@@ -2392,20 +3083,22 @@ export class ArmdLiveAdapter implements SimAdapter {
   }
 
   public async destroy(): Promise<void> {
+    const oldEndpoint = this.apiBaseUrl;
+    const oldToken = this.operatorToken;
     this.stopHeartbeat();
     this.epochSeen = false;
+    this.clearLocalAuthState();
+    this.socketGeneration += 1;
     if (this.ws) {
       try {
         this.ws.close();
       } catch (_) {}
       this.ws = null;
     }
-    for (const p of this.pendingLease.values()) p.reject(new Error('ADAPTER_DESTROYED'));
-    for (const p of this.pendingCommands.values()) p.reject(new Error('ADAPTER_DESTROYED'));
-    for (const p of this.pendingActions.values()) p.reject(new Error('ADAPTER_DESTROYED'));
-    this.pendingLease.clear();
-    this.pendingCommands.clear();
-    this.pendingActions.clear();
+    this.rejectPendingWsRequests('ADAPTER_DESTROYED');
     this.connected = false;
+    if (oldToken) {
+      await this.postLockOnEndpoint(oldEndpoint, oldToken);
+    }
   }
 }

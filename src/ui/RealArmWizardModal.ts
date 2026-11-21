@@ -3,7 +3,12 @@
  * Strictly data-driven from RealArmRequirements and PreflightEvaluation.
  */
 
-import { ArmdLiveAdapter } from '../adapters/ArmdLiveAdapter.ts';
+import {
+  ArmdLiveAdapter,
+  resolveCanonicalPoseName,
+  type ArmdPoseBinding,
+  type ArmdPoseEntry,
+} from '../adapters/ArmdLiveAdapter.ts';
 import type {
   ArmdDetectionResult,
   ArmdProbeResult,
@@ -49,7 +54,7 @@ export interface RealArmWizardOptions {
   onArmdUrlChange?: (url: string) => void;
   createAdapter?: () => ArmdLiveAdapter;
   onTargetLabelChange?: (label: string) => void;
-  onExportZip: () => void;
+  onExportZip: (poseBindings?: ArmdPoseBinding[]) => void;
   onFirstRunPassed?: (res: EpisodeRunResult) => void;
   workspaceRevision?: number;
   getCurrentWorkspaceRevision?: () => number;
@@ -544,6 +549,13 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
   let preemptConfirmOpen = false;
   let runAbortCtl: AbortController | null = null;
   let closed = false;
+  const poseBindings = new Map<string, ArmdPoseBinding>();
+  let poseVerificationError: string | null = null;
+  let poseVerificationBlocked = false;
+  let authBusy = false;
+  let operatorPinDraft = '';
+
+  const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
 
   const getEndpointUrl = (): string => {
     if (typeof adapter.getApiBaseUrl === 'function') {
@@ -558,6 +570,7 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
   const resetEndpointState = () => {
     visionSeq++;
     testingVision = false;
+    busyPoseName = null;
     probe = null;
     probedUrl = null;
     visionTestResult = null;
@@ -567,6 +580,11 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
     syncedRevision = null;
     actionError = null;
     leasePreemptHolder = null;
+    poseBindings.clear();
+    poseVerificationError = null;
+    poseVerificationBlocked = false;
+    authBusy = false;
+    operatorPinDraft = '';
   };
 
   const closeBtn = el('button', {
@@ -619,6 +637,95 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
       customAsset: opts.customAsset,
       baseKeepoutBoxes: opts.baseKeepoutBoxes,
     });
+
+  const isValidJointNames = (v: unknown): v is string[] =>
+    Array.isArray(v) && v.length > 0 && v.every((j) => typeof j === 'string' && j.trim().length > 0);
+
+  const workflowPoseSpecs = (
+    req: ReturnType<typeof currentRequirements>
+  ): Array<{ name: string; role: string; labelZh: string; labelEn: string }> => {
+    const list: Array<{ name: string; role: string; labelZh: string; labelEn: string }> = req.requiredPoses.map((p) => ({
+      ...p,
+      name: resolveCanonicalPoseName(p.role ?? p.name),
+    }));
+    const homeName = resolveCanonicalPoseName('home');
+    if (!list.some((p) => p.name === homeName)) {
+      list.push({
+        name: homeName,
+        role: 'home',
+        labelZh: '归位点 (home)',
+        labelEn: 'Home Pose (home)',
+      });
+    }
+    return list;
+  };
+
+  const isValidPoseBinding = (b: ArmdPoseBinding | undefined): b is ArmdPoseBinding =>
+    Boolean(
+      b &&
+        typeof b.pose_id === 'string' &&
+        b.pose_id.trim().length > 0 &&
+        typeof b.content_sha256 === 'string' &&
+        SHA256_HEX_RE.test(b.content_sha256) &&
+        isValidJointNames(b.joint_names)
+    );
+
+  const areAllWorkflowPosesVerified = (req: ReturnType<typeof currentRequirements>): boolean =>
+    workflowPoseSpecs(req).every((p) => isValidPoseBinding(poseBindings.get(p.name)));
+
+  const getExportPoseBindings = (req: ReturnType<typeof currentRequirements>): ArmdPoseBinding[] => {
+    const out: ArmdPoseBinding[] = [];
+    for (const spec of workflowPoseSpecs(req)) {
+      const b = poseBindings.get(spec.name);
+      if (isValidPoseBinding(b)) out.push({ ...b, joint_names: [...b.joint_names!] });
+    }
+    return out;
+  };
+
+  const verifyExistingBindingsAgainstPoses = (
+    poses: ReadonlyArray<ArmdPoseEntry>,
+    req: ReturnType<typeof currentRequirements>,
+    skipPoseName?: string
+  ) => {
+    const byName = new Map<string, ArmdPoseEntry>();
+    for (const rawPose of poses) {
+      const pose = rawPose as ArmdPoseEntry;
+      if (pose && typeof pose.name === 'string') {
+        byName.set(pose.name, pose);
+      }
+    }
+    const reqNames = new Set(workflowPoseSpecs(req).map((p) => p.name));
+    for (const reqName of reqNames) {
+      const entry = byName.get(reqName);
+      if (entry && entry.stale !== undefined && entry.stale !== null && entry.stale !== false) {
+        poseBindings.delete(reqName);
+        poseVerificationBlocked = true;
+        poseVerificationError = `DATA_STALE: Pose '${reqName}' is marked stale; re-teach before exporting.`;
+        return;
+      }
+    }
+    for (const [verifiedName, expected] of poseBindings.entries()) {
+      if (verifiedName === skipPoseName || !reqNames.has(verifiedName as any)) continue;
+      const actual = byName.get(verifiedName);
+      if (!actual) {
+        poseVerificationBlocked = true;
+        poseVerificationError = `POSE_DRIFT_DETECTED: Previously verified pose '${verifiedName}' missing in readback.`;
+        return;
+      }
+      const actualId = String(actual.pose_id ?? actual.id ?? '').trim();
+      const actualSha = typeof actual.content_sha256 === 'string' ? actual.content_sha256.trim() : '';
+      const actualJoints = isValidJointNames(actual.joint_names) ? actual.joint_names : null;
+      const jointsMatch =
+        actualJoints !== null &&
+        actualJoints.length === (expected.joint_names?.length ?? 0) &&
+        actualJoints.every((j, idx) => j === expected.joint_names?.[idx]);
+      if (actualId !== expected.pose_id || actualSha !== expected.content_sha256 || !jointsMatch) {
+        poseVerificationBlocked = true;
+        poseVerificationError = `POSE_DRIFT_DETECTED: Previously verified pose '${verifiedName}' changed on device; re-verify before exporting.`;
+        return;
+      }
+    }
+  };
 
   const isStaleWorkspace = () =>
     opts.workspaceRevision !== undefined &&
@@ -753,6 +860,20 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
       render();
     });
 
+    const formatWizardCliCommands = (sceneId: string) => {
+      const norm = normalizeArmdHttpUrl(armdUrl);
+      const fullEndpoint = norm.ok ? norm.url.replace(/\/+$/, '') : 'http://192.168.42.1:8765';
+      const base = buildCliDeployCommands(sceneId, norm.ok ? norm.hostname : '192.168.42.1');
+      const quotedEndpoint = /[^A-Za-z0-9._:/-]/.test(fullEndpoint)
+        ? `'${fullEndpoint.replace(/'/g, "'\\''")}'`
+        : fullEndpoint;
+      return {
+        ...base,
+        applyProfile: `REBOT_HOST=${quotedEndpoint} rebot-scene apply-profile deploy_profile.json --yes`,
+        runPc: `REBOT_HOST=${quotedEndpoint} python3 main.py`,
+      };
+    };
+
     const probeBtn = el('button', {
       type: 'button',
       class: 'btn btn-primary btn-sm',
@@ -760,14 +881,25 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
     }, [probing ? t('realArm.probing') : t('realArm.probeBtn')]);
     probeBtn.disabled = probing || runningFirstCycle;
     probeBtn.addEventListener('click', () => {
+      const norm = normalizeArmdHttpUrl(armdUrl);
+      const prevProbedUrl = probedUrl;
+      const isSameEndpoint = Boolean(norm.ok && prevProbedUrl && norm.url === prevProbedUrl);
       const myProbeSeq = ++probeSeq;
       syncSeq++;
-      resetEndpointState();
+      if (!isSameEndpoint) {
+        resetEndpointState();
+      } else {
+        visionSeq++;
+        testingVision = false;
+        busyPoseName = null;
+        probe = null;
+        actionError = null;
+        leasePreemptHolder = null;
+      }
       probing = true;
       render();
       void (async () => {
         try {
-          const norm = normalizeArmdHttpUrl(armdUrl);
           if (!norm.ok) {
             throw new Error(norm.error);
           }
@@ -778,6 +910,11 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
           if (nextProbe.reachable) {
             probedUrl = getEndpointUrl();
             opts.onArmdUrlChange?.(probedUrl);
+            if (isSameEndpoint) {
+              poseVerificationBlocked = false;
+              poseVerificationError = null;
+            }
+            verifyExistingBindingsAgainstPoses(nextProbe.poses as ArmdPoseEntry[], currentRequirements());
           } else {
             probedUrl = null;
           }
@@ -822,20 +959,118 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
       )
     );
 
-    const cliCmds = buildCliDeployCommands(
-      req.templateId,
-      (() => {
-        const norm = normalizeArmdHttpUrl(armdUrl);
-        return norm.ok ? norm.hostname : '192.168.42.1';
-      })()
-    );
+    const cliCmds = formatWizardCliCommands(req.templateId);
     const cliExportBtn = el('button', {
       type: 'button',
       class: 'btn btn-sm',
       'data-testid': 'wizard-cli-export-btn',
     }, [t('realArm.exportZipBtn')]);
-    cliExportBtn.disabled = isStaleWorkspace() || runningFirstCycle;
-    cliExportBtn.addEventListener('click', () => opts.onExportZip());
+    cliExportBtn.disabled =
+      isStaleWorkspace() || runningFirstCycle || poseVerificationBlocked || !areAllWorkflowPosesVerified(req);
+    cliExportBtn.addEventListener('click', () => {
+      const reqNow = currentRequirements();
+      if (isStaleWorkspace() || runningFirstCycle || poseVerificationBlocked || !areAllWorkflowPosesVerified(reqNow)) {
+        return;
+      }
+      opts.onExportZip(getExportPoseBindings(reqNow));
+    });
+
+    const authState =
+      typeof (adapter as any).getAuthState === 'function' ? (adapter as any).getAuthState() : null;
+    const authEnforced = Boolean((probe as any)?.authEnforced ?? authState?.authEnforced);
+    let authCard: HTMLElement | null = null;
+    if (probe?.reachable && authEnforced) {
+      const unlocked = Boolean(authState?.hasToken && authState?.role === 'operator');
+      const pinInput = el('input', {
+        type: 'password',
+        class: 'wizard-url-input mono',
+        'data-testid': 'wizard-operator-pin',
+        placeholder: 'Operator PIN',
+        'aria-label': 'Operator PIN',
+      }) as HTMLInputElement;
+      pinInput.value = operatorPinDraft;
+      pinInput.disabled = authBusy || runningFirstCycle || unlocked;
+      pinInput.addEventListener('input', () => {
+        operatorPinDraft = pinInput.value;
+      });
+
+      const unlockBtn = el('button', {
+        type: 'button',
+        class: 'btn btn-primary btn-sm',
+        'data-testid': 'wizard-unlock-btn',
+      }, [authBusy ? '...' : unlocked ? 'Unlocked' : 'Unlock']);
+      unlockBtn.disabled = authBusy || runningFirstCycle || unlocked;
+      unlockBtn.addEventListener('click', () => {
+        if (authBusy || unlocked || typeof (adapter as any).unlockOperator !== 'function') return;
+        const myProbeSeq = probeSeq;
+        authBusy = true;
+        actionError = null;
+        render();
+        void (async () => {
+          try {
+            const res = await (adapter as any).unlockOperator(operatorPinDraft);
+            if (closed || myProbeSeq !== probeSeq) return;
+            operatorPinDraft = '';
+            if (!res?.ok) {
+              actionError = {
+                code: res?.code || 'AUTH_FAILED',
+                message: res?.error || 'Operator unlock failed.',
+              };
+            }
+          } catch (err) {
+            if (closed || myProbeSeq !== probeSeq) return;
+            handleLeaseOrActionError(err);
+          } finally {
+            if (!closed && myProbeSeq === probeSeq) {
+              authBusy = false;
+              render();
+            }
+          }
+        })();
+      });
+
+      const lockBtn = el('button', {
+        type: 'button',
+        class: 'btn btn-sm',
+        'data-testid': 'wizard-lock-btn',
+      }, ['Lock']);
+      lockBtn.disabled = authBusy || runningFirstCycle || !unlocked;
+      lockBtn.addEventListener('click', () => {
+        if (authBusy || !unlocked || typeof (adapter as any).lockOperator !== 'function') return;
+        authBusy = true;
+        render();
+        void (adapter as any)
+          .lockOperator()
+          .then((revoked: boolean | void) => {
+            if (!closed && revoked === false) {
+              actionError = {
+                code: 'LOCK_REVOKE_FAILED',
+                message: 'Failed to revoke operator session on device.',
+              };
+            }
+          })
+          .catch((err: any) => {
+            if (!closed) {
+              handleLeaseOrActionError(err);
+            }
+          })
+          .finally(() => {
+            if (!closed) {
+              authBusy = false;
+              render();
+            }
+          });
+      });
+
+      authCard = el('div', { class: 'wizard-card', 'data-testid': 'wizard-auth-card' }, [
+        el('div', { class: 'wizard-url-row' }, [
+          el('label', { class: 'wizard-field-label' }, ['Operator PIN']),
+          pinInput,
+          unlockBtn,
+          lockBtn,
+        ]),
+      ]);
+    }
 
     const cliDetails = el('details', { class: 'wizard-cli-details' }, [
       el('summary', {}, [t('realArm.offlineCliTitle')]),
@@ -851,6 +1086,7 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
         urlInput,
         probeBtn,
       ]),
+      ...(authCard ? [authCard] : []),
       reqPills,
       checklist,
       cliDetails,
@@ -951,14 +1187,16 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
 
   const renderStep3 = (req: ReturnType<typeof currentRequirements>, evalRes: ReturnType<typeof currentEvaluation>): HTMLElement[] => {
     const savedSet = new Set((probe?.poses ?? []).map((p) => p.name));
-    const poseCards = req.requiredPoses.map((pose) => {
-      const isSaved = savedSet.has(pose.name);
-      const isBusy = busyPoseName === pose.name;
+    const poseCards = workflowPoseSpecs(req).map((pose) => {
+      const poseName = pose.name;
+      const isSaved = savedSet.has(poseName);
+      const bound = poseBindings.get(poseName);
+      const isBusy = busyPoseName === poseName;
 
       const previewBtn = el('button', {
         type: 'button',
         class: 'btn btn-sm',
-        'data-testid': `wizard-pose-move-${pose.name}`,
+        'data-testid': `wizard-pose-move-${poseName}`,
       }, [t('realArm.posePreview')]);
       previewBtn.disabled =
         !isProfileSynced() ||
@@ -971,11 +1209,11 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
           return;
         }
         void (async () => {
-          busyPoseName = pose.name;
+          busyPoseName = poseName;
           actionError = null;
           render();
           try {
-            await adapter.moveToPose(pose.name, req.firstRunSpeedScale);
+            await adapter.moveToPose(poseName, req.firstRunSpeedScale);
           } catch (err) {
             handleLeaseOrActionError(err);
           } finally {
@@ -988,35 +1226,122 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
       const saveBtn = el('button', {
         type: 'button',
         class: 'btn btn-primary btn-sm',
-        'data-testid': `wizard-pose-save-${pose.name}`,
+        'data-testid': `wizard-pose-save-${poseName}`,
       }, [isBusy ? '...' : t('realArm.poseSave')]);
       saveBtn.disabled = !evalRes.canTeachPoses || Boolean(busyPoseName) || runningFirstCycle;
       saveBtn.addEventListener('click', () => {
+        const myProbeSeq = probeSeq;
+        const myEndpoint = getEndpointUrl();
+        const myEndpointGen =
+          typeof (adapter as any).getEndpointGeneration === 'function'
+            ? (adapter as any).getEndpointGeneration()
+            : null;
+        const isStaleSaveContext = () =>
+          closed ||
+          myProbeSeq !== probeSeq ||
+          myEndpoint !== getEndpointUrl() ||
+          (myEndpointGen !== null && (adapter as any).getEndpointGeneration() !== myEndpointGen);
+
         void (async () => {
-          busyPoseName = pose.name;
+          busyPoseName = poseName;
           actionError = null;
+          poseVerificationError = null;
           render();
           try {
-            await adapter.savePose(pose.name);
-            const poses = await adapter.listPoses();
+            const ack = await adapter.savePose(poseName);
+            if (isStaleSaveContext()) return;
+            const ackPose = ack?.pose && typeof ack.pose === 'object' ? ack.pose : null;
+            const ackPoseId = String(ack?.pose_id ?? ackPose?.pose_id ?? ackPose?.id ?? '').trim();
+            const ackSha = String(ack?.content_sha256 ?? ackPose?.content_sha256 ?? '').trim();
+
+            const poses = (await adapter.listPoses()) as ArmdPoseEntry[];
+            if (isStaleSaveContext()) return;
             if (probe) probe = { ...probe, poses };
+
+            const readback = poses.find((p) => p.name === poseName);
+            if (!readback) {
+              const err: any = new Error(`Pose '${poseName}' missing from GET /api/v1/poses readback.`);
+              err.code = 'POSE_NOT_FOUND';
+              throw err;
+            }
+            if (readback.stale !== undefined && readback.stale !== null && readback.stale !== false) {
+              const err: any = new Error(`Pose '${poseName}' is marked stale in readback.`);
+              err.code = 'DATA_STALE';
+              throw err;
+            }
+            const readbackSha = typeof readback.content_sha256 === 'string' ? readback.content_sha256.trim() : '';
+            if (!ackSha || !SHA256_HEX_RE.test(ackSha)) {
+              const err: any = new Error(`Pose '${poseName}' save ack missing valid content_sha256.`);
+              err.code = 'POSE_HASH_MISSING';
+              throw err;
+            }
+            if (!readbackSha || !SHA256_HEX_RE.test(readbackSha)) {
+              const err: any = new Error(`Pose '${poseName}' readback missing valid content_sha256.`);
+              err.code = 'POSE_HASH_MISSING';
+              throw err;
+            }
+            if (readbackSha !== ackSha) {
+              const err: any = new Error(
+                `Pose '${poseName}' content_sha256 mismatch (ack=${ackSha}, readback=${readbackSha}).`
+              );
+              err.code = 'POSE_HASH_MISMATCH';
+              throw err;
+            }
+            const readbackId = String(readback.pose_id ?? readback.id ?? '').trim();
+            if (!ackPoseId || !readbackId || readbackId !== ackPoseId) {
+              const err: any = new Error(
+                `Pose '${poseName}' pose_id mismatch (ack=${ackPoseId || 'missing'}, readback=${readbackId || 'missing'}).`
+              );
+              err.code = 'POSE_ID_MISMATCH';
+              throw err;
+            }
+            if (!isValidJointNames(readback.joint_names)) {
+              const err: any = new Error(
+                `Pose '${poseName}' GET /api/v1/poses readback missing valid string-array joint_names.`
+              );
+              err.code = 'POSE_JOINTS_MISSING';
+              throw err;
+            }
+
+            poseBindings.set(poseName, {
+              name: poseName,
+              role: poseName === 'home' ? 'home' : pose.role,
+              pose_id: readbackId,
+              content_sha256: readbackSha,
+              joint_names: [...readback.joint_names],
+            });
+            poseVerificationBlocked = false;
+            poseVerificationError = null;
+            verifyExistingBindingsAgainstPoses(poses, currentRequirements(), poseName);
           } catch (err) {
+            if (isStaleSaveContext()) return;
+            poseBindings.delete(poseName);
+            poseVerificationBlocked = true;
+            const parsed = readErrorMessage(err);
+            poseVerificationError = `${parsed.code}: ${parsed.message}`;
             handleLeaseOrActionError(err);
           } finally {
-            busyPoseName = null;
-            if (!closed) render();
+            if (!closed && myProbeSeq === probeSeq) {
+              busyPoseName = null;
+              render();
+            }
           }
         })();
       });
 
       return el('div', {
         class: `wizard-pose-card ${isSaved ? 'is-saved' : 'is-missing'}`,
-        'data-testid': `wizard-pose-${pose.name}`,
+        'data-testid': `wizard-pose-${poseName}`,
+        ...(bound ? { 'data-pose-id': bound.pose_id, 'data-pose-sha256': bound.content_sha256 } : {}),
       }, [
         el('div', { class: 'wizard-pose-info' }, [
           el('span', { class: 'wizard-pose-name' }, [pick(pose.labelZh, pose.labelEn)]),
           el('span', { class: `wizard-preflight-badge mono ${isSaved ? 'is-pass' : 'is-block'}` }, [
-            isSaved ? t('realArm.poseSaved') : t('realArm.poseMissing'),
+            bound
+              ? `${t('realArm.poseSaved')} (${bound.content_sha256.slice(0, 8)})`
+              : isSaved
+                ? t('realArm.poseSaved')
+                : t('realArm.poseMissing'),
           ]),
         ]),
         el('div', { class: 'wizard-pose-actions' }, [previewBtn, saveBtn]),
@@ -1025,6 +1350,15 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
 
     const sections: HTMLElement[] = [
       el('p', { class: 'wizard-muted' }, [t('realArm.poseHint')]),
+      ...(poseVerificationError
+        ? [
+            el('div', {
+              class: 'wizard-alert wizard-alert-block',
+              role: 'alert',
+              'data-testid': 'wizard-pose-binding-error',
+            }, [poseVerificationError]),
+          ]
+        : []),
       el('div', { class: 'wizard-pose-list' }, poseCards),
     ];
 
@@ -1162,9 +1496,21 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
       class: 'btn btn-primary',
       'data-testid': 'wizard-run-first-btn',
     }, [runningFirstCycle ? t('realArm.runningFirst') : t('realArm.runFirstBtn')]);
-    runBtn.disabled = !evalRes.canRunFirstCycle || runningFirstCycle;
+    runBtn.disabled =
+      !evalRes.canRunFirstCycle ||
+      runningFirstCycle ||
+      poseVerificationBlocked ||
+      !areAllWorkflowPosesVerified(req);
     runBtn.addEventListener('click', () => {
-      if (!currentEvaluation().canRunFirstCycle || runningFirstCycle) return;
+      const reqNow = currentRequirements();
+      if (
+        !currentEvaluation().canRunFirstCycle ||
+        runningFirstCycle ||
+        poseVerificationBlocked ||
+        !areAllWorkflowPosesVerified(reqNow)
+      ) {
+        return;
+      }
       void (async () => {
         runningFirstCycle = true;
         activeRunBlockIdx = 0;
@@ -1227,8 +1573,15 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
       class: 'btn',
       'data-testid': 'wizard-export-zip-btn',
     }, [t('realArm.exportZipBtn')]);
-    exportBtn.disabled = isStaleWorkspace() || runningFirstCycle;
-    exportBtn.addEventListener('click', () => opts.onExportZip());
+    exportBtn.disabled =
+      isStaleWorkspace() || runningFirstCycle || poseVerificationBlocked || !areAllWorkflowPosesVerified(req);
+    exportBtn.addEventListener('click', () => {
+      const reqNow = currentRequirements();
+      if (isStaleWorkspace() || runningFirstCycle || poseVerificationBlocked || !areAllWorkflowPosesVerified(reqNow)) {
+        return;
+      }
+      opts.onExportZip(getExportPoseBindings(reqNow));
+    });
 
     const blockerHints =
       evalRes.blockers.length > 0
@@ -1244,7 +1597,17 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
           ])
         : null;
 
-    const cliCmds = buildCliDeployCommands(req.templateId);
+    const normCli = normalizeArmdHttpUrl(armdUrl);
+    const fullEndpointCli = normCli.ok ? normCli.url.replace(/\/+$/, '') : 'http://192.168.42.1:8765';
+    const quotedEndpointCli = /[^A-Za-z0-9._:/-]/.test(fullEndpointCli)
+      ? `'${fullEndpointCli.replace(/'/g, "'\\''")}'`
+      : fullEndpointCli;
+    const baseCliCmds = buildCliDeployCommands(req.templateId, normCli.ok ? normCli.hostname : '192.168.42.1');
+    const cliCmds = {
+      ...baseCliCmds,
+      applyProfile: `REBOT_HOST=${quotedEndpointCli} rebot-scene apply-profile deploy_profile.json --yes`,
+      runPc: `REBOT_HOST=${quotedEndpointCli} python3 main.py`,
+    };
 
     const items: Array<HTMLElement | null> = [
       ackRow,
@@ -1394,7 +1757,13 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
     runAbortCtl?.abort();
     document.removeEventListener('keydown', onKeyDown);
     backdrop.remove();
-    void adapter.releaseLease().catch(() => {}).finally(() => adapter.destroy().catch(() => {}));
+    const lockPromise =
+      typeof (adapter as any).lockOperator === 'function'
+        ? (adapter as any).lockOperator().catch(() => {})
+        : Promise.resolve();
+    void Promise.allSettled([adapter.releaseLease().catch(() => {}), lockPromise]).finally(() =>
+      adapter.destroy().catch(() => {})
+    );
     if (lastFocus && lastFocus.isConnected) {
       lastFocus.focus({ preventScroll: true });
     }
