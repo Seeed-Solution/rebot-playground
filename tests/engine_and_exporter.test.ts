@@ -874,21 +874,69 @@ describe('Privacy-safe Funnel Telemetry', () => {
 });
 
 describe('ArmdLiveAdapter Relative URLs & Lease Logic', () => {
-  it('resolves relative API and WS URLs cleanly without cross-origin leaks even at subpath', () => {
-    const adapter = new ArmdLiveAdapter();
-    adapter.init('./');
+  it('resolves relative API and WS URLs cleanly without cross-origin leaks even at subpath', async () => {
+    const origFetch = globalThis.fetch;
+    const hadWs = 'WebSocket' in globalThis;
+    const origWs = (globalThis as any).WebSocket;
+    (globalThis as any).WebSocket = undefined;
+    globalThis.fetch = (async () => ({ ok: false, status: 503, json: async () => ({}) }) as Response) as typeof fetch;
 
-    const apiUrl = adapter.resolveApiUrl('api/v1/sandbox/state');
-    expect(apiUrl).toBe('http://127.0.0.1:8080/api/v1/sandbox/state');
+    try {
+      const adapter = new ArmdLiveAdapter();
+      expect(adapter.getApiBaseUrl()).toBe('http://127.0.0.1:8765');
+      expect(adapter.resolveApiUrl('api/v1/sandbox/state')).toBe('http://127.0.0.1:8765/api/v1/sandbox/state');
+      expect(adapter.resolveWsUrl()).toBe('ws://127.0.0.1:8765/api/v1/ws?obs_hz=10');
 
-    const wsUrl = adapter.resolveWsUrl();
-    expect(wsUrl).toContain('api/v1/ws');
+      await adapter.init('./');
 
-    // Subpath resolution: in reverse proxy /rebot-cyclops/, api/v1 mounts at root origin
-    const subAdapter = new ArmdLiveAdapter();
-    subAdapter.init('/rebot-cyclops/', { apiBaseUrl: 'http://127.0.0.1:8080' });
-    expect(subAdapter.resolveApiUrl('api/v1/safety/describe')).toBe('http://127.0.0.1:8080/api/v1/safety/describe');
-    expect(subAdapter.resolveWsUrl()).toContain('api/v1/ws');
+      const apiUrl = adapter.resolveApiUrl('api/v1/sandbox/state');
+      expect(apiUrl).toBe('http://127.0.0.1:8765/api/v1/sandbox/state');
+
+      const wsUrl = adapter.resolveWsUrl();
+      expect(wsUrl).toBe('ws://127.0.0.1:8765/api/v1/ws?obs_hz=10');
+      expect(new URL(apiUrl).port).toBe(new URL(wsUrl).port);
+
+      // Explicit override (:8080) & subpath resolution: in reverse proxy /armd-proxy/, api/v1 resolves under subpath while WS uses host:port
+      const subAdapter = new ArmdLiveAdapter();
+      await subAdapter.init('/rebot-cyclops/', { apiBaseUrl: 'http://127.0.0.1:8080' });
+      expect(subAdapter.resolveApiUrl('api/v1/safety/describe')).toBe('http://127.0.0.1:8080/api/v1/safety/describe');
+      expect(subAdapter.resolveWsUrl()).toBe('ws://127.0.0.1:8080/api/v1/ws?obs_hz=10');
+
+      const proxyAdapter = new ArmdLiveAdapter();
+      await proxyAdapter.init('/rebot-cyclops/', { apiBaseUrl: 'https://robot.local:8080/armd-proxy' });
+      expect(proxyAdapter.resolveApiUrl('api/v1/safety/describe')).toBe('https://robot.local:8080/armd-proxy/api/v1/safety/describe');
+      expect(proxyAdapter.resolveWsUrl()).toBe('wss://robot.local:8080/api/v1/ws?obs_hz=10');
+
+      // ?armdUrl= query override with explicit :8080 and subpath preserves original semantics
+      const hadWin = 'window' in globalThis;
+      const hadLoc = 'location' in globalThis;
+      const origWin = (globalThis as any).window;
+      const origLoc = (globalThis as any).location;
+      try {
+        const fakeLoc = {
+          origin: 'http://127.0.0.1:5173',
+          protocol: 'http:',
+          hostname: '127.0.0.1',
+          search: '?armdUrl=http%3A%2F%2F192.168.42.1%3A8080%2Fsub',
+        };
+        (globalThis as any).window = { location: fakeLoc };
+        (globalThis as any).location = fakeLoc;
+
+        const queryAdapter = new ArmdLiveAdapter();
+        await queryAdapter.init('./');
+        expect(queryAdapter.resolveApiUrl('api/v1/observation')).toBe('http://192.168.42.1:8080/sub/api/v1/observation');
+        expect(queryAdapter.resolveWsUrl()).toBe('ws://192.168.42.1:8080/api/v1/ws?obs_hz=10');
+      } finally {
+        if (hadWin) (globalThis as any).window = origWin;
+        else delete (globalThis as any).window;
+        if (hadLoc) (globalThis as any).location = origLoc;
+        else delete (globalThis as any).location;
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+      if (hadWs) (globalThis as any).WebSocket = origWs;
+      else delete (globalThis as any).WebSocket;
+    }
   });
 
   it('handles WS lease flow: lease_rejected (LEASE_BUSY) -> preemptLease -> command -> action succeeded -> releaseLease', async () => {

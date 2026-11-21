@@ -1355,10 +1355,10 @@ export function evaluatePreflightChecks(params: {
       titleEn: mixed ? 'HTTPS Mixed Content Blocked' : 'armd Not Connected',
       detailZh: mixed
         ? `浏览器禁止在 HTTPS 页面中直连局域网 HTTP 地址（${probe?.apiBaseUrl}）。`
-        : `请填写设备地址（如 http://192.168.42.1:8080）并点击“连接并预检”。${probe?.error ? ` (${probe.error})` : ''}`,
+        : `请填写设备地址（如 http://192.168.42.1:8765）并点击“连接并预检”。${probe?.error ? ` (${probe.error})` : ''}`,
       detailEn: mixed
         ? `Browser blocks HTTP requests to ${probe?.apiBaseUrl} from an HTTPS page.`
-        : `Enter device URL (e.g. http://192.168.42.1:8080) and click Connect & Probe.${probe?.error ? ` (${probe.error})` : ''}`,
+        : `Enter device URL (e.g. http://192.168.42.1:8765) and click Connect & Probe.${probe?.error ? ` (${probe.error})` : ''}`,
       fixZh: mixed
         ? '请改用局域网 HTTP 同源地址打开本页面，或使用下方“离线 CLI 部署”导出 ZIP 执行。'
         : '确认机械臂已上电、armd 已启动且与电脑在同一网段。',

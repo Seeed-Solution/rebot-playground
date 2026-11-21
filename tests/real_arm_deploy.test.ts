@@ -450,7 +450,7 @@ describe('Real-Arm Requirements & Preflight Foolproofing Engine', () => {
 
     const healthyProbe: ArmdProbeResult = {
       reachable: true,
-      apiBaseUrl: 'http://192.168.42.1:8080',
+      apiBaseUrl: 'http://192.168.42.1:8765',
       robot: 'b601dm',
       dof: 7,
       capabilities: { poses: true, place: true, grasp: true, keepout: true },
@@ -722,7 +722,7 @@ describe('ArmdLiveAdapter Device Probe, Pose Teaching, Detection & Live Block Ru
 
     try {
       const adapter = new ArmdLiveAdapter();
-      adapter.configureEndpoint('http://192.168.42.1:8080');
+      adapter.configureEndpoint('http://192.168.42.1:8765');
       const probe = await adapter.probeDevice();
       expect(probe.reachable).toBe(true);
       expect(probe.robot).toBe('b601dm');
@@ -889,10 +889,10 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
       let capturedRunOpts: any = null;
       const fakeAdapter = {
         configureEndpoint: () => {},
-        getApiBaseUrl: () => 'http://192.168.42.1:8080',
+        getApiBaseUrl: () => 'http://192.168.42.1:8765',
         probeDevice: async (): Promise<ArmdProbeResult> => ({
           reachable: true,
-          apiBaseUrl: 'http://192.168.42.1:8080',
+          apiBaseUrl: 'http://192.168.42.1:8765',
           robot: 'b601dm',
           dof: 7,
           capabilities: { poses: true, place: true, grasp: true, keepout: true },
@@ -2037,7 +2037,7 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
   it('resets wizard sync/vision/safety state on endpoint change and aborts+stops running cycle on stale revision', async () => {
     await withTestDom(async ({ body }) => {
       const tpl = getTemplate('template_coffee')!;
-      let currentEndpoint = 'http://192.168.42.1:8080/';
+      let currentEndpoint = 'http://192.168.42.1:8765/';
       let rev = 1;
       let revCb: (() => void) | null = null;
       let stopCalled = 0;
@@ -2368,11 +2368,11 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
         const tpl = getTemplate('template_coffee')!;
         let moveCalls = 0;
         const fakeAdapter = {
-          getApiBaseUrl: () => 'http://192.168.42.1:8080/',
+          getApiBaseUrl: () => 'http://192.168.42.1:8765/',
           configureEndpoint: () => {},
           probeDevice: async () => ({
             reachable: true,
-            apiBaseUrl: 'http://192.168.42.1:8080/',
+            apiBaseUrl: 'http://192.168.42.1:8765/',
             capabilities: { poses: true, place: true, grasp: true, keepout: true },
             safety: { limits: { action_speed_max: 0.3 }, hardware: { physical_estop: false } },
             poses: [{ name: 'scan' }, { name: 'primary' }],
@@ -4139,6 +4139,82 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
       expect(
         shouldAppendActualTrailPoint(last, [0.25 + ACTUAL_TRAIL_MIN_STEP_M * 1.5, -0.1, 0.14])
       ).toBe(true);
+    });
+  });
+
+  describe('armd default port 8765 & explicit URL override parity', () => {
+    it('uses 8765 as the default armd port in adapter, modals, and preflight prompts', async () => {
+      const adapter = new ArmdLiveAdapter();
+      expect(adapter.getApiBaseUrl()).toBe('http://127.0.0.1:8765');
+      expect(adapter.resolveApiUrl('api/v1/observation')).toBe('http://127.0.0.1:8765/api/v1/observation');
+      expect(adapter.resolveWsUrl()).toBe('ws://127.0.0.1:8765/api/v1/ws?obs_hz=10');
+
+      const req = deriveRealArmRequirements({
+        templateId: 'template_coffee',
+        config: { ...getTemplate('template_coffee')!.initialConfig, toolId: 'default' },
+        blocks: [{ id: 'p1', kind: 'pick' }, { id: 'pl1', kind: 'place', target: 'primary' }],
+      });
+      const disconnectedEval = evaluatePreflightChecks({
+        requirements: req,
+        probe: null,
+        sandboxPassed: true,
+        safetyAck: false,
+      });
+      const connItem = disconnectedEval.items.find((i) => i.id === 'connection')!;
+      expect(connItem.detailZh).toContain('http://192.168.42.1:8765');
+      expect(connItem.detailEn).toContain('http://192.168.42.1:8765');
+
+      await withTestDom(async ({ body }) => {
+        const importModal = openCustomAssetImportModal({ onApply: () => {} });
+        const importInput = body.querySelector('[data-testid="import-armd-url-input"]') as TestDomNode;
+        expect(importInput.value).toBe('http://192.168.42.1:8765');
+        expect(importInput.getAttribute('placeholder')).toBe('http://192.168.42.1:8765');
+        importModal.close();
+
+        const wiz = openRealArmWizardModal({
+          templateId: 'template_coffee',
+          config: { ...getTemplate('template_coffee')!.initialConfig, toolId: 'default' },
+          scene: { dividerHeightMm: 50, aoiColumnEnabled: false, shuttleMode: 'off', jitterMm: 0, ngRatePct: 0 },
+          blocks: [{ id: 'p1', kind: 'pick' }, { id: 'pl1', kind: 'place', target: 'primary' }],
+          sandboxPassed: true,
+          onExportZip: () => {},
+        });
+        const wizInput = body.querySelector('[data-testid="wizard-armd-url"]') as TestDomNode;
+        expect(wizInput.value).toBe('http://192.168.42.1:8765');
+        expect(wizInput.getAttribute('placeholder')).toBe('http://192.168.42.1:8765');
+        wiz.close();
+      });
+    });
+
+    it('preserves explicit :8080 and subpath overrides and keeps HTTP/WS ports consistent', async () => {
+      const adapter = new ArmdLiveAdapter();
+      adapter.configureEndpoint('http://192.168.42.1:8080/armd-proxy');
+      expect(adapter.resolveApiUrl('api/v1/safety/describe')).toBe(
+        'http://192.168.42.1:8080/armd-proxy/api/v1/safety/describe'
+      );
+      expect(adapter.resolveWsUrl()).toBe('ws://192.168.42.1:8080/api/v1/ws?obs_hz=10');
+      expect(new URL(adapter.resolveApiUrl('api/v1/safety/describe')).port).toBe(
+        new URL(adapter.resolveWsUrl()).port
+      );
+
+      adapter.configureEndpoint('https://armd.local:8443/edge');
+      expect(adapter.resolveApiUrl('api/v1/observation')).toBe('https://armd.local:8443/edge/api/v1/observation');
+      expect(adapter.resolveWsUrl()).toBe('wss://armd.local:8443/api/v1/ws?obs_hz=10');
+
+      await withTestDom(async ({ body }) => {
+        const wiz = openRealArmWizardModal({
+          templateId: 'template_coffee',
+          config: { ...getTemplate('template_coffee')!.initialConfig, toolId: 'default' },
+          scene: { dividerHeightMm: 50, aoiColumnEnabled: false, shuttleMode: 'off', jitterMm: 0, ngRatePct: 0 },
+          blocks: [{ id: 'p1', kind: 'pick' }, { id: 'pl1', kind: 'place', target: 'primary' }],
+          sandboxPassed: true,
+          defaultArmdUrl: 'http://192.168.42.1:8080/custom-armd',
+          onExportZip: () => {},
+        });
+        const wizInput = body.querySelector('[data-testid="wizard-armd-url"]') as TestDomNode;
+        expect(wizInput.value).toBe('http://192.168.42.1:8080/custom-armd');
+        wiz.close();
+      });
     });
   });
 });

@@ -695,7 +695,7 @@ class App {
     const candidate =
       this.lastArmdUrl ??
       (this.adapter instanceof ArmdLiveAdapter ? this.adapter.getApiBaseUrl() : null) ??
-      'http://192.168.42.1:8080/';
+      'http://192.168.42.1:8765/';
     const norm = normalizeArmdHttpUrl(candidate);
     if (!norm.ok) {
       throw new BridgeRpcError('INVALID_PARAMS', norm.error);

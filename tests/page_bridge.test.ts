@@ -34,7 +34,7 @@ import {
   validateSandboxPatch,
 } from '../src/engine/sandboxSpec.ts';
 import { buildDeployProfileJson, generateSandboxPythonScript } from '../src/exporter/zipExporter.ts';
-import { setLang } from '../src/i18n/index.ts';
+import { setLang, t } from '../src/i18n/index.ts';
 import { buildSandboxWorkbench } from '../src/ui/SandboxWorkbench.ts';
 
 class MockWebSocket implements PageBridgeWebSocketLike {
@@ -1186,6 +1186,13 @@ describe('SandboxWorkbench Page Bridge Pairing UI', () => {
       const badge2 = wb2.querySelector('[data-testid="sandbox-bridge-badge"]')!;
       expect(badge2.getAttribute('aria-expanded')).toBe('true');
       const input2 = wb2.querySelector('[data-testid="bridge-code-input"]')!;
+      expect(input2.getAttribute('placeholder')).toBe('127.0.0.1:8080:token');
+      expect(t('sandbox.bridge.codePlaceholder')).toBe('127.0.0.1:8080:token');
+      expect(t('sandbox.bridge.errorInvalidTarget')).toContain('127.0.0.1:8080:token');
+      setLang('zh');
+      expect(t('sandbox.bridge.codePlaceholder')).toBe('127.0.0.1:8080:token');
+      expect(t('sandbox.bridge.errorInvalidTarget')).toContain('127.0.0.1:8080:token');
+      setLang('en');
       const err2 = wb2.querySelector('[data-testid="bridge-inline-error"]')!;
       expect(err2.children.join('')).toContain('Only loopback hosts');
       input2.value = '127.0.0.1:8080:my_tok';
@@ -1388,13 +1395,33 @@ describe('SandboxWorkbench Page Bridge Pairing UI', () => {
     expect(origAsset.keepoutBoxes[0].min[0]).toBe(0.15);
     expect(origAsset.requiredHardwareIo).toEqual(['vacuum']);
 
-    // 5. normalizeArmdHttpUrl rejects non-http/credential URLs while accepting valid LAN http/https URLs
+    // 5. normalizeArmdHttpUrl rejects non-http/credential URLs while accepting valid LAN http/https URLs (default 8765 & explicit :8080/subpath)
+    expect(normalizeArmdHttpUrl('http://192.168.42.1:8765')).toMatchObject({
+      ok: true,
+      url: 'http://192.168.42.1:8765/',
+    });
+    expect(normalizeArmdHttpUrl('http://192.168.42.1:8080/proxy?token=1')).toMatchObject({
+      ok: true,
+      url: 'http://192.168.42.1:8080/proxy/',
+    });
     expect(normalizeArmdHttpUrl('http://192.168.42.1:8080')).toMatchObject({
       ok: true,
       url: 'http://192.168.42.1:8080/',
     });
     expect(normalizeArmdHttpUrl('javascript:alert(1)').ok).toBe(false);
-    expect(normalizeArmdHttpUrl('http://user:pass@192.168.42.1:8080').ok).toBe(false);
+    expect(normalizeArmdHttpUrl('http://user:pass@192.168.42.1:8765').ok).toBe(false);
+
+    // 6. SANDBOX_BRIDGE_METHODS armd schemas/examples use 8765 while PageBridge pairing gateway keeps :8080
+    const listPacks = SANDBOX_BRIDGE_METHODS.find((m) => m.name === 'listArmdSandboxPacks')!;
+    const loadScene = SANDBOX_BRIDGE_METHODS.find((m) => m.name === 'loadArmdSandboxScene')!;
+    expect(listPacks.inputSchema.properties.armdUrl.description).toContain('http://192.168.42.1:8765');
+    expect(listPacks.examples).toEqual([{ armdUrl: 'http://127.0.0.1:8765' }]);
+    expect(loadScene.examples).toEqual([{ sceneId: 'pcb_suction', armdUrl: 'http://127.0.0.1:8765' }]);
+
+    expect(parseConnectTarget('127.0.0.1:8080:tok_check')).toMatchObject({
+      port: 8080,
+      wsUrl: 'ws://127.0.0.1:8080/api/gateway/page/ws?pair=tok_check',
+    });
 
     // 6. exportArtifact deep-clones deployProfile.poses so external mutation never leaks to state.config.taughtPoses (Medium #16)
     const ctrl = makeTestController();

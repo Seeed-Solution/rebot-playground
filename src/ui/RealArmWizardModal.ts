@@ -65,7 +65,7 @@ function defaultEndpointUrl(): string {
       return location.origin;
     }
   }
-  return 'http://192.168.42.1:8080';
+  return 'http://192.168.42.1:8765';
 }
 
 function readErrorMessage(err: unknown): { code: string; message: string } {
@@ -148,7 +148,7 @@ export function openCustomAssetImportModal(opts: CustomAssetImportOptions): { cl
     type: 'text',
     class: 'wizard-url-input mono',
     'data-testid': 'import-armd-url-input',
-    placeholder: 'http://192.168.42.1:8080',
+    placeholder: 'http://192.168.42.1:8765',
     'aria-label': t('realArm.urlLabel'),
   }) as HTMLInputElement;
   armdUrlInput.value = armdUrl;
@@ -740,7 +740,7 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
       type: 'text',
       class: 'wizard-url-input mono',
       'data-testid': 'wizard-armd-url',
-      placeholder: 'http://192.168.42.1:8080',
+      placeholder: 'http://192.168.42.1:8765',
       'aria-label': t('realArm.urlLabel'),
     }) as HTMLInputElement;
     urlInput.value = armdUrl;

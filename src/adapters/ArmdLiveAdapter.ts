@@ -33,9 +33,9 @@ const SANDBOX_PACK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 export class ArmdLiveAdapter implements SimAdapter {
   public readonly mode: SimMode = 'armd';
   private baseUrl = './';
-  private apiBaseUrl = 'http://127.0.0.1:8080';
+  private apiBaseUrl = 'http://127.0.0.1:8765';
   private ws: WebSocket | null = null;
-  private wsUrl = 'ws://127.0.0.1:8080/api/v1/ws?obs_hz=10';
+  private wsUrl = 'ws://127.0.0.1:8765/api/v1/ws?obs_hz=10';
   private connected = false;
 
   private clientId = `cyclops_${Math.random().toString(36).substring(2, 9)}`;
@@ -147,7 +147,7 @@ export class ArmdLiveAdapter implements SimAdapter {
       const wsProto = u.protocol === 'https:' ? 'wss:' : 'ws:';
       this.wsUrl = `${wsProto}//${u.host}/api/v1/ws?obs_hz=10`;
     } catch (_) {
-      this.wsUrl = 'ws://127.0.0.1:8080/api/v1/ws?obs_hz=10';
+      this.wsUrl = 'ws://127.0.0.1:8765/api/v1/ws?obs_hz=10';
     }
   }
 
@@ -175,7 +175,7 @@ export class ArmdLiveAdapter implements SimAdapter {
     }
 
     if (!chosenApi) {
-      chosenApi = 'http://127.0.0.1:8080';
+      chosenApi = 'http://127.0.0.1:8765';
     }
 
     this.apiBaseUrl = chosenApi.endsWith('/') ? chosenApi : `${chosenApi}/`;
@@ -185,13 +185,13 @@ export class ArmdLiveAdapter implements SimAdapter {
       const wsProto = u.protocol === 'https:' ? 'wss:' : 'ws:';
       this.wsUrl = `${wsProto}//${u.host}/api/v1/ws?obs_hz=10`;
     } catch (_) {
-      this.wsUrl = 'ws://127.0.0.1:8080/api/v1/ws?obs_hz=10';
+      this.wsUrl = 'ws://127.0.0.1:8765/api/v1/ws?obs_hz=10';
     }
   }
 
   private toFetchUrl(url: string): string {
     if (typeof window === 'undefined' && !url.startsWith('http://') && !url.startsWith('https://')) {
-      return new URL(url, 'http://127.0.0.1:8080/').href;
+      return new URL(url, 'http://127.0.0.1:8765/').href;
     }
     return url;
   }

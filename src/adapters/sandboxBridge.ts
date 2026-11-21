@@ -296,10 +296,10 @@ export const SANDBOX_BRIDGE_METHODS: MethodDescriptor[] = [
       type: 'object',
       additionalProperties: false,
       properties: {
-        armdUrl: { type: 'string', description: 'Optional armd HTTP base URL (e.g. http://192.168.42.1:8080).' },
+        armdUrl: { type: 'string', description: 'Optional armd HTTP base URL (e.g. http://192.168.42.1:8765).' },
       },
     },
-    examples: [{ armdUrl: 'http://127.0.0.1:8080' }],
+    examples: [{ armdUrl: 'http://127.0.0.1:8765' }],
     timeoutMs: 10000,
   },
   {
@@ -314,7 +314,7 @@ export const SANDBOX_BRIDGE_METHODS: MethodDescriptor[] = [
         armdUrl: { type: 'string', description: 'Optional armd HTTP base URL.' },
       },
     },
-    examples: [{ sceneId: 'pcb_suction', armdUrl: 'http://127.0.0.1:8080' }],
+    examples: [{ sceneId: 'pcb_suction', armdUrl: 'http://127.0.0.1:8765' }],
     timeoutMs: 15000,
   },
 ];
