@@ -36,13 +36,19 @@ import {
   type PageBridgeStatus,
 } from './adapters/pageBridgeClient.ts';
 import {
+  ALL_LEVELS,
   LEVELS,
   SANDBOX_TEMPLATES,
   computeFeasibilityAndBom,
+  evaluateL7FaultTriage,
+  evaluateL7PosePreflight,
   evaluateLevelPass,
   getTemplate,
   inferFaultSlots,
+  isLiveArmMotionBlockedForLevel,
   resolveVisionPipeline,
+  type ExtendedLevelSpec,
+  type L7RehearsalChecklistState,
 } from './engine/levels.ts';
 import {
   blocksToJobConfigPatch,
@@ -63,6 +69,7 @@ import {
   createSandboxStore,
   type SandboxProjectCustomPackMeta,
   type SandboxProjectRecord,
+  type SaveSandboxProjectInput,
 } from './storage/sandboxStore.ts';
 import { ensureFailureVisual } from './engine/failureCatalog.ts';
 import {
@@ -93,6 +100,7 @@ import { BomModal } from './ui/BomModal.ts';
 import { PolicyPip } from './ui/PolicyPip.ts';
 import { ArmdOverlay } from './ui/ArmdOverlay.ts';
 import { openCustomAssetImportModal, openRealArmWizardModal } from './ui/RealArmWizardModal.ts';
+import { OnboardingTour } from './ui/OnboardingTour.ts';
 import { el, fmt } from './ui/dom.ts';
 import {
   SCENE_PREVIEWS,
@@ -188,6 +196,7 @@ class App {
   });
   private readonly bom: BomModal;
   private readonly armd: ArmdOverlay | null = null;
+  private readonly onboardingTour: OnboardingTour;
   private readonly missionSlot: HTMLElement;
   private readonly statusSlot: HTMLElement;
   private readonly resultSlot: HTMLElement;
@@ -234,6 +243,7 @@ class App {
   private activeSandboxProjectId: string | null = null;
   private sandboxStorageBackend: 'indexeddb' | 'memory' = 'indexeddb';
   private sandboxSaveTimer = 0;
+  private sandboxSaveToken = 0;
   private restoringSandboxProject = false;
   private initialSandboxRestored = false;
   private sandboxScene: SandboxSceneSpec = defaultSandboxSceneForTemplate('template_pcb');
@@ -261,6 +271,25 @@ class App {
   private lastAttemptedBridgeTarget: string | null = null;
   private bridgeStatusUnsub: (() => void) | null = null;
   private workspaceRevision = 0;
+  private l7RehearsalState: {
+    pinPhase: 'locked' | 'unlocked' | 'done';
+    leasePhase: 'free' | 'acquired' | 'done';
+    faultScenario: 'WATCHDOG_TIMEOUT' | 'COLLISION';
+    faultFeedback: string | null;
+    faultDone: boolean;
+    preflightCase: 'valid' | 'mismatch' | 'stale';
+    preflightFeedback: string | null;
+    preflightDone: boolean;
+  } = {
+    pinPhase: 'locked',
+    leasePhase: 'free',
+    faultScenario: 'WATCHDOG_TIMEOUT',
+    faultFeedback: null,
+    faultDone: false,
+    preflightCase: 'valid',
+    preflightFeedback: null,
+    preflightDone: false,
+  };
   private mutationToken = 0;
   private applyingAsset = false;
   private wizardRevisionListeners = new Set<() => void>();
@@ -341,11 +370,29 @@ class App {
 
     this.deck = new LoadoutDeck((slot) => this.setSlotOpen(this.openSlot === slot ? null : slot, false, true));
 
+    this.onboardingTour = new OnboardingTour({
+      onAction: (stepIdx) => {
+        if (stepIdx === 0) {
+          this.viewport?.resetView();
+          if (this.unlockedSlots().has('tool')) {
+            this.setSlotOpen('tool', false, true);
+          }
+        } else if (stepIdx === 1) {
+          if (!this.running && !this.loading && !this.applyingAsset && !this.loadError) {
+            this.track(this.runCycle().then(() => {}));
+          }
+        } else if (stepIdx === 2) {
+          void this.setMode('sandbox');
+        }
+      },
+    });
+
     const pipWrap = el('div', { class: 'pip-anchor' }, [this.pip.root]);
     this.dockBar = el('nav', { class: 'dock-bar' });
     this.hudLayer = el('div', { class: 'hud-layer' }, [
       this.header.root,
       el('div', { class: 'hud-mid' }, [this.hudLeft, pipWrap, this.slotPopover]),
+      this.onboardingTour.root,
       el('div', { class: 'hud-bottom' }, [
         el('div', { class: 'glass-dock bottom-cluster' }, [this.deck.root, el('span', { class: 'dock-divider', 'aria-hidden': 'true' }), this.dockBar]),
       ]),
@@ -383,6 +430,7 @@ class App {
       this.header.render();
       this.pip.renderText();
       this.diag.render();
+      this.onboardingTour.render();
       this.viewport?.refreshFailureCalloutLang();
       this.armd?.render();
       if (this.bom.isOpen()) this.bom.render();
@@ -1095,12 +1143,22 @@ class App {
 
   private async setMode(m: AppMode): Promise<void> {
     if (m === this.mode) return;
+    this.cancelPendingSandboxAutoSave();
     this.mode = m;
     this.header.setMode(m);
+    if (m === 'sandbox') {
+      this.onboardingTour.close();
+    }
     await this.loadSpec(m === 'campaign' ? LEVELS[0] : SANDBOX_TEMPLATES[0]);
     if (m === 'sandbox') {
       void this.initSandboxPersistence(!this.initialSandboxRestored);
     }
+  }
+
+  private cancelPendingSandboxAutoSave(): void {
+    window.clearTimeout(this.sandboxSaveTimer);
+    this.sandboxSaveTimer = 0;
+    this.sandboxSaveToken++;
   }
 
   private async initSandboxPersistence(restoreActive: boolean): Promise<void> {
@@ -1108,7 +1166,17 @@ class App {
       this.sandboxStorageBackend = await this.sandboxStore.getBackendKind();
       this.sandboxProjects = await this.sandboxStore.listProjects();
       const savedActiveId = await this.sandboxStore.getActiveProjectId();
-      if (restoreActive && !this.initialSandboxRestored && this.mode === 'sandbox') {
+      if (!restoreActive) {
+        this.activeSandboxProjectId = null;
+        if (this.explicitUrlTemplate) {
+          this.initialSandboxRestored = true;
+        }
+        if (this.mode === 'sandbox') {
+          this.renderMission();
+        }
+        return;
+      }
+      if (!this.initialSandboxRestored && this.mode === 'sandbox') {
         this.initialSandboxRestored = true;
         const candidateId =
           (savedActiveId && this.sandboxProjects.some((p) => p.id === savedActiveId)
@@ -1130,6 +1198,47 @@ class App {
     }
   }
 
+  private captureSandboxSaveInput(targetProjectId: string | null): SaveSandboxProjectInput {
+    const existing = targetProjectId
+      ? this.sandboxProjects.find((p) => p.id === targetProjectId)
+      : undefined;
+    const defaultName =
+      this.customSandboxAsset?.name ??
+      (isLevel(this.spec) ? pick(this.spec.titleZh, this.spec.titleEn) : pick(this.spec.nameZh, this.spec.nameEn));
+    const projectName = existing?.name ?? defaultName;
+    const customPackMeta: SandboxProjectCustomPackMeta | null = this.customSandboxAsset
+      ? {
+          id: this.customSandboxAsset.id,
+          name: this.customSandboxAsset.name,
+          source: this.customSandboxAsset.source ?? 'local',
+          baseTemplateId: this.customSandboxAsset.baseTemplateId,
+          ...(this.customSandboxAsset.armdSceneId ? { armdSceneId: this.customSandboxAsset.armdSceneId } : {}),
+          ...(this.customSandboxAsset.armdBaseUrl ? { armdBaseUrl: this.customSandboxAsset.armdBaseUrl } : {}),
+          ...(this.customSandboxAsset.targetLabel ? { targetLabel: this.customSandboxAsset.targetLabel } : {}),
+          asset: cloneCustomSandboxAsset(this.customSandboxAsset) ?? undefined,
+        }
+      : null;
+    const poseBindings: Record<string, ArmdPoseBinding> = {};
+    for (const b of this.wizardPoseBindings ?? []) {
+      if (b?.name) poseBindings[b.name] = { ...b };
+    }
+    return {
+      ...(targetProjectId ? { id: targetProjectId } : {}),
+      name: projectName,
+      sceneId: this.spec.id,
+      toolId: this.config.toolId,
+      robot: this.config.robot ?? ('robot' in this.spec ? this.spec.robot : 'b601dm'),
+      scene: { ...this.sandboxScene },
+      speedScale: this.config.speedScale,
+      linearSpeedMps: this.config.linearSpeedMps,
+      keepoutActive: this.config.keepoutActive,
+      collisionGuard: this.config.collisionGuard,
+      blocks: this.sandboxBlocks.map((b) => ({ ...b })),
+      customPackMeta,
+      poseBindings,
+    };
+  }
+
   private scheduleSandboxAutoSave(): void {
     if (
       this.mode !== 'sandbox' ||
@@ -1140,14 +1249,20 @@ class App {
     ) {
       return;
     }
-    window.clearTimeout(this.sandboxSaveTimer);
+    this.cancelPendingSandboxAutoSave();
+    const saveToken = this.sandboxSaveToken;
+    const captured = this.captureSandboxSaveInput(this.activeSandboxProjectId);
     this.sandboxSaveTimer = window.setTimeout(() => {
-      void this.persistCurrentSandboxProject();
+      void this.persistCapturedSandboxProject(captured, saveToken);
     }, 220);
   }
 
-  private async persistCurrentSandboxProject(): Promise<void> {
+  private async persistCapturedSandboxProject(
+    captured: SaveSandboxProjectInput,
+    saveToken: number
+  ): Promise<void> {
     if (
+      saveToken !== this.sandboxSaveToken ||
       this.mode !== 'sandbox' ||
       isLevel(this.spec) ||
       this.restoringSandboxProject
@@ -1155,57 +1270,25 @@ class App {
       return;
     }
     try {
-      const existing = this.activeSandboxProjectId
-        ? this.sandboxProjects.find((p) => p.id === this.activeSandboxProjectId)
-        : undefined;
-      const defaultName =
-        this.customSandboxAsset?.name ??
-        (isLevel(this.spec) ? pick(this.spec.titleZh, this.spec.titleEn) : pick(this.spec.nameZh, this.spec.nameEn));
-      const projectName = existing?.name ?? defaultName;
-      const customPackMeta: SandboxProjectCustomPackMeta | null = this.customSandboxAsset
-        ? {
-            id: this.customSandboxAsset.id,
-            name: this.customSandboxAsset.name,
-            source: this.customSandboxAsset.source ?? 'local',
-            baseTemplateId: this.customSandboxAsset.baseTemplateId,
-            ...(this.customSandboxAsset.armdSceneId ? { armdSceneId: this.customSandboxAsset.armdSceneId } : {}),
-            ...(this.customSandboxAsset.armdBaseUrl ? { armdBaseUrl: this.customSandboxAsset.armdBaseUrl } : {}),
-            ...(this.customSandboxAsset.targetLabel ? { targetLabel: this.customSandboxAsset.targetLabel } : {}),
-            asset: cloneCustomSandboxAsset(this.customSandboxAsset) ?? undefined,
-          }
-        : null;
-      const poseBindings: Record<string, ArmdPoseBinding> = {};
-      for (const b of this.wizardPoseBindings ?? []) {
-        if (b?.name) poseBindings[b.name] = { ...b };
+      const saved = await this.sandboxStore.saveProject(captured);
+      if (saveToken !== this.sandboxSaveToken || this.mode !== 'sandbox' || this.restoringSandboxProject) {
+        return;
       }
-      const saved = await this.sandboxStore.saveProject({
-        ...(this.activeSandboxProjectId ? { id: this.activeSandboxProjectId } : {}),
-        name: projectName,
-        sceneId: this.spec.id,
-        toolId: this.config.toolId,
-        robot: this.config.robot ?? ('robot' in this.spec ? this.spec.robot : 'b601dm'),
-        scene: this.sandboxScene,
-        speedScale: this.config.speedScale,
-        linearSpeedMps: this.config.linearSpeedMps,
-        keepoutActive: this.config.keepoutActive,
-        collisionGuard: this.config.collisionGuard,
-        blocks: this.sandboxBlocks,
-        customPackMeta,
-        poseBindings,
-      });
       this.activeSandboxProjectId = saved.id;
       await this.sandboxStore.setActiveProjectId(saved.id);
       this.sandboxProjects = await this.sandboxStore.listProjects();
       if (!this.running && !this.slotPointerDown) {
         this.renderMission();
       }
-    } catch {
-      // Never crash app on auto-save failure
+    } catch (err) {
+      this.loadError = err instanceof Error ? err.message : String(err);
+      this.renderDock();
     }
   }
 
   private async restoreSandboxProject(projectId: string): Promise<void> {
     if (this.running || this.loading || this.applyingAsset) return;
+    this.cancelPendingSandboxAutoSave();
     const proj = await this.sandboxStore.loadProject(projectId);
     if (!proj) return;
     this.restoringSandboxProject = true;
@@ -1214,10 +1297,18 @@ class App {
         this.mode = 'sandbox';
         this.header.setMode('sandbox');
       }
+      this.sandboxPassedKey = null;
+      this.sandboxActiveBlockIndex = null;
+      this.sandboxFailedBlockId = null;
+      this.sandboxFailedBlockIndex = null;
+      this.invalidateResult();
+      this.viewport?.showFailureFocus(null);
       if (proj.customPackMeta?.asset) {
         const val = validateCustomSandboxAsset(proj.customPackMeta.asset);
         if (val.ok) {
           await this.applyCustomSandboxAsset(val.asset);
+        } else {
+          this.customSandboxAsset = null;
         }
       } else {
         const tplSpec =
@@ -1278,6 +1369,7 @@ class App {
         ],
         this.config
       );
+      this.bumpWorkspaceRevision();
       this.renderDock();
       this.bridgeHandle?.emitEvent('stateChanged', this.getSandboxStateSnapshot());
     } catch {
@@ -1289,11 +1381,27 @@ class App {
 
   private async createNewSandboxProject(): Promise<void> {
     if (this.running || this.loading || this.applyingAsset || this.mode !== 'sandbox') return;
+    this.cancelPendingSandboxAutoSave();
     const tid: SandboxTemplateId = isSandboxTemplateId(this.spec.id) ? this.spec.id : 'template_pcb';
     const tpl = SANDBOX_TEMPLATES.find((tItem) => tItem.id === tid) ?? SANDBOX_TEMPLATES[0];
+    const hadCustomAsset = Boolean(this.customSandboxAsset);
     this.activeSandboxProjectId = null;
     this.wizardPoseBindings = null;
     this.customSandboxAsset = null;
+    this.sandboxPassedKey = null;
+    this.sandboxActiveBlockIndex = null;
+    this.sandboxFailedBlockId = null;
+    this.sandboxFailedBlockIndex = null;
+    this.invalidateResult();
+    this.viewport?.showFailureFocus(null);
+
+    if (hadCustomAsset) {
+      await this.loadSpec(tpl, { preserveOpToken: true, skipRemoteActivate: this.isArmd });
+      if (!this.isArmd && this.warmingUp()) {
+        await this.engineReadyPromise;
+      }
+    }
+
     this.sandboxScene = defaultSandboxSceneForTemplate(tid);
     this.sandboxBlocks = defaultBlocksForTemplate(tid);
     this.sandboxExpandedBlockId =
@@ -1304,23 +1412,27 @@ class App {
     this.config = { ...tpl.initialConfig, ...patch, programId: tid };
     const nextIdx = this.sandboxProjects.length + 1;
     const name = `${pick(tpl.shortNameZh ?? tpl.nameZh, tpl.shortNameEn ?? tpl.nameEn)} #${nextIdx}`;
-    const saved = await this.sandboxStore.saveProject({
-      name,
-      sceneId: tid,
-      toolId: this.config.toolId,
-      robot: this.config.robot ?? tpl.robot,
-      scene: this.sandboxScene,
-      speedScale: this.config.speedScale,
-      linearSpeedMps: this.config.linearSpeedMps,
-      keepoutActive: this.config.keepoutActive,
-      collisionGuard: this.config.collisionGuard,
-      blocks: this.sandboxBlocks,
-      customPackMeta: null,
-      poseBindings: {},
-    });
-    this.activeSandboxProjectId = saved.id;
-    await this.sandboxStore.setActiveProjectId(saved.id);
-    this.sandboxProjects = await this.sandboxStore.listProjects();
+    try {
+      const saved = await this.sandboxStore.saveProject({
+        name,
+        sceneId: tid,
+        toolId: this.config.toolId,
+        robot: this.config.robot ?? tpl.robot,
+        scene: this.sandboxScene,
+        speedScale: this.config.speedScale,
+        linearSpeedMps: this.config.linearSpeedMps,
+        keepoutActive: this.config.keepoutActive,
+        collisionGuard: this.config.collisionGuard,
+        blocks: this.sandboxBlocks,
+        customPackMeta: null,
+        poseBindings: {},
+      });
+      this.activeSandboxProjectId = saved.id;
+      await this.sandboxStore.setActiveProjectId(saved.id);
+      this.sandboxProjects = await this.sandboxStore.listProjects();
+    } catch (err) {
+      this.loadError = err instanceof Error ? err.message : String(err);
+    }
     this.recomputeSandboxKeepouts();
     this.pushViewportContext();
     this.pushParamPreview();
@@ -1344,11 +1456,14 @@ class App {
       ],
       this.config
     );
+    this.bumpWorkspaceRevision();
     this.renderDock();
+    this.bridgeHandle?.emitEvent('stateChanged', this.getSandboxStateSnapshot());
   }
 
   private async deleteSandboxProject(projectId: string): Promise<void> {
     if (this.running || this.loading || this.applyingAsset) return;
+    this.cancelPendingSandboxAutoSave();
     await this.sandboxStore.deleteProject(projectId);
     this.sandboxProjects = await this.sandboxStore.listProjects();
     if (this.activeSandboxProjectId === projectId) {
@@ -1371,6 +1486,9 @@ class App {
     opts?: { preserveOpToken?: boolean; skipRemoteActivate?: boolean }
   ): Promise<void> {
     window.clearTimeout(this.commitTimer);
+    if (!opts?.preserveOpToken) {
+      this.cancelPendingSandboxAutoSave();
+    }
     const token = ++this.loadToken;
     if (!opts?.preserveOpToken) {
       this.mutationToken++;
@@ -1436,6 +1554,7 @@ class App {
     this.renderDock();
 
     if (!this.isArmd) {
+      this.onboardingTour.syncForLevel(this.mode === 'campaign' && isLevel(spec) ? spec.index : null);
       await this.loadSpecWasm(spec, token);
       return;
     }
@@ -1454,7 +1573,7 @@ class App {
       await this.recycleStaticAdapter();
       if (token !== this.loadToken) return;
       await this.adapter.loadBundle(bundle, 42, {
-        skipRemoteActivate: opts?.skipRemoteActivate,
+        skipRemoteActivate: Boolean(opts?.skipRemoteActivate || this.isLiveHardwareBlockedForSpec(spec)),
       });
       if (token !== this.loadToken) return;
       this.bundle = bundle;
@@ -1464,8 +1583,10 @@ class App {
       const metas = await this.adapter.getGeomMetas();
       this.pushViewportContext();
       this.viewport.rebuildScene(metas);
-      await this.adapter.setConfig(this.config);
-      this.applySnapshot(await this.adapter.getSnapshot());
+      if (!this.isLiveHardwareBlockedForSpec(spec)) {
+        await this.adapter.setConfig(this.config);
+        this.applySnapshot(await this.adapter.getSnapshot());
+      }
       this.refreshKeepouts();
       this.pushParamPreview();
       await this.refreshGhost();
@@ -2012,8 +2133,41 @@ class App {
     this.renderHud();
   }
 
+  private isLiveHardwareBlockedForSpec(spec: Spec = this.spec): boolean {
+    return isLiveArmMotionBlockedForLevel(this.isArmd, spec.id) && isLevel(spec);
+  }
+
+  private getL7ChecklistState(): L7RehearsalChecklistState {
+    return {
+      pinUnlockedAndLocked: this.l7RehearsalState.pinPhase === 'done',
+      leaseAcquiredAndReleased: this.l7RehearsalState.leasePhase === 'done',
+      speedWithinCap: (this.config.speedScale ?? 0.3) <= 0.3,
+      faultTriagePassed: this.l7RehearsalState.faultDone,
+      posePreflightPassed: this.l7RehearsalState.preflightDone,
+    };
+  }
+
   private async runCycle(seed = 42): Promise<EpisodeRunResult | null> {
     if (this.running || this.loading || this.applyingAsset) return null;
+    if (this.isLiveHardwareBlockedForSpec()) {
+      const blockedRes: EpisodeRunResult = {
+        success: false,
+        code: 'INVALID_COMMAND',
+        message: pick(
+          'Level 7 仅限本地安全预演，禁止在 ?mode=armd 下驱动真机。请切回 WASM 仿真或使用沙盒真机向导。',
+          'Level 7 is a pre-hardware rehearsal only; live hardware execution is blocked in ?mode=armd.'
+        ),
+        cycleTimeS: 0,
+        simTimeS: 0,
+        stagesCompleted: {},
+        collisionOccurred: false,
+        torqueHoldOccurred: false,
+        finalIo: {},
+      };
+      this.result = blockedRes;
+      this.afterResult(blockedRes);
+      return blockedRes;
+    }
     this.running = true;
     this.sandboxActiveBlockIndex = null;
     this.sandboxFailedBlockId = null;
@@ -2049,7 +2203,11 @@ class App {
       await this.adapter.setConfig(this.config);
       this.viewport.clearActualTrail();
       res = await this.adapter.runCycle((snap) => this.applySnapshot(snap));
-      if (isLevel(this.spec)) res = evaluateLevelPass(this.spec, res, this.config);
+      if (isLevel(this.spec)) {
+        res = evaluateLevelPass(this.spec, res, this.config, {
+          l7Rehearsal: this.spec.id === 'level7_safety' ? this.getL7ChecklistState() : undefined,
+        });
+      }
       this.applySnapshot(await this.adapter.getSnapshot());
     } catch (err) {
       res = this.errorResult(err);
@@ -2069,6 +2227,7 @@ class App {
 
   private async runBatch(count = BATCH_RUNS): Promise<void> {
     if (this.running || this.loading || this.applyingAsset || !this.adapter.runBatch) return;
+    if (this.isLiveHardwareBlockedForSpec()) return;
     const safeCount = typeof count === 'number' && Number.isFinite(count) ? count : BATCH_RUNS;
     const totalRuns = Math.min(50, Math.max(1, Math.round(safeCount)));
     this.running = true;
@@ -2286,6 +2445,7 @@ class App {
     if (this.running || this.loading || this.applyingAsset) {
       throw new BridgeRpcError('BUSY', 'Cannot apply custom asset while simulation is running or loading.');
     }
+    this.cancelPendingSandboxAutoSave();
     if (expectedRevision !== undefined && expectedRevision !== this.workspaceRevision) {
       throw new BridgeRpcError('CONFLICT', 'Workspace changed before custom asset could be applied.');
     }
@@ -2509,6 +2669,7 @@ class App {
     if (this.running || this.loading || this.applyingAsset) {
       throw new BridgeRpcError('BUSY', 'Cannot clear custom asset while simulation is running or loading.');
     }
+    this.cancelPendingSandboxAutoSave();
     if (
       !this.customSandboxAsset &&
       !(this.config.customKeepoutBoxes && this.config.customKeepoutBoxes.length > 0) &&
@@ -2904,7 +3065,7 @@ class App {
     const s = this.spec;
     if (this.mode === 'campaign') {
       this.header.navSlot.replaceChildren(
-        el('div', { class: 'glass-pill seg level-pills', role: 'group', 'aria-label': t('levelsAria') }, LEVELS.map((lv) => {
+        el('div', { class: 'glass-pill seg level-pills', role: 'group', 'aria-label': t('levelsAria') }, ALL_LEVELS.map((lv) => {
           const b = el('button', {
             type: 'button',
             class: `seg-btn step ${lv.id === s.id ? 'is-active' : ''} ${this.passed.has(lv.id) ? 'is-passed' : ''}`,
@@ -2969,6 +3130,298 @@ class App {
     }
   }
 
+  private buildLevelMissionExtras(s: LevelSpec): HTMLElement[] {
+    const extras: HTMLElement[] = [];
+    if (s.index === 1 && !this.isArmd) {
+      extras.push(OnboardingTour.createReplayButton(() => this.onboardingTour.replay()));
+    }
+
+    const ext = s as Partial<ExtendedLevelSpec>;
+    if (ext.robot === 'so-arm101') {
+      const note = el('p', {
+        class: 'mission-body',
+        'data-testid': 'level6-so101-notice',
+      }, [t('level.so101Notice')]);
+      note.style.marginTop = '8px';
+      note.style.padding = '7px 10px';
+      note.style.borderRadius = '10px';
+      note.style.background = 'rgba(245, 158, 11, 0.12)';
+      note.style.border = '1px solid rgba(245, 158, 11, 0.35)';
+      note.style.fontSize = '12px';
+      extras.push(note);
+    }
+
+    const objectives = pick(
+      ext.objectivesZh?.join('\n') ?? '',
+      ext.objectivesEn?.join('\n') ?? ''
+    )
+      .split('\n')
+      .filter(Boolean);
+    if (objectives.length > 0) {
+      extras.push(el('div', { class: 'mission-label' }, [t('level.objectives')]));
+      const list = el('ul', {
+        class: 'mission-objectives',
+        'data-testid': 'level-objectives',
+      }, objectives.map((item) => el('li', {}, [item])));
+      list.style.margin = '4px 0 0';
+      list.style.paddingLeft = '18px';
+      list.style.fontSize = '12px';
+      list.style.lineHeight = '1.45';
+      extras.push(list);
+    }
+
+    const hints = pick(ext.hintsZh?.join('\n') ?? '', ext.hintsEn?.join('\n') ?? '')
+      .split('\n')
+      .filter(Boolean);
+    if (hints.length > 0) {
+      extras.push(el('div', { class: 'mission-label' }, [t('level.hints')]));
+      const list = el('ul', {
+        class: 'mission-hints',
+        'data-testid': 'level-hints',
+      }, hints.map((item) => el('li', {}, [item])));
+      list.style.margin = '4px 0 0';
+      list.style.paddingLeft = '18px';
+      list.style.fontSize = '12px';
+      list.style.color = 'var(--muted, #cbd5e1)';
+      extras.push(list);
+    }
+
+    if (s.id === 'level7_safety' && ext.rehearsalSteps && ext.rehearsalSteps.length > 0) {
+      const checklist = this.getL7ChecklistState();
+      const doneMap: Record<string, boolean> = {
+        operator_pin: checklist.pinUnlockedAndLocked,
+        single_lease: checklist.leaseAcquiredAndReleased,
+        first_run_speed: checklist.speedWithinCap,
+        fault_recovery: checklist.faultTriagePassed,
+        pose_sha256_preflight: checklist.posePreflightPassed,
+      };
+      const doneCount = Object.values(doneMap).filter(Boolean).length;
+      const box = el('div', {
+        class: 'l7-rehearsal',
+        'data-testid': 'l7-safety-rehearsal',
+      });
+      box.style.marginTop = '10px';
+      box.style.padding = '10px';
+      box.style.borderRadius = '12px';
+      box.style.background = 'rgba(255, 255, 255, 0.04)';
+      box.style.border = '1px solid rgba(255, 255, 255, 0.14)';
+
+      const resetBtn = el('button', {
+        type: 'button',
+        class: 'glass-btn',
+        'data-testid': 'l7-reset-rehearsal-btn',
+      }, [t('level7.resetRehearsal')]);
+      resetBtn.style.minHeight = '26px';
+      resetBtn.style.padding = '0 8px';
+      resetBtn.style.fontSize = '11px';
+      resetBtn.addEventListener('click', () => {
+        this.l7RehearsalState = {
+          pinPhase: 'locked',
+          leasePhase: 'free',
+          faultScenario: 'WATCHDOG_TIMEOUT',
+          faultFeedback: null,
+          faultDone: false,
+          preflightCase: 'valid',
+          preflightFeedback: null,
+          preflightDone: false,
+        };
+        this.renderMission();
+      });
+
+      const hdr = el('div', {}, [
+        el('span', { class: 'mission-label', style: 'margin:0' }, [
+          t('level7.rehearsalTitle', { done: doneCount, total: ext.rehearsalSteps.length }),
+        ]),
+        resetBtn,
+      ]);
+      hdr.style.display = 'flex';
+      hdr.style.alignItems = 'center';
+      hdr.style.justifyContent = 'space-between';
+      hdr.style.gap = '6px';
+      hdr.style.marginBottom = '8px';
+      box.append(hdr);
+
+      for (const step of ext.rehearsalSteps) {
+        const verified = Boolean(doneMap[step.id]);
+        const row = el('div', {
+          class: 'l7-step-row',
+          'data-testid': `l7-step-${step.id}`,
+        });
+        row.style.padding = '7px 8px';
+        row.style.borderRadius = '8px';
+        row.style.marginBottom = '6px';
+        row.style.background = verified ? 'rgba(140, 192, 32, 0.10)' : 'rgba(15, 23, 42, 0.45)';
+        row.style.border = verified
+          ? '1px solid rgba(163, 230, 53, 0.35)'
+          : '1px solid rgba(255, 255, 255, 0.08)';
+
+        const statusBadge = el('span', { class: 'mono' }, [
+          verified ? `✓ ${t('level7.verified')}` : t('level7.pending'),
+        ]);
+        statusBadge.style.fontSize = '11px';
+        statusBadge.style.color = verified ? '#bef264' : '#cbd5e1';
+
+        const topRow = el('div', {}, [
+          el('strong', { style: 'font-size:12px' }, [pick(step.titleZh, step.titleEn)]),
+          statusBadge,
+        ]);
+        topRow.style.display = 'flex';
+        topRow.style.alignItems = 'center';
+        topRow.style.justifyContent = 'space-between';
+        topRow.style.gap = '6px';
+
+        const detail = el('p', { style: 'font-size:11.5px;margin:4px 0;color:var(--muted,#cbd5e1)' }, [
+          pick(step.detailZh, step.detailEn),
+        ]);
+        row.append(topRow, detail);
+
+        if (step.id === 'operator_pin' && this.l7RehearsalState.pinPhase === 'unlocked') {
+          row.append(el('div', { class: 'mono', style: 'font-size:11px;color:#38bdf8;margin-bottom:4px' }, [t('level7.pinUnlocked')]));
+        } else if (step.id === 'operator_pin' && this.l7RehearsalState.pinPhase === 'done') {
+          row.append(el('div', { class: 'mono', style: 'font-size:11px;color:#bef264;margin-bottom:4px' }, [t('level7.pinLocked')]));
+        } else if (step.id === 'single_lease' && this.l7RehearsalState.leasePhase === 'acquired') {
+          row.append(el('div', { class: 'mono', style: 'font-size:11px;color:#38bdf8;margin-bottom:4px' }, [t('level7.leaseHeld')]));
+        } else if (step.id === 'single_lease' && this.l7RehearsalState.leasePhase === 'done') {
+          row.append(el('div', { class: 'mono', style: 'font-size:11px;color:#bef264;margin-bottom:4px' }, [t('level7.leaseReleased')]));
+        } else if (step.id === 'fault_recovery') {
+          const isRecovFault = this.l7RehearsalState.faultScenario === 'WATCHDOG_TIMEOUT';
+          const toggleFaultBtn = el('button', {
+            type: 'button',
+            class: 'glass-btn',
+            'data-testid': 'l7-fault-scenario-toggle',
+          }, [
+            isRecovFault
+              ? 'WATCHDOG_TIMEOUT (recoverable: true)'
+              : 'COLLISION (recoverable: false)',
+          ]);
+          toggleFaultBtn.style.minHeight = '24px';
+          toggleFaultBtn.style.padding = '0 8px';
+          toggleFaultBtn.style.fontSize = '11px';
+          toggleFaultBtn.style.marginBottom = '4px';
+          toggleFaultBtn.addEventListener('click', () => {
+            this.l7RehearsalState.faultScenario = isRecovFault ? 'COLLISION' : 'WATCHDOG_TIMEOUT';
+            this.l7RehearsalState.faultFeedback = null;
+            this.renderMission();
+          });
+          row.append(toggleFaultBtn);
+          if (this.l7RehearsalState.faultFeedback) {
+            row.append(el('div', {
+              class: 'mono',
+              'data-testid': 'l7-fault-feedback',
+              style: `font-size:11px;color:${this.l7RehearsalState.faultDone ? '#bef264' : '#fca5a5'};margin-bottom:4px`,
+            }, [this.l7RehearsalState.faultFeedback]));
+          }
+          const recoverBtn = el('button', {
+            type: 'button',
+            class: 'glass-btn',
+            'data-testid': 'l7-btn-fault_recovery',
+          }, ['arm.recover()']);
+          const stopBtn = el('button', {
+            type: 'button',
+            class: 'glass-btn',
+            'data-testid': 'l7-btn-fault_stop',
+          }, [pick('停机人工清错', 'Stop & Clear')]);
+          for (const b of [recoverBtn, stopBtn]) {
+            b.style.minHeight = '28px';
+            b.style.padding = '0 10px';
+            b.style.fontSize = '11.5px';
+          }
+          const runTriage = (choice: 'recover' | 'stop_and_clear') => {
+            const code = this.l7RehearsalState.faultScenario;
+            const res = evaluateL7FaultTriage(code, code === 'WATCHDOG_TIMEOUT', choice);
+            this.l7RehearsalState.faultDone = res.ok;
+            this.l7RehearsalState.faultFeedback = res.reason;
+            this.renderMission();
+          };
+          recoverBtn.addEventListener('click', () => runTriage('recover'));
+          stopBtn.addEventListener('click', () => runTriage('stop_and_clear'));
+          const actRow = el('div', { style: 'display:flex;gap:6px;flex-wrap:wrap' }, [recoverBtn, stopBtn]);
+          row.append(actRow);
+          box.append(row);
+          continue;
+        } else if (step.id === 'pose_sha256_preflight') {
+          const caseLabel =
+            this.l7RehearsalState.preflightCase === 'valid'
+              ? pick('样例: 64位摘要匹配 + stale=false', 'Sample: matching SHA-256 + stale=false')
+              : this.l7RehearsalState.preflightCase === 'mismatch'
+                ? pick('样例: 摘要不匹配 (POSE_HASH_MISMATCH)', 'Sample: POSE_HASH_MISMATCH')
+                : pick('样例: 点位过期 (DATA_STALE)', 'Sample: DATA_STALE');
+          const cycleBtn = el('button', {
+            type: 'button',
+            class: 'glass-btn',
+            'data-testid': 'l7-preflight-sample-toggle',
+          }, [caseLabel]);
+          cycleBtn.style.minHeight = '24px';
+          cycleBtn.style.padding = '0 8px';
+          cycleBtn.style.fontSize = '11px';
+          cycleBtn.style.marginBottom = '4px';
+          cycleBtn.addEventListener('click', () => {
+            this.l7RehearsalState.preflightCase =
+              this.l7RehearsalState.preflightCase === 'valid'
+                ? 'mismatch'
+                : this.l7RehearsalState.preflightCase === 'mismatch'
+                  ? 'stale'
+                  : 'valid';
+            this.l7RehearsalState.preflightFeedback = null;
+            this.renderMission();
+          });
+          row.append(cycleBtn);
+          if (this.l7RehearsalState.preflightFeedback) {
+            row.append(el('div', {
+              class: 'mono',
+              'data-testid': 'l7-preflight-feedback',
+              style: `font-size:11px;color:${this.l7RehearsalState.preflightDone ? '#bef264' : '#fca5a5'};margin-bottom:4px`,
+            }, [this.l7RehearsalState.preflightFeedback]));
+          }
+        }
+
+        const btnLabel =
+          step.id === 'first_run_speed' && !checklist.speedWithinCap
+            ? t('level7.clampSpeedBtn')
+            : pick(step.actionLabelZh, step.actionLabelEn);
+        const btn = el('button', {
+          type: 'button',
+          class: 'glass-btn',
+          'data-testid': `l7-btn-${step.id}`,
+        }, [btnLabel]);
+        btn.style.minHeight = '28px';
+        btn.style.padding = '0 10px';
+        btn.style.fontSize = '11.5px';
+        btn.addEventListener('click', () => {
+          if (step.id === 'operator_pin') {
+            this.l7RehearsalState.pinPhase =
+              this.l7RehearsalState.pinPhase === 'locked' ? 'unlocked' : 'done';
+          } else if (step.id === 'single_lease') {
+            this.l7RehearsalState.leasePhase =
+              this.l7RehearsalState.leasePhase === 'free' ? 'acquired' : 'done';
+          } else if (step.id === 'first_run_speed') {
+            if ((this.config.speedScale ?? 0.3) > 0.3) {
+              this.onConfigChange({ speedScale: 0.3, linearSpeedMps: 0.04 }, true);
+              return;
+            }
+          } else if (step.id === 'pose_sha256_preflight') {
+            const expected = 'a'.repeat(64);
+            const actual =
+              this.l7RehearsalState.preflightCase === 'mismatch' ? 'b'.repeat(64) : expected;
+            const stale = this.l7RehearsalState.preflightCase === 'stale';
+            const checkRes = evaluateL7PosePreflight([
+              { poseName: 'home', expectedSha256: expected, actualSha256: actual, stale },
+            ]);
+            this.l7RehearsalState.preflightDone = checkRes.ok;
+            this.l7RehearsalState.preflightFeedback = checkRes.message;
+          }
+          this.renderMission();
+        });
+        row.append(btn);
+        box.append(row);
+      }
+
+      extras.push(box);
+    }
+
+    return extras;
+  }
+
   private renderMission(): void {
     const prevMission = this.missionSlot.querySelector<HTMLElement>('.mission');
     const prevScroll = prevMission ? prevMission.scrollTop : 0;
@@ -2977,7 +3430,7 @@ class App {
       activeEl && this.missionSlot.contains(activeEl) ? activeEl.getAttribute('data-testid') : null;
 
     const s = this.spec;
-    const kicker = isLevel(s) ? `LEVEL ${s.index} / ${LEVELS.length}` : s.robot === 'so-arm101' ? 'SO-ARM101' : 'reBot B601-DM';
+    const kicker = isLevel(s) ? `LEVEL ${s.index} / ${ALL_LEVELS.length}` : s.robot === 'so-arm101' ? 'SO-ARM101' : 'reBot B601-DM';
     const title = isLevel(s) ? pick(s.titleZh, s.titleEn) : pick(s.nameZh, s.nameEn);
     const toggle = el('button', {
       type: 'button',
@@ -3008,6 +3461,7 @@ class App {
           el('p', { class: 'mission-sub' }, [pick(s.subtitleZh, s.subtitleEn)]),
           el('div', { class: 'mission-label' }, [t('scenario')]),
           el('p', { class: 'mission-body' }, [pick(s.industrialScenarioZh, s.industrialScenarioEn)]),
+          ...this.buildLevelMissionExtras(s),
         ]
       : [
           el('p', { class: 'mission-body' }, [pick(s.descriptionZh, s.descriptionEn)]),
@@ -3176,9 +3630,23 @@ class App {
       ]);
     }
 
+    const l7ArmdBlockedBanner = this.isLiveHardwareBlockedForSpec()
+      ? el('div', {
+          class: 'glass-card notice-fail',
+          'data-testid': 'l7-armd-blocked-notice',
+          role: 'status',
+        }, [
+          pick(
+            'Level 7 仅限本地安全预演：?mode=armd 下已禁止直接运行真机动作。',
+            'Level 7 is rehearsal-only: live arm motion is blocked in ?mode=armd.'
+          ),
+        ])
+      : null;
+
     this.statusSlot.replaceChildren(
       ...(this.loading ? [el('div', { class: 'glass-pill notice' }, [el('span', { class: 'spinner', 'aria-hidden': 'true' }), t('loading')])] : []),
       ...(this.loadError ? [el('div', { class: 'glass-card notice-fail', role: 'alert' }, [this.loadError])] : []),
+      ...(l7ArmdBlockedBanner ? [l7ArmdBlockedBanner] : []),
       ...(failedBlockBanner ? [failedBlockBanner] : [])
     );
 
@@ -3200,7 +3668,7 @@ class App {
         ]),
       ]);
       if (isLevel(s)) {
-        const next = LEVELS.find((l) => l.index === s.index + 1);
+        const next = ALL_LEVELS.find((l) => l.index === s.index + 1);
         if (next) {
           nextOffered = true;
           const nb = el('button', { type: 'button', class: 'glass-btn btn-primary btn-block', 'data-testid': 'next-level-btn' }, [`${t('nextLevel')} → L${next.index}`]);
@@ -3275,9 +3743,10 @@ class App {
     };
     const ready = this.reportReady();
     const runLabel = this.running ? t('running') : nextOffered ? t('runAgain') : t('runCycle');
+    const liveBlocked = this.isLiveHardwareBlockedForSpec();
     this.dockBar.setAttribute('aria-label', t('dockAria'));
     this.dockBar.replaceChildren(
-      btn('run-cycle-btn', this.running ? '◌' : '▶', runLabel, nextOffered ? 'btn-run' : 'btn-primary btn-run', () => this.track(this.runCycle().then(() => {})), busy || !!this.loadError),
+      btn('run-cycle-btn', this.running ? '◌' : '▶', runLabel, nextOffered ? 'btn-run' : 'btn-primary btn-run', () => this.track(this.runCycle().then(() => {})), busy || !!this.loadError || liveBlocked),
       btn('stop-btn', '■', t('stop'), 'btn-danger-ghost btn-icon-sm', () => void this.stop(), !this.running),
       btn('reset-btn', '↺', t('reset'), 'btn-icon-sm', () => void this.reset(), this.loading),
       btn('apply-recommended-btn', '⚡', t('applyRecommended'), 'btn-apply', () => this.applyRecommended(), busy),

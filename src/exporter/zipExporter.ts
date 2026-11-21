@@ -512,12 +512,9 @@ function normalizePoseBindingsMap(
   for (const item of items) {
     if (!item || typeof item.name !== 'string' || !item.name.trim()) continue;
     const rawName = item.name.trim();
-    const rawRole = typeof item.role === 'string' ? item.role.trim() : '';
     const canonicalName = Object.prototype.hasOwnProperty.call(CANONICAL_POSE_ROLE_MAP, rawName)
       ? resolveCanonicalPoseName(rawName)
-      : rawRole && Object.prototype.hasOwnProperty.call(CANONICAL_POSE_ROLE_MAP, rawRole)
-        ? resolveCanonicalPoseName(rawRole)
-        : rawName;
+      : rawName;
     out[canonicalName] = {
       name: canonicalName,
       ...(item.role ? { role: item.role } : {}),
@@ -885,6 +882,25 @@ export function renderSandboxPython38Script(params: {
       : []),
   ];
 
+  const pushGuarded = (idx: number, blockKind: string, innerLines: string[]): void => {
+    const hasPriorVisionDetect = blocks
+      .slice(0, idx)
+      .some((b) => b.kind === 'detect' && (b.vision ?? 'fixed') !== 'fixed');
+    const hasDownstreamDetectFail = blocks
+      .slice(idx + 1)
+      .some((b) => b.kind === 'branch_ng' && (b.condition ?? 'ng') === 'detect_fail');
+    if (hasPriorVisionDetect && hasDownstreamDetectFail) {
+      stepLines.push(
+        `    if not detect_failed:`,
+        ...innerLines.map((l) => (l ? `    ${l}` : '')),
+        `    else:`,
+        `        print(${pyStr(`Skipping ${commentSafe(blockKind)}: detection failed`)})`
+      );
+    } else {
+      stepLines.push(...innerLines);
+    }
+  };
+
   blocks.forEach((block, idx) => {
     const stepNum = idx + 1;
     const tagPrefix = `Step ${stepNum}/${blocks.length}: ${commentSafe(block.kind)}`;
@@ -894,6 +910,9 @@ export function renderSandboxPython38Script(params: {
     switch (block.kind) {
       case 'detect': {
         const vision = block.vision ?? 'fixed';
+        const hasDetectFailBranch = blocks
+          .slice(idx + 1)
+          .some((b) => b.kind === 'branch_ng' && (b.condition ?? 'ng') === 'detect_fail');
         if (vision === 'fixed') {
           stepLines.push(
             `    # Fixed nominal pick pose (no camera detection)`,
@@ -908,9 +927,25 @@ export function renderSandboxPython38Script(params: {
             : `arm.detect(min_score=0.4)`;
           stepLines.push(
             `    # Vision localization (${commentSafe(vision)}) via reCamera`,
-            `    detections = run_step(arm, ${pyStr(`Detect workpiece (${vision})`)}, lambda: ${detectCall})`,
+            ...(hasDetectFailBranch
+              ? [
+                  `    try:`,
+                  `        detections = run_step(arm, ${pyStr(`Detect workpiece (${vision})`)}, lambda: ${detectCall})`,
+                  `    except ActionFailed as exc:`,
+                  `        print(f"Detection failed ({exc.code}): {exc}; routing to detect_fail recovery")`,
+                  `        detections = []`,
+                ]
+              : [
+                  `    detections = run_step(arm, ${pyStr(`Detect workpiece (${vision})`)}, lambda: ${detectCall})`,
+                ]),
             `    detected = detections[0] if detections else None`,
             `    detect_failed = detected is None`,
+            ...(hasDetectFailBranch
+              ? []
+              : [
+                  `    if detect_failed:`,
+                  `        raise ActionFailed("TARGET_LOST", "No target detected; refusing blind motion")`,
+                ]),
             `    if detected is not None:`,
             `        print(f"Detected {detected.label} (score={detected.score:.2f})")`,
             `        is_ng = "ng" in str(getattr(detected, "label", "")).lower()`,
@@ -926,19 +961,35 @@ export function renderSandboxPython38Script(params: {
         const hasNotHoldingBranch = blocks
           .slice(idx + 1)
           .some((b) => b.kind === 'branch_ng' && b.condition === 'not_holding');
+        const hasDetectFailBranch = blocks
+          .slice(idx + 1)
+          .some((b) => b.kind === 'branch_ng' && b.condition === 'detect_fail');
+        const detectFailLines = hasDetectFailBranch
+          ? [
+              `    if detect_failed:`,
+              `        print("Skipping pick: detection failed")`,
+              `        is_holding = False`,
+            ]
+          : [
+              `    if detect_failed:`,
+              `        raise ActionFailed("TARGET_LOST", "No target detected; refusing blind grasp")`,
+            ];
         if (usesSpindleIo) {
           stepLines.push(
-            `    run_step(arm, "Approach screw 1", lambda: arm.move_to((${pickXyz[0].toFixed(3)}, ${pickXyz[1].toFixed(3)}, 0.090), speed=linear_speed${autoYaw}))`,
-            `    run_step(arm, "Descend to screw 1", lambda: arm.move_to(${fmtTuple(pickXyz)}, speed=linear_speed${autoYaw}))`,
-            `    set_tool_io("spindle_rpm", 300)`,
-            `    time.sleep(0.40)`,
-            `    set_tool_io("spindle_rpm", 0)`,
-            `    is_holding = True`,
-            `    run_step(arm, "Retract from screw 1", lambda: arm.move_to((${pickXyz[0].toFixed(3)}, ${pickXyz[1].toFixed(3)}, 0.090), speed=linear_speed${autoYaw}))`
+            ...detectFailLines,
+            `    else:`,
+            `        run_step(arm, "Approach screw 1", lambda: arm.move_to((${pickXyz[0].toFixed(3)}, ${pickXyz[1].toFixed(3)}, 0.090), speed=linear_speed${autoYaw}))`,
+            `        run_step(arm, "Descend to screw 1", lambda: arm.move_to(${fmtTuple(pickXyz)}, speed=linear_speed${autoYaw}))`,
+            `        set_tool_io("spindle_rpm", 300)`,
+            `        time.sleep(0.40)`,
+            `        set_tool_io("spindle_rpm", 0)`,
+            `        is_holding = True`,
+            `        run_step(arm, "Retract from screw 1", lambda: arm.move_to((${pickXyz[0].toFixed(3)}, ${pickXyz[1].toFixed(3)}, 0.090), speed=linear_speed${autoYaw}))`
           );
         } else if (usesSuctionIo) {
           stepLines.push(
-            `    if detected is not None:`,
+            ...detectFailLines,
+            `    elif detected is not None:`,
             `        grasp_res = run_step(arm, "Grasp detected workpiece", lambda: arm.grasp(detected))`,
             `        is_holding = bool(getattr(grasp_res, "holding", False))`,
             ...(hasNotHoldingBranch
@@ -956,7 +1007,8 @@ export function renderSandboxPython38Script(params: {
           );
         } else {
           stepLines.push(
-            `    if detected is not None:`,
+            ...detectFailLines,
+            `    elif detected is not None:`,
             `        grasp_res = run_step(arm, "Grasp detected workpiece", lambda: arm.grasp(detected))`,
             `        is_holding = bool(getattr(grasp_res, "holding", False))`,
             ...(hasNotHoldingBranch
@@ -991,25 +1043,26 @@ export function renderSandboxPython38Script(params: {
         if (clearance === 'bypass') {
           const [wp0, wp1] = layout.bypassWaypoints;
           const safeBypassZ = Math.max(viaZ, scene.dividerHeightMm > 0 ? scene.dividerHeightMm / 1000 + 0.035 : viaZ);
-          stepLines.push(
+          pushGuarded(idx, 'via', [
             `    # Lateral bypass around divider & AOI gantry`,
             `    run_step(arm, "Bypass waypoint 1", lambda: arm.move_to((${wp0[0].toFixed(3)}, ${wp0[1].toFixed(3)}, ${safeBypassZ.toFixed(3)}), speed=linear_speed${autoYaw}, tag=${pyStr(`${tagPrefix} (bypass 1)`)}))`,
-            `    run_step(arm, "Bypass waypoint 2", lambda: arm.move_to((${wp1[0].toFixed(3)}, ${wp1[1].toFixed(3)}, ${safeBypassZ.toFixed(3)}), speed=linear_speed${autoYaw}, tag=${pyStr(`${tagPrefix} (bypass 2)`)}))`
-          );
+            `    run_step(arm, "Bypass waypoint 2", lambda: arm.move_to((${wp1[0].toFixed(3)}, ${wp1[1].toFixed(3)}, ${safeBypassZ.toFixed(3)}), speed=linear_speed${autoYaw}, tag=${pyStr(`${tagPrefix} (bypass 2)`)}))`,
+          ]);
         } else {
-          stepLines.push(
+          pushGuarded(idx, 'via', [
             `    # Over-wall transit (${commentSafe(clearance)}, viaZ=${viaZ.toFixed(3)} m)`,
-            `    run_step(arm, ${pyStr(`Transit via clearance (${Math.round(viaZ * 1000)}mm)`)}, lambda: arm.move_to((${layout.wallXY[0].toFixed(3)}, ${layout.wallXY[1].toFixed(3)}, ${viaZ.toFixed(3)}), speed=linear_speed${autoYaw}, tag=${pyStr(`${tagPrefix} (${Math.round(viaZ * 1000)}mm)`)}))`
-          );
+            `    run_step(arm, ${pyStr(`Transit via clearance (${Math.round(viaZ * 1000)}mm)`)}, lambda: arm.move_to((${layout.wallXY[0].toFixed(3)}, ${layout.wallXY[1].toFixed(3)}, ${viaZ.toFixed(3)}), speed=linear_speed${autoYaw}, tag=${pyStr(`${tagPrefix} (${Math.round(viaZ * 1000)}mm)`)}))`,
+          ]);
         }
         break;
       }
 
       case 'station': {
         const stKind = block.station ?? 'dwell';
+        const stationLines: string[] = [];
         if (stKind === 'aoi') {
           const aoiPt = layout.aoiPos ?? [0.266, -0.065, 0];
-          stepLines.push(
+          stationLines.push(
             `    # AOI camera inspection & shuttle interlock`,
             `    run_step(arm, "Move to AOI inspection vantage", lambda: arm.move_to((${(aoiPt[0] - 0.055).toFixed(3)}, ${(aoiPt[1] + 0.04).toFixed(3)}, 0.120), speed=linear_speed${autoYaw}))`,
             `    aoi_dets = run_step(arm, "AOI quality scan", lambda: arm.detect(min_score=0.4))`,
@@ -1021,7 +1074,7 @@ export function renderSandboxPython38Script(params: {
         } else {
           const blockDwell = finiteOr(block.dwellS, dwellS);
           if (usesSpindleIo) {
-            stepLines.push(
+            stationLines.push(
               `    # Fasten screw 2 at assembly carrier`,
               `    run_step(arm, "Approach screw 2", lambda: arm.move_to((${stationXyz[0].toFixed(3)}, ${stationXyz[1].toFixed(3)}, 0.090), speed=linear_speed${autoYaw}))`,
               `    run_step(arm, "Descend to screw 2", lambda: arm.move_to(${fmtTuple(stationXyz)}, speed=linear_speed${autoYaw}))`,
@@ -1032,7 +1085,7 @@ export function renderSandboxPython38Script(params: {
               `    run_step(arm, "Retract from screw 2", lambda: arm.move_to((${stationXyz[0].toFixed(3)}, ${stationXyz[1].toFixed(3)}, 0.090), speed=linear_speed${autoYaw}))`
             );
           } else if (templateId === 'template_coffee') {
-            stepLines.push(
+            stationLines.push(
               `    # Espresso drip tray & brew switch dwell`,
               `    run_step(arm, "Approach drip tray", lambda: arm.move_to((0.320, 0.088, 0.105), speed=linear_speed${autoYaw}))`,
               `    run_step(arm, "Lower cup on tray", lambda: arm.move_to(${fmtTuple(stationXyz)}, speed=linear_speed${autoYaw}))`,
@@ -1046,7 +1099,7 @@ export function renderSandboxPython38Script(params: {
               `    run_step(arm, "Close gripper on cup", lambda: arm.gripper_close())`
             );
           } else if (templateId === 'template_pcb') {
-            stepLines.push(
+            stationLines.push(
               `    # ICT continuity fixture dwell (${blockDwell.toFixed(2)}s)`,
               `    run_step(arm, "Approach ICT fixture", lambda: arm.move_to((${stationXyz[0].toFixed(3)}, ${stationXyz[1].toFixed(3)}, 0.090), speed=linear_speed${autoYaw}))`,
               `    run_step(arm, "Lower PCB onto fixture", lambda: arm.move_to(${fmtTuple(stationXyz)}, speed=linear_speed${autoYaw}))`,
@@ -1069,7 +1122,7 @@ export function renderSandboxPython38Script(params: {
               `        is_ng = is_ng or (sim_io.get("board_ng") is True or sim_io.get("fixture_test_pass") is False)`
             );
           } else {
-            stepLines.push(
+            stationLines.push(
               `    # Process station dwell (${blockDwell.toFixed(2)}s)`,
               `    run_step(arm, "Move to process station", lambda: arm.move_to(${fmtTuple(stationXyz)}, speed=linear_speed${autoYaw}))`,
               `    time.sleep(${blockDwell.toFixed(2)})`,
@@ -1077,22 +1130,24 @@ export function renderSandboxPython38Script(params: {
             );
           }
         }
+        pushGuarded(idx, 'station', stationLines);
         break;
       }
 
       case 'place': {
         const target = block.target ?? 'primary';
+        const placeLines: string[] = [];
         if (target === 'ng_bin') {
           const ngPose = resolveCanonicalPoseName('ng_bin');
           if (hasPrimaryPlace) {
-            stepLines.push(
+            placeLines.push(
               `    if is_ng and not placed:`,
               `        run_step(arm, "Place NG workpiece in ${ngPose}", lambda: arm.place(pose=${pyStr(ngPose)}, speed_scale=speed_scale, tag=${pyStr(`${tagPrefix} (${ngPose})`)}))`,
               `        is_holding = False`,
               `        placed = True`
             );
           } else {
-            stepLines.push(
+            placeLines.push(
               `    if not placed:`,
               `        run_step(arm, "Quarantine workpiece in ${ngPose}", lambda: arm.place(pose=${pyStr(ngPose)}, speed_scale=speed_scale, tag=${pyStr(`${tagPrefix} (${ngPose})`)}))`,
               `        is_holding = False`,
@@ -1102,14 +1157,14 @@ export function renderSandboxPython38Script(params: {
         } else {
           const poseName = resolveCanonicalPoseName(target);
           if (hasNgPlace) {
-            stepLines.push(
+            placeLines.push(
               `    if not is_ng and not placed:`,
               `        run_step(arm, ${pyStr(`Place good workpiece at ${poseName}`)}, lambda: arm.place(pose=${pyStr(poseName)}, speed_scale=speed_scale, tag=${pyStr(`${tagPrefix} (${poseName})`)}))`,
               `        is_holding = False`,
               `        placed = True`
             );
           } else {
-            stepLines.push(
+            placeLines.push(
               `    if is_ng:`,
               `        raise ActionFailed("INVALID_COMMAND", "NG workpiece detected without a bin_ng route")`,
               `    if not placed:`,
@@ -1119,16 +1174,17 @@ export function renderSandboxPython38Script(params: {
             );
           }
         }
+        pushGuarded(idx, 'place', placeLines);
         break;
       }
 
       case 'move_pose': {
         const poseName = resolveSandboxPoseName(block.pose, 'scan');
-        const blkSpeed = clampFirstRunMoveSpeed(block.speed_scale, speedScale);
-        stepLines.push(
+        const blkSpeed = Math.min(speedScale, clampFirstRunMoveSpeed(block.speed_scale, speedScale));
+        pushGuarded(idx, 'move_pose', [
           `    # Move to named pose ${commentSafe(poseName)} (speed_scale=${blkSpeed.toFixed(2)})`,
-          `    run_step(arm, ${pyStr(`Move to pose ${poseName}`)}, lambda: arm.move_to_pose(${pyStr(poseName)}, speed_scale=${blkSpeed.toFixed(2)}, tag=${pyStr(`${tagPrefix} (${poseName})`)}))`
-        );
+          `    run_step(arm, ${pyStr(`Move to pose ${poseName}`)}, lambda: arm.move_to_pose(${pyStr(poseName)}, speed_scale=${blkSpeed.toFixed(2)}, tag=${pyStr(`${tagPrefix} (${poseName})`)}))`,
+        ]);
         break;
       }
 
@@ -1136,14 +1192,14 @@ export function renderSandboxPython38Script(params: {
         const condition = block.condition ?? 'ng';
         const ngPose = resolveSandboxPoseName(block.ng_pose ?? 'bin_ng', 'bin_ng');
         const okPose = resolveSandboxPoseName(block.ok_pose ?? 'primary', 'primary');
-        const blkSpeed = clampFirstRunMoveSpeed(block.speed_scale, speedScale);
+        const blkSpeed = Math.min(speedScale, clampFirstRunMoveSpeed(block.speed_scale, speedScale));
         const condExpr =
           condition === 'not_holding'
             ? 'not is_holding'
             : condition === 'detect_fail'
               ? 'detect_failed'
               : 'is_ng';
-        stepLines.push(
+        const branchLines = [
           `    # Conditional NG branch (${commentSafe(condition)}): NG -> ${commentSafe(ngPose)}, OK -> ${commentSafe(okPose)}`,
           `    if ${condExpr}:`,
           `        print(${pyStr(`-> Branch (${condition}) -> NG pose '${ngPose}'`)})`,
@@ -1160,8 +1216,13 @@ export function renderSandboxPython38Script(params: {
           `            is_holding = False`,
           `            placed = True`,
           `        else:`,
-          `            run_step(arm, ${pyStr(`Move to OK pose ${okPose}`)}, lambda: arm.move_to_pose(${pyStr(okPose)}, speed_scale=${blkSpeed.toFixed(2)}, tag=${pyStr(`${tagPrefix} (OK -> ${okPose})`)}))`
-        );
+          `            run_step(arm, ${pyStr(`Move to OK pose ${okPose}`)}, lambda: arm.move_to_pose(${pyStr(okPose)}, speed_scale=${blkSpeed.toFixed(2)}, tag=${pyStr(`${tagPrefix} (OK -> ${okPose})`)}))`,
+        ];
+        if (condition === 'detect_fail') {
+          stepLines.push(...branchLines, `    detect_failed = False`);
+        } else {
+          pushGuarded(idx, 'branch_ng', branchLines);
+        }
         break;
       }
     }
@@ -1184,14 +1245,14 @@ export function renderSandboxPython38Script(params: {
       } else if (b.kind === 'move_pose') {
         parts.push(`"pose": ${pyStr(resolveSandboxPoseName(b.pose, 'scan'))}`);
         if (b.speed_scale !== undefined) {
-          parts.push(`"speed_scale": ${clampFirstRunMoveSpeed(b.speed_scale, speedScale).toFixed(2)}`);
+          parts.push(`"speed_scale": ${Math.min(speedScale, clampFirstRunMoveSpeed(b.speed_scale, speedScale)).toFixed(2)}`);
         }
       } else if (b.kind === 'branch_ng') {
         if (b.condition) parts.push(`"condition": ${pyStr(b.condition)}`);
         if (b.ng_pose) parts.push(`"ng_pose": ${pyStr(resolveSandboxPoseName(b.ng_pose, 'bin_ng'))}`);
         if (b.ok_pose) parts.push(`"ok_pose": ${pyStr(resolveSandboxPoseName(b.ok_pose, 'primary'))}`);
         if (b.speed_scale !== undefined) {
-          parts.push(`"speed_scale": ${clampFirstRunMoveSpeed(b.speed_scale, speedScale).toFixed(2)}`);
+          parts.push(`"speed_scale": ${Math.min(speedScale, clampFirstRunMoveSpeed(b.speed_scale, speedScale)).toFixed(2)}`);
         }
       }
       return `        {${parts.join(', ')}},`;

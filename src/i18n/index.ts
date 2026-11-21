@@ -615,6 +615,105 @@ const STRINGS = {
   'realArm.exportZipBtn': { zh: '导出真机部署包 (.zip)', en: 'Export Deploy Bundle (.zip)' },
   'realArm.prevStep': { zh: '上一步', en: 'Back' },
   'realArm.nextStep': { zh: '下一步', en: 'Next' },
+
+  // L1 3-step interactive onboarding tour
+  'onboarding.aria': { zh: 'L1 新手交互引导', en: 'L1 Interactive Onboarding Tour' },
+  'onboarding.badge': { zh: 'L1 新手引导', en: 'L1 Quick Tour' },
+  'onboarding.stepCounter': { zh: '第 {current} / {total} 步', en: 'Step {current} of {total}' },
+  'onboarding.next': { zh: '下一步', en: 'Next' },
+  'onboarding.finish': { zh: '完成引导', en: 'Finish' },
+  'onboarding.back': { zh: '上一步', en: 'Back' },
+  'onboarding.skip': { zh: '跳过', en: 'Skip' },
+  'onboarding.replay': { zh: '新手引导', en: 'Replay Tour' },
+  'onboarding.replayTitle': { zh: '重新打开 L1 三步新手引导', en: 'Replay the L1 3-step onboarding tour' },
+  'onboarding.step1.title': {
+    zh: '1. 观察机械臂与工作区控制',
+    en: '1. Observe the Arm & Workspace Controls',
+  },
+  'onboarding.step1.body': {
+    zh: '拖动 3D 视口可旋转/缩放观察工作台；点击底部 01 末端夹具等插槽可切换工具或查看控制参数。',
+    en: 'Drag the 3D viewport to orbit/zoom the workcell, and click Slot 01 End-Effector below to inspect tooling and controls.',
+  },
+  'onboarding.step1.hint': {
+    zh: '当前默认二指爪会夹扁咖啡纸杯，试着在 01 插槽切换为「环口托杯夹爪」。',
+    en: 'The default parallel jaws crush tapered cups—try switching Slot 01 to the Cup Ring Holder.',
+  },
+  'onboarding.step1.action': {
+    zh: '打开 01 夹具插槽',
+    en: 'Open Slot 01 Tool',
+  },
+  'onboarding.step2.title': {
+    zh: '2. 运行首个 WASM 仿真抓取程序',
+    en: '2. Run Your First WASM Motion Cycle',
+  },
+  'onboarding.step2.body': {
+    zh: '点击底部「运行测试」或先点「应用推荐参数」，在本地 MuJoCo WASM 物理引擎中实时执行抓取与放杯。',
+    en: 'Click Run Cycle (or Apply Recommended first) in the bottom dock to execute the pick-and-place trajectory in local MuJoCo WASM.',
+  },
+  'onboarding.step2.hint': {
+    zh: '也可直接运行观察一次失败诊断，对比不同夹爪在物理碰撞下的差异。',
+    en: 'You can also run once with the default jaws first to see real physics failure diagnostics.',
+  },
+  'onboarding.step2.action': {
+    zh: '立即运行仿真',
+    en: 'Run Sim Cycle',
+  },
+  'onboarding.step3.title': {
+    zh: '3. 查看结果并迈向沙盒与真机',
+    en: '3. Inspect Result & Path to Sandbox / Real Arm',
+  },
+  'onboarding.step3.body': {
+    zh: '通过后可在 KPI 卡查看节拍、UPH 与 BOM 报价，并进一步进入「沙盒模式」编排积木流或经「部署到真机」导出 Python 3.8 包。',
+    en: 'After passing, inspect Cycle Time, UPH, and BOM Quote, then switch to Sandbox mode to compose workflows or hand off to a real arm.',
+  },
+  'onboarding.step3.hint': {
+    zh: 'L1–L5 覆盖工位选型，L6–L7 涵盖 SO-ARM101 与真机安全预演；随时可点「新手引导」重温。',
+    en: 'L1–L5 cover industrial cells, L6–L7 introduce SO-ARM101 and real-arm safety rehearsal. Replay anytime.',
+  },
+  'onboarding.step3.action': {
+    zh: '前往沙盒模式',
+    en: 'Explore Sandbox',
+  },
+
+  // L6 & L7 mission details & safety rehearsal
+  'level.objectives': { zh: '关卡目标', en: 'Objectives' },
+  'level.hints': { zh: '工程提示', en: 'Engineering Hints' },
+  'level.so101Notice': {
+    zh: '5-DOF 提示：5 轴机械臂 + 1 夹爪（偏航耦合，需 auto_yaw=True）；无物理急停，请保持断电开关触手可及，停机采用折叠 park() 姿态。',
+    en: '5-DOF Notice: 5 arm DOF + 1 gripper (coupled yaw, use auto_yaw=True); no physical E-stop—keep power cut-off within reach; resting posture is folded park().',
+  },
+  'level7.rehearsalTitle': {
+    zh: '真机安全预演检查台（{done} / {total} 已完成）',
+    en: 'Real-Arm Safety Rehearsal ({done} / {total} verified)',
+  },
+  'level7.verified': { zh: '已验证', en: 'Verified' },
+  'level7.pending': { zh: '待演练', en: 'Pending' },
+  'level7.resetRehearsal': { zh: '重置预演', en: 'Reset Rehearsal' },
+  'level7.clampSpeedBtn': { zh: '限速至 0.30×', en: 'Clamp <= 0.30×' },
+  'level7.pinUnlocked': {
+    zh: '会话已解锁 (Bearer · set_cookie: false)',
+    en: 'Unlocked (Bearer · set_cookie: false)',
+  },
+  'level7.pinLocked': {
+    zh: '已锁定 (锁定时清空内存 Token)',
+    en: 'Locked (in-memory token cleared)',
+  },
+  'level7.leaseHeld': {
+    zh: '已持单客户端租约 (lease_granted) → 可安全释放',
+    en: 'Single-client lease held (lease_granted) → ready to release',
+  },
+  'level7.leaseReleased': {
+    zh: '已完成申请与洁净释放 (release_lease)',
+    en: 'Acquired & cleanly released (release_lease)',
+  },
+  'level7.faultPass': {
+    zh: '已区分：WATCHDOG_TIMEOUT 可 recover()；COLLISION 锁存须停机人工清错',
+    en: 'Verified: WATCHDOG_TIMEOUT allows recover(); latched COLLISION stops for manual clear',
+  },
+  'level7.preflightPass': {
+    zh: '两阶段校验通过：64 位 content_sha256 与 stale=false 一致',
+    en: 'Two-phase verified: 64-char content_sha256 & stale=false confirmed',
+  },
 } as const;
 
 export type StringKey = keyof typeof STRINGS;

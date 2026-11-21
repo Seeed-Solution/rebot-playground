@@ -479,6 +479,233 @@ export const LEVELS: LevelSpec[] = [
   },
 ];
 
+export interface LevelSafetyRehearsalStep {
+  id:
+    | 'operator_pin'
+    | 'single_lease'
+    | 'first_run_speed'
+    | 'fault_recovery'
+    | 'pose_sha256_preflight';
+  titleZh: string;
+  titleEn: string;
+  detailZh: string;
+  detailEn: string;
+  actionLabelZh: string;
+  actionLabelEn: string;
+}
+
+export interface ExtendedLevelSpec extends LevelSpec {
+  robot?: RobotId;
+  armDof?: number;
+  gripperDof?: number;
+  autoYaw?: boolean;
+  physicalEstop?: boolean;
+  restingPosture?: string;
+  objectivesZh: string[];
+  objectivesEn: string[];
+  hintsZh: string[];
+  hintsEn: string[];
+  rehearsalSteps?: LevelSafetyRehearsalStep[];
+}
+
+export const EXTENDED_LEVELS: ExtendedLevelSpec[] = [
+  {
+    id: 'level6_so101',
+    index: 6,
+    robot: 'so-arm101',
+    armDof: 5,
+    gripperDof: 1,
+    autoYaw: true,
+    physicalEstop: false,
+    restingPosture: 'park()',
+    titleZh: 'SO-ARM101 桌面实验室：5-DOF auto_yaw 与桌面临拣',
+    titleEn: 'SO-ARM101 Desktop Lab: 5-DOF auto_yaw & Table Pick-Place',
+    subtitleZh: '5 轴本体 + 1 夹爪（auto_yaw=True），无物理急停 · park() 折叠停机',
+    subtitleEn: '5 arm DOF + 1 gripper (auto_yaw=True), no physical E-stop · park() resting pose',
+    industrialScenarioZh:
+      'lab_desktop 桌面教学与原型工位：SO-ARM101（5 个机械臂关节 + 1 个平行夹爪，无重力补偿与机械零点校验，无物理急停仅靠软件停机与断电开关）。俯仰与滚转可直接控制，偏航角由 5-DOF 运动学耦合——规划直线运动时启用 auto_yaw=True，并在首跑保持 speed_scale <= 0.3，退出时自动折叠回到 park() 姿态。',
+    industrialScenarioEn:
+      'lab_desktop teaching & prototyping cell: SO-ARM101 (5 arm DOF + 1 parallel gripper, no gravity compensation or mechanical zero-check, no physical E-stop—software stops only). Pitch and roll are directly controlled while yaw is coupled, so pass auto_yaw=True for Cartesian moves, keep speed_scale <= 0.3 for first runs, and finish in folded park() posture.',
+    objectivesZh: [
+      '认识 SO-ARM101 构型：5 轴机械臂 + 1 夹爪（共 6 舵机），与 6+1 轴 B601-DM 区分',
+      '在 5-DOF 笛卡尔运动中启用 auto_yaw=True 自动解算偏航角',
+      '确认无物理急停提示（保持断电开关触手可及），程序退出执行折叠 park()',
+      '在 lab_desktop 场景以 speed_scale <= 0.3 完成方块抓取并落入绿色分选盒',
+    ],
+    objectivesEn: [
+      'Identify SO-ARM101 kinematics: 5 arm DOF + 1 gripper (6 servos total) vs 6+1 DOF B601-DM',
+      'Enable auto_yaw=True so armd solves coupled yaw on 5-DOF Cartesian moves',
+      'Acknowledge no physical E-stop (keep power cut-off within reach) and folded park() resting pose',
+      'Pick the cube and place it into the target bin in lab_desktop at speed_scale <= 0.3',
+    ],
+    hintsZh: [
+      'SO-ARM101 标配二指平行爪（toolId: default），无需额外外设 I/O 即可实操抓取。',
+      '首跑桌面测试务必维持关节速度比例 <= 0.3、线速度 0.03 m/s；如选 ArUco 视觉会因无靶标触发 TASK_UNSUPPORTED。',
+    ],
+    hintsEn: [
+      'SO-ARM101 uses stock parallel jaws (toolId: default) with zero external hardware IO required.',
+      'Keep speedScale <= 0.3 and linear speed 0.03 m/s for desktop first runs; ArUco fails with TASK_UNSUPPORTED on untagged cubes.',
+    ],
+    bundlePath: './bundles/template_so101_pick/bundle.json',
+    unlockedSlots: ['tool', 'vision', 'motion', 'safety'],
+    autoOpenSlot: 'motion',
+    initialConfig: {
+      programId: 'level6_so101',
+      robot: 'so-arm101',
+      toolId: 'default',
+      visionPreset: 'blind',
+      visionPipeline: presetToPipeline('blind'),
+      speedScale: 0.3,
+      linearSpeedMps: 0.03,
+      keepoutActive: true,
+      collisionGuard: false,
+      policyEnabled: false,
+    },
+    recommendedConfig: {
+      programId: 'level6_so101',
+      robot: 'so-arm101',
+      toolId: 'default',
+      visionPreset: 'blind',
+      visionPipeline: presetToPipeline('blind'),
+      speedScale: 0.3,
+      linearSpeedMps: 0.03,
+      keepoutActive: true,
+    },
+    controls: {
+      toolSelector: true,
+      visionSelector: true,
+      speedSliders: true,
+      keepoutToggle: true,
+    },
+    passCriteria: {
+      maxCycleTimeS: 120.0,
+      requireTaskCompleted: true,
+      requireNoCollision: true,
+      requireNoHold: true,
+    },
+  },
+  {
+    id: 'level7_safety',
+    index: 7,
+    robot: 'b601dm',
+    physicalEstop: true,
+    titleZh: '真机安全预演：Operator PIN · 单租约 · 限速与点位校验',
+    titleEn: 'Real-Arm Safety Rehearsal: PIN · Lease · E-Stop & Pose Preflight',
+    subtitleZh: '上真机前必练：set_cookie: false 鉴权、单客户端租约、0.3× 限速、故障边界与 content_sha256 双阶段预检',
+    subtitleEn: 'Pre-hardware drill: set_cookie: false auth, single-client lease, <=0.3× speed, fault boundary & content_sha256 preflight',
+    industrialScenarioZh:
+      '真实设备联调前安全门禁：程序不得把 Operator PIN 写入脚本或 Cookie（解锁必须携带 set_cookie: false，仅内存 Bearer 持证并在完成后 lock()）；同一时刻仅允许单一客户端持有控制租约（acquire_lease / release_lease）；任何真机首跑强制 speed_scale <= 0.3；仅可恢复超时类故障允许调用 arm.recover()，锁存碰撞/急停须停机人工清错；导出与执行前必须完成基于 content_sha256 的两阶段点位预检。',
+    industrialScenarioEn:
+      'Pre-hardware safety gate: never hardcode Operator PIN or persist auth cookies (unlock via set_cookie: false with in-memory Bearer token and lock() afterward); only one client may hold the motion lease (acquire_lease / release_lease); enforce speed_scale <= 0.3 for first runs; call arm.recover() ONLY on recoverable faults while stopping for manual cockpit clear on latched collisions/E-stops; and complete two-phase content_sha256 pose preflight before real-arm handoff.',
+    objectivesZh: [
+      'Operator PIN 解锁/上锁演练：set_cookie: false 仅内存持证，退出前 lock()',
+      '单客户端控制租约演练：acquire_lease 获取与洁净 release_lease 释放（不滥用 force=True）',
+      '首跑限速纪律：将关节速度比例保持在 speed_scale <= 0.3（推荐 0.30×）',
+      '故障边界判别：区分可恢复故障 arm.recover() 与不可恢复锁存停机（COLLISION / E-Stop）',
+      '两阶段点位预检：只读核验 GET /api/v1/poses 的 content_sha256（64 位）与 stale=false',
+    ],
+    objectivesEn: [
+      'Operator PIN unlock/lock drill: set_cookie: false in-memory Bearer session and explicit lock()',
+      'Single-client lease drill: clean acquire_lease & release_lease without overriding active cockpit',
+      'First-run speed discipline: keep speed_scale <= 0.3 (0.30× recommended)',
+      'Fault boundary triage: arm.recover() for recoverable timeouts vs mandatory stop on latched COLLISION / E-stop',
+      'Two-phase pose preflight: read-only GET /api/v1/poses 64-char content_sha256 & stale=false verification',
+    ],
+    hintsZh: [
+      '完成下方 5 项安全预演后，保持速度 <= 0.30× 点击「运行测试」执行受控空跑验证。',
+      '若将速度调高超过 0.30×，真机首跑安全规则将拦截通关。',
+    ],
+    hintsEn: [
+      'Walk through all 5 safety drills below, keep speed <= 0.30×, and click Run Cycle to validate the controlled rehearsal.',
+      'Raising speedScale above 0.30× fails the Level 7 first-run safety discipline check.',
+    ],
+    rehearsalSteps: [
+      {
+        id: 'operator_pin',
+        titleZh: '1. Operator PIN 解锁 / 上锁 (set_cookie: false)',
+        titleEn: '1. Operator PIN Unlock / Lock (set_cookie: false)',
+        detailZh: 'POST /api/v1/auth/unlock 仅返回内存 Bearer Token，禁止落盘 Cookie 或硬编码进脚本。',
+        detailEn: 'POST /api/v1/auth/unlock uses set_cookie: false for memory-only Bearer auth; never hardcode PINs.',
+        actionLabelZh: '演练解锁 → 上锁',
+        actionLabelEn: 'Drill Unlock → Lock',
+      },
+      {
+        id: 'single_lease',
+        titleZh: '2. 单客户端控制租约 (acquire / release_lease)',
+        titleEn: '2. Single-Client Lease (acquire / release_lease)',
+        detailZh: '同一时刻仅有一个客户端持有运动控制权；任务结束或异常退出须洁净释放租约。',
+        detailEn: 'Only one client holds the motion lease at a time; release cleanly on completion or exit.',
+        actionLabelZh: '演练申请 → 释放',
+        actionLabelEn: 'Drill Acquire → Release',
+      },
+      {
+        id: 'first_run_speed',
+        titleZh: '3. 首跑限速纪律 (speed_scale <= 0.3)',
+        titleEn: '3. First-Run Speed Discipline (speed_scale <= 0.3)',
+        detailZh: '真机首次运行或点位未知时，须将关节速度比例限制在 0.30× 以内并手扶急停开关。',
+        detailEn: 'Clamp speed_scale <= 0.30 on first real-arm runs with an operator ready at the E-stop.',
+        actionLabelZh: '校验当前限速',
+        actionLabelEn: 'Verify Speed Cap',
+      },
+      {
+        id: 'fault_recovery',
+        titleZh: '4. recover() 与不可恢复故障边界',
+        titleEn: '4. recover() vs Non-Recoverable Fault Stop',
+        detailZh: '仅 WATCHDOG_TIMEOUT / CONTROL_DEADLINE / HANDOVER_UNSETTLED 允许 arm.recover()；锁存 COLLISION 与急停须停机检查并在驾驶舱人工清除。',
+        detailEn: 'Call arm.recover() ONLY on recoverable faults; latched COLLISION / E-stop must halt for manual cockpit clear.',
+        actionLabelZh: '确认故障判别',
+        actionLabelEn: 'Confirm Fault Triage',
+      },
+      {
+        id: 'pose_sha256_preflight',
+        titleZh: '5. content_sha256 两阶段点位预检',
+        titleEn: '5. content_sha256 Two-Phase Pose Preflight',
+        detailZh: '导出期绑定 pose_id + 64 位 content_sha256；运行前只读核验 GET /api/v1/poses 摘要一致且 stale=false。',
+        detailEn: 'Bind pose_id + 64-char content_sha256 at export; verify exact digest & stale=false via GET /api/v1/poses before motion.',
+        actionLabelZh: '执行两阶段预检',
+        actionLabelEn: 'Run Pose Preflight',
+      },
+    ],
+    bundlePath: './bundles/level3_pcb/bundle.json',
+    unlockedSlots: ['motion', 'safety'],
+    autoOpenSlot: 'safety',
+    initialConfig: {
+      programId: 'level7_safety',
+      robot: 'b601dm',
+      toolId: 'default',
+      visionPreset: 'blind',
+      visionPipeline: presetToPipeline('blind'),
+      speedScale: 0.3,
+      linearSpeedMps: 0.04,
+      keepoutActive: true,
+      collisionGuard: true,
+      policyEnabled: false,
+    },
+    recommendedConfig: {
+      programId: 'level7_safety',
+      robot: 'b601dm',
+      toolId: 'default',
+      speedScale: 0.3,
+      linearSpeedMps: 0.04,
+      keepoutActive: true,
+      collisionGuard: true,
+    },
+    controls: {
+      speedSliders: true,
+      keepoutToggle: true,
+      collisionGuard: true,
+    },
+    passCriteria: {
+      maxCycleTimeS: 120.0,
+      requireTaskCompleted: true,
+      requireNoCollision: true,
+      requireNoHold: true,
+    },
+  },
+];
+
+export const ALL_LEVELS: LevelSpec[] = [...LEVELS, ...EXTENDED_LEVELS];
+
 export const SANDBOX_TEMPLATES: SandboxTemplateSpec[] = [
   {
     id: 'template_coffee',
@@ -579,9 +806,9 @@ export const SANDBOX_TEMPLATES: SandboxTemplateSpec[] = [
 
 export function getLevel(idOrIndex: string | number): LevelSpec | undefined {
   if (typeof idOrIndex === 'number') {
-    return LEVELS.find((l) => l.index === idOrIndex);
+    return ALL_LEVELS.find((l) => l.index === idOrIndex);
   }
-  return LEVELS.find((l) => l.id === idOrIndex || String(l.index) === idOrIndex);
+  return ALL_LEVELS.find((l) => l.id === idOrIndex || String(l.index) === idOrIndex);
 }
 
 export function getTemplate(id: string): SandboxTemplateSpec | undefined {
@@ -894,10 +1121,121 @@ export function computeDynamicClearance(
   };
 }
 
+export const RECOVERABLE_FAULT_CODES = new Set<string>([
+  'WATCHDOG_TIMEOUT',
+  'CONTROL_DEADLINE',
+  'HANDOVER_UNSETTLED',
+]);
+
+const SHA256_64_RE = /^[0-9a-fA-F]{64}$/;
+
+export interface L7FaultTriageResult {
+  ok: boolean;
+  expectedAction: 'recover' | 'stop_and_clear';
+  reason: string;
+}
+
+export function evaluateL7FaultTriage(
+  faultCode: string,
+  recoverable: boolean,
+  chosenAction: 'recover' | 'stop_and_clear'
+): L7FaultTriageResult {
+  const cleanCode = String(faultCode ?? '').trim().toUpperCase();
+  const isActuallyRecoverable = Boolean(recoverable) && RECOVERABLE_FAULT_CODES.has(cleanCode);
+  const expectedAction: 'recover' | 'stop_and_clear' = isActuallyRecoverable
+    ? 'recover'
+    : 'stop_and_clear';
+  if (chosenAction !== expectedAction) {
+    return {
+      ok: false,
+      expectedAction,
+      reason: isActuallyRecoverable
+        ? `${cleanCode} (recoverable=true) should call arm.recover().`
+        : `${cleanCode} (recoverable=${String(recoverable)}) is non-recoverable: stop and require manual cockpit clear.`,
+    };
+  }
+  return {
+    ok: true,
+    expectedAction,
+    reason: isActuallyRecoverable
+      ? `${cleanCode} verified: recoverable=true -> arm.recover().`
+      : `${cleanCode} verified: non-recoverable -> stop & manual cockpit clear.`,
+  };
+}
+
+export interface L7PosePreflightCheckInput {
+  poseName: string;
+  expectedSha256: string;
+  actualSha256: string;
+  stale: boolean;
+}
+
+export interface L7PosePreflightResult {
+  ok: boolean;
+  code: 'POSE_HASH_MISSING' | 'DATA_STALE' | 'POSE_HASH_MISMATCH' | null;
+  message: string;
+}
+
+export function evaluateL7PosePreflight(
+  entries: ReadonlyArray<L7PosePreflightCheckInput>
+): L7PosePreflightResult {
+  if (!Array.isArray(entries) || entries.length === 0) {
+    return {
+      ok: false,
+      code: 'POSE_HASH_MISSING',
+      message: 'POSE_HASH_MISSING: At least one pose binding is required for preflight.',
+    };
+  }
+  for (const entry of entries) {
+    const poseName = String(entry.poseName ?? '').trim() || 'unknown';
+    const expected = String(entry.expectedSha256 ?? '').trim();
+    const actual = String(entry.actualSha256 ?? '').trim();
+    if (!SHA256_64_RE.test(expected) || !SHA256_64_RE.test(actual)) {
+      return {
+        ok: false,
+        code: 'POSE_HASH_MISSING',
+        message: `POSE_HASH_MISSING: Pose '${poseName}' missing valid 64-char content_sha256.`,
+      };
+    }
+    if (entry.stale !== false) {
+      return {
+        ok: false,
+        code: 'DATA_STALE',
+        message: `DATA_STALE: Pose '${poseName}' is marked stale; re-teach before motion.`,
+      };
+    }
+    if (expected.toLowerCase() !== actual.toLowerCase()) {
+      return {
+        ok: false,
+        code: 'POSE_HASH_MISMATCH',
+        message: `POSE_HASH_MISMATCH: Pose '${poseName}' content_sha256 mismatch.`,
+      };
+    }
+  }
+  return {
+    ok: true,
+    code: null,
+    message: `Verified ${entries.length} pose(s): 64-char content_sha256 matched and stale=false.`,
+  };
+}
+
+export function isLiveArmMotionBlockedForLevel(isArmd: boolean, specId: string): boolean {
+  return Boolean(isArmd && specId === 'level7_safety');
+}
+
+export interface L7RehearsalChecklistState {
+  pinUnlockedAndLocked: boolean;
+  leaseAcquiredAndReleased: boolean;
+  speedWithinCap: boolean;
+  faultTriagePassed: boolean;
+  posePreflightPassed: boolean;
+}
+
 export function evaluateLevelPass(
   spec: LevelSpec,
   result: EpisodeRunResult,
-  config?: JobRunConfig
+  config?: JobRunConfig,
+  options?: { l7Rehearsal?: L7RehearsalChecklistState }
 ): EpisodeRunResult {
   const cloned: EpisodeRunResult = {
     ...result,
@@ -958,6 +1296,34 @@ export function evaluateLevelPass(
     return ensureFailureVisual(cloned, spec.id, config);
   }
 
+  if (spec.id === 'level7_safety') {
+    if (config && config.speedScale > 0.3) {
+      cloned.success = false;
+      cloned.code = 'INVALID_COMMAND';
+      cloned.message = `First-run safety discipline requires speedScale <= 0.30 (got ${config.speedScale.toFixed(2)}).`;
+      return ensureFailureVisual(cloned, spec.id, config);
+    }
+    const rehearsal = options?.l7Rehearsal ?? {
+      pinUnlockedAndLocked: cloned.finalIo?.l7_pin_ok === true,
+      leaseAcquiredAndReleased: cloned.finalIo?.l7_lease_ok === true,
+      speedWithinCap: (config?.speedScale ?? 0.3) <= 0.3,
+      faultTriagePassed: cloned.finalIo?.l7_fault_ok === true,
+      posePreflightPassed: cloned.finalIo?.l7_preflight_ok === true,
+    };
+    const missing: string[] = [];
+    if (!rehearsal.pinUnlockedAndLocked) missing.push('operator_pin');
+    if (!rehearsal.leaseAcquiredAndReleased) missing.push('single_lease');
+    if (!rehearsal.speedWithinCap || (config && config.speedScale > 0.3)) missing.push('first_run_speed');
+    if (!rehearsal.faultTriagePassed) missing.push('fault_recovery');
+    if (!rehearsal.posePreflightPassed) missing.push('pose_sha256_preflight');
+    if (missing.length > 0) {
+      cloned.success = false;
+      cloned.code = 'INVALID_COMMAND';
+      cloned.message = `Complete all 5 Level 7 safety rehearsal checks before passing (missing: ${missing.join(', ')}).`;
+      return ensureFailureVisual(cloned, spec.id, config);
+    }
+  }
+
   // 3. Timing / throughput criteria LAST
   if (crit.maxCycleTimeS !== undefined && cloned.cycleTimeS > crit.maxCycleTimeS) {
     cloned.success = false;
@@ -993,8 +1359,11 @@ export function computeFeasibilityAndBom(
       ? levelOrTemplate.passCriteria?.maxCycleTimeS
       : undefined;
 
-  const robot: RobotId =
-    levelOrTemplate && 'robot' in levelOrTemplate ? levelOrTemplate.robot : 'b601dm';
+  const levelRobot =
+    levelOrTemplate && 'robot' in levelOrTemplate
+      ? (levelOrTemplate as { robot?: RobotId }).robot
+      : undefined;
+  const robot: RobotId = levelRobot ?? config.robot ?? 'b601dm';
 
   let safetyMargin: 'Pass' | 'Warn' | 'Fail' = 'Pass';
   if (result.collisionOccurred || result.torqueHoldOccurred || !result.success) {

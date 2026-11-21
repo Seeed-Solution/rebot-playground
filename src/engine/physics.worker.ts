@@ -4845,6 +4845,18 @@ export class PhysicsEngineWorker {
         this.io.block_count = blocks.length;
         if (onProgress) onProgress(this.getSnapshot());
 
+        const isDetectFailRecoveryBlock =
+          block.kind === 'branch_ng' && (block.condition ?? 'ng') === 'detect_fail';
+        if (lastDetectFailed && block.kind !== 'detect' && !isDetectFailRecoveryBlock) {
+          if (block.kind === 'pick') {
+            workpiecePicked = false;
+            result.stagesCompleted.pick_skipped_detect_fail = true;
+          } else {
+            result.stagesCompleted[`${block.kind}_skipped_detect_fail`] = true;
+          }
+          continue;
+        }
+
         try {
           if (block.kind === 'detect') {
             const explicitArucoOrDepthOnly =
@@ -5804,6 +5816,9 @@ export class PhysicsEngineWorker {
                     ? lastDetectFailed
                     : partIsNg;
               branchPoseChosen = branchIsNg ? ngPose : okPose;
+              if (condition === 'detect_fail') {
+                lastDetectFailed = false;
+              }
               result.stagesCompleted[branchIsNg ? 'branch_ng_taken' : 'branch_ok_taken'] = true;
               result.stagesCompleted[`branch_${branchIsNg ? 'ng' : 'ok'}_${branchPoseChosen}`] = true;
               this.io.branch_ng_taken = branchIsNg ? 1 : 0;
@@ -5811,12 +5826,6 @@ export class PhysicsEngineWorker {
 
               if (!currentlyHolding || alreadyPlaced) {
                 await performMoveToNamedPose(branchPoseChosen, blkSpeed);
-                if (branchIsNg) {
-                  this.io.routed_ng_quarantine = 1;
-                  this.stepIo();
-                  result.stagesCompleted.ng_bin = true;
-                  result.stagesCompleted.quarantined = true;
-                }
                 continue;
               }
               useNgBin = branchIsNg || branchPoseChosen === 'bin_ng';

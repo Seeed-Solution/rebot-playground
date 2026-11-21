@@ -3248,6 +3248,17 @@ export class ArmdLiveAdapter implements SimAdapter {
         failedBlockIndex = idx;
         opts?.onBlockStart?.(idx, blk);
         const stepTag = `Step ${idx + 1}/${blocks.length}: ${blk.kind}`;
+        const isDetectFailRecoveryBlock =
+          blk.kind === 'branch_ng' && (blk.condition ?? 'ng') === 'detect_fail';
+        if (detectFailed && blk.kind !== 'detect' && !isDetectFailRecoveryBlock) {
+          if (blk.kind === 'pick') {
+            isHolding = false;
+            stagesCompleted.pick_skipped_detect_fail = true;
+          } else {
+            stagesCompleted[`${blk.kind}_skipped_detect_fail`] = true;
+          }
+          continue;
+        }
 
         switch (blk.kind) {
           case 'detect': {
@@ -3301,6 +3312,11 @@ export class ArmdLiveAdapter implements SimAdapter {
           }
 
           case 'pick': {
+            if (detectFailed) {
+              isHolding = false;
+              stagesCompleted.pick_skipped_detect_fail = true;
+              break;
+            }
             const hasNotHoldingBranch = blocks
               .slice(idx + 1)
               .some((b) => b.kind === 'branch_ng' && (b as any).condition === 'not_holding');
@@ -3462,7 +3478,8 @@ export class ArmdLiveAdapter implements SimAdapter {
                   ? detectFailed
                   : partIsNg;
             const targetPose = takeNg ? ngPose : okPose;
-            if (isHolding && !alreadyPlaced) {
+            const movedPart = isHolding && !alreadyPlaced;
+            if (movedPart) {
               await this.sendCommand('/api/v1/action/place', {
                 pose: targetPose,
                 approach_height_m: approachHeightM,
@@ -3482,8 +3499,11 @@ export class ArmdLiveAdapter implements SimAdapter {
             }
             stagesCompleted[takeNg ? 'branch_ng_taken' : 'branch_ok_taken'] = true;
             stagesCompleted[`branch_${takeNg ? 'ng' : 'ok'}_${targetPose}`] = true;
-            if (takeNg) {
+            if (takeNg && movedPart) {
               stagesCompleted.ng_bin = true;
+            }
+            if (condition === 'detect_fail') {
+              detectFailed = false;
             }
             break;
           }

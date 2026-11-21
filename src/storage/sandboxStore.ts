@@ -535,16 +535,39 @@ export function createSandboxStore(options: SandboxStoreOptions = {}): SandboxSt
       if (!db) {
         return saveToMemory(record);
       }
-      try {
-        const tx = db.transaction(PROJECTS_STORE_NAME, 'readwrite');
-        const store = tx.objectStore(PROJECTS_STORE_NAME);
-        await idbReqToPromise(store.put(cloneJsonSafe(record)));
-        await idbTxDone(tx);
-        return cloneJsonSafe(record)!;
-      } catch {
-        useMemory = true;
-        return saveToMemory(record);
+      const payload = cloneJsonSafe(record)!;
+      const putTx = db.transaction(PROJECTS_STORE_NAME, 'readwrite');
+      const putDone = idbTxDone(putTx);
+      const putStore = putTx.objectStore(PROJECTS_STORE_NAME);
+      const putReq = idbReqToPromise(putStore.put(payload));
+      await Promise.all([putReq, putDone]);
+
+      const readTx = db.transaction(PROJECTS_STORE_NAME, 'readonly');
+      const readDone = idbTxDone(readTx);
+      const allRaw = await idbReqToPromise(readTx.objectStore(PROJECTS_STORE_NAME).getAll());
+      await readDone;
+      if (Array.isArray(allRaw) && allRaw.length > maxProjects) {
+        const candidates: Array<{ id: string; updatedAt: number }> = [];
+        for (const item of allRaw) {
+          if (!isPlainRecord(item) || typeof item.id !== 'string' || !item.id.trim()) continue;
+          const id = item.id.trim();
+          const ts = parseUpdatedAt(item.updatedAt) ?? 0;
+          candidates.push({ id, updatedAt: ts });
+        }
+        if (candidates.length > maxProjects) {
+          candidates.sort((a, b) => {
+            if (a.id === record.id && b.id !== record.id) return -1;
+            if (b.id === record.id && a.id !== record.id) return 1;
+            return b.updatedAt - a.updatedAt;
+          });
+          const evictTx = db.transaction(PROJECTS_STORE_NAME, 'readwrite');
+          const evictDone = idbTxDone(evictTx);
+          const evictStore = evictTx.objectStore(PROJECTS_STORE_NAME);
+          const delReqs = candidates.slice(maxProjects).map((old) => idbReqToPromise(evictStore.delete(old.id)));
+          await Promise.all([...delReqs, evictDone]);
+        }
       }
+      return cloneJsonSafe(record)!;
     },
 
     async loadProject(id: string): Promise<SandboxProjectRecord | null> {
@@ -615,21 +638,24 @@ export function createSandboxStore(options: SandboxStoreOptions = {}): SandboxSt
         }
         return existed;
       }
-      try {
-        const tx = db.transaction([PROJECTS_STORE_NAME, META_STORE_NAME], 'readwrite');
-        const pStore = tx.objectStore(PROJECTS_STORE_NAME);
-        const existing = await idbReqToPromise(pStore.get(cleanId));
-        await idbReqToPromise(pStore.delete(cleanId));
-        const mStore = tx.objectStore(META_STORE_NAME);
-        const activeEntry = await idbReqToPromise(mStore.get(ACTIVE_PROJECT_META_KEY));
-        if (isPlainRecord(activeEntry) && activeEntry.value === cleanId) {
-          await idbReqToPromise(mStore.delete(ACTIVE_PROJECT_META_KEY));
-        }
-        await idbTxDone(tx);
-        return Boolean(existing);
-      } catch {
-        return memProjects.delete(cleanId);
+      const tx = db.transaction([PROJECTS_STORE_NAME, META_STORE_NAME], 'readwrite');
+      const txDone = idbTxDone(tx);
+      const pStore = tx.objectStore(PROJECTS_STORE_NAME);
+      const mStore = tx.objectStore(META_STORE_NAME);
+      const existingReq = idbReqToPromise(pStore.get(cleanId));
+      const delReq = idbReqToPromise(pStore.delete(cleanId));
+      const activeReq = idbReqToPromise(mStore.get(ACTIVE_PROJECT_META_KEY));
+      const [existing, , activeEntry] = await Promise.all([existingReq, delReq, activeReq]);
+      if (isPlainRecord(activeEntry) && activeEntry.value === cleanId) {
+        const delMetaTx = db.transaction(META_STORE_NAME, 'readwrite');
+        const delMetaDone = idbTxDone(delMetaTx);
+        await Promise.all([
+          idbReqToPromise(delMetaTx.objectStore(META_STORE_NAME).delete(ACTIVE_PROJECT_META_KEY)),
+          delMetaDone,
+        ]);
       }
+      await txDone;
+      return Boolean(existing);
     },
 
     async getActiveProjectId(): Promise<string | null> {
@@ -660,19 +686,13 @@ export function createSandboxStore(options: SandboxStoreOptions = {}): SandboxSt
         else memMeta.delete(ACTIVE_PROJECT_META_KEY);
         return;
       }
-      try {
-        const tx = db.transaction(META_STORE_NAME, 'readwrite');
-        const store = tx.objectStore(META_STORE_NAME);
-        if (cleanId) {
-          await idbReqToPromise(store.put({ key: ACTIVE_PROJECT_META_KEY, value: cleanId }));
-        } else {
-          await idbReqToPromise(store.delete(ACTIVE_PROJECT_META_KEY));
-        }
-        await idbTxDone(tx);
-      } catch {
-        if (cleanId) memMeta.set(ACTIVE_PROJECT_META_KEY, cleanId);
-        else memMeta.delete(ACTIVE_PROJECT_META_KEY);
-      }
+      const tx = db.transaction(META_STORE_NAME, 'readwrite');
+      const txDone = idbTxDone(tx);
+      const store = tx.objectStore(META_STORE_NAME);
+      const req = cleanId
+        ? idbReqToPromise(store.put({ key: ACTIVE_PROJECT_META_KEY, value: cleanId }))
+        : idbReqToPromise(store.delete(ACTIVE_PROJECT_META_KEY));
+      await Promise.all([req, txDone]);
     },
 
     getLastCorruptSkippedCount(): number {

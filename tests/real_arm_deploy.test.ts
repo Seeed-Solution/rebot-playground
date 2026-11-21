@@ -14,11 +14,32 @@ import type {
   ArmdProbeResult,
   BundleFile,
   CustomSandboxAssetV1,
+  EpisodeRunResult,
   JobRunConfig,
   RealArmRequirements,
   SandboxBlock,
 } from '../src/adapters/types.ts';
-import { SANDBOX_TEMPLATES, getLevel, getTemplate } from '../src/engine/levels.ts';
+import {
+  ALL_LEVELS,
+  EXTENDED_LEVELS,
+  LEVELS,
+  SANDBOX_TEMPLATES,
+  computeFeasibilityAndBom,
+  evaluateL7FaultTriage,
+  evaluateL7PosePreflight,
+  evaluateLevelPass,
+  getLevel,
+  getTemplate,
+  isLiveArmMotionBlockedForLevel,
+  type ExtendedLevelSpec,
+} from '../src/engine/levels.ts';
+import { getLang, setLang, t } from '../src/i18n/index.ts';
+import {
+  ONBOARDING_STEPS,
+  ONBOARDING_STORAGE_KEY,
+  OnboardingTour,
+  type OnboardingStorageLike,
+} from '../src/ui/OnboardingTour.ts';
 import {
   MAX_KEEPOUT_BOXES,
   SAMPLE_WORKSHOP_ASSET_JSON,
@@ -6548,7 +6569,9 @@ describe('P1-3: move_pose & branch_ng Workflow Blocks (Spec, UI, WASM, Live, Pyt
     const notHoldRes = await worker.runJobProgram(notHoldCfg, undefined, true);
     expect(notHoldRes.success).toBe(true);
     expect(notHoldRes.stagesCompleted.branch_ng_taken).toBe(true);
-    expect(notHoldRes.stagesCompleted.ng_bin).toBe(true);
+    expect(notHoldRes.stagesCompleted.ng_bin).toBeUndefined();
+    expect(notHoldRes.stagesCompleted.quarantined).toBeUndefined();
+    expect(notHoldRes.finalIo.routed_ng_quarantine).toBeUndefined();
   }, 30000);
 
   it('executes move_pose and branch_ng (OK & NG branches) via ArmdLiveAdapter.runSandboxBlocksLive', async () => {
@@ -6802,12 +6825,12 @@ describe('P1-3: move_pose & branch_ng Workflow Blocks (Spec, UI, WASM, Live, Pyt
       { input: py, encoding: 'utf8' }
     );
 
-    // Emits clamped move_to_pose and branch_ng conditional routing
-    expect(py).toContain('arm.move_to_pose("pick_target", speed_scale=0.50');
+    // Emits clamped move_to_pose and branch_ng conditional routing (<= SPEED_SCALE 0.30)
+    expect(py).toContain('arm.move_to_pose("pick_target", speed_scale=0.30');
     expect(py).toContain('arm.move_to_pose("inspect_top", speed_scale=0.25');
     expect(py).toContain('if is_ng:');
-    expect(py).toContain('arm.place(pose="quarantine_a", speed_scale=0.50');
-    expect(py).toContain('arm.place(pose="serve_tray", speed_scale=0.50');
+    expect(py).toContain('arm.place(pose="quarantine_a", speed_scale=0.30');
+    expect(py).toContain('arm.place(pose="serve_tray", speed_scale=0.30');
     expect(py).toContain('if not is_holding:');
     expect(py).toContain('arm.move_to_pose("retry_bin", speed_scale=0.20');
 
@@ -6843,4 +6866,972 @@ describe('P1-3: move_pose & branch_ng Workflow Blocks (Spec, UI, WASM, Live, Pyt
       ])
     );
   });
+});
+
+describe('P1-4: L1 3-Step Interactive OnboardingTour', () => {
+  function makeMemoryStorage(initial: Record<string, string> = {}): OnboardingStorageLike & {
+    data: Map<string, string>;
+  } {
+    const data = new Map<string, string>(Object.entries(initial));
+    return {
+      data,
+      getItem: (k: string) => (data.has(k) ? data.get(k)! : null),
+      setItem: (k: string, v: string) => {
+        data.set(k, String(v));
+      },
+      removeItem: (k: string) => {
+        data.delete(k);
+      },
+    };
+  }
+
+  it('progresses through steps 0 -> 1 -> 2 -> completed, supports back, and persists completion', async () => {
+    await withTestDom(({ body }) => {
+      const prevLang = getLang();
+      setLang('en');
+      try {
+        const storage = makeMemoryStorage();
+        let completedCalls = 0;
+        const actionSteps: number[] = [];
+        const tour = new OnboardingTour({
+          storage,
+          onComplete: () => {
+            completedCalls++;
+          },
+          onAction: (idx) => {
+            actionSteps.push(idx);
+          },
+        });
+        body.append(tour.root);
+
+        expect(tour.startIfFirstVisit()).toBe(true);
+        expect(tour.isOpen()).toBe(true);
+        expect(tour.getState().step).toBe(0);
+        expect(tour.root.hidden).toBe(false);
+
+        const backBtn = tour.root.querySelector('[data-testid="onboarding-back-btn"]')!;
+        const nextBtn = tour.root.querySelector('[data-testid="onboarding-next-btn"]')!;
+        const actionBtn = tour.root.querySelector('[data-testid="onboarding-action-btn"]')!;
+        const progressEl = tour.root.querySelector('[data-testid="onboarding-step-progress"]')!;
+        const titleEl = tour.root.querySelector('[data-testid="onboarding-step-title"]')!;
+
+        expect(backBtn.disabled).toBe(true);
+        expect(progressEl.textContent).toBe('Step 1 of 3');
+        expect(titleEl.textContent).toContain('Observe the Arm');
+
+        // Action callback fires for step 0
+        actionBtn.click();
+        expect(actionSteps).toEqual([0]);
+
+        // Step 0 -> 1
+        nextBtn.click();
+        expect(tour.getState().step).toBe(1);
+        expect(backBtn.disabled).toBe(false);
+        expect(progressEl.textContent).toBe('Step 2 of 3');
+        expect(titleEl.textContent).toContain('WASM Motion Cycle');
+
+        // Back 1 -> 0 -> Next 1 -> 2
+        backBtn.click();
+        expect(tour.getState().step).toBe(0);
+        nextBtn.click();
+        nextBtn.click();
+        expect(tour.getState().step).toBe(2);
+        expect(progressEl.textContent).toBe('Step 3 of 3');
+        expect(nextBtn.textContent).toBe(t('onboarding.finish'));
+
+        // Step 2 -> completed
+        nextBtn.click();
+        expect(completedCalls).toBe(1);
+        expect(tour.isOpen()).toBe(false);
+        expect(tour.root.hidden).toBe(true);
+        expect(tour.getState().completed).toBe(true);
+        expect(tour.getState().status).toBe('completed');
+        expect(storage.data.get(ONBOARDING_STORAGE_KEY)).toBe('completed');
+
+        // New instance respects persisted completion and does not auto-open
+        const secondTour = new OnboardingTour({ storage });
+        expect(secondTour.shouldAutoShow()).toBe(false);
+        expect(secondTour.startIfFirstVisit()).toBe(false);
+        expect(secondTour.getState().completed).toBe(true);
+      } finally {
+        setLang(prevLang);
+      }
+    });
+  });
+
+  it('supports skip/dismiss persistence, replay button, and level sync hiding', async () => {
+    await withTestDom(({ body }) => {
+      const storage = makeMemoryStorage();
+      let dismissedCalls = 0;
+      const tour = new OnboardingTour({
+        storage,
+        onDismiss: () => {
+          dismissedCalls++;
+        },
+      });
+      body.append(tour.root);
+
+      // Sync to L1 opens tour; switching to L2 hides temporarily without dismissing
+      tour.syncForLevel(1);
+      expect(tour.isOpen()).toBe(true);
+      tour.syncForLevel(2);
+      expect(tour.isOpen()).toBe(false);
+      expect(tour.getState().dismissed).toBe(false);
+      tour.syncForLevel(1);
+      expect(tour.isOpen()).toBe(true);
+
+      // Skip marks dismissed & persists
+      const skipBtn = tour.root.querySelector('[data-testid="onboarding-skip-btn"]')!;
+      skipBtn.click();
+      expect(dismissedCalls).toBe(1);
+      expect(tour.isOpen()).toBe(false);
+      expect(tour.getState().dismissed).toBe(true);
+      expect(storage.data.get(ONBOARDING_STORAGE_KEY)).toBe('dismissed');
+
+      // Persisted dismissal suppresses auto-open in fresh instance
+      const reloaded = new OnboardingTour({ storage });
+      expect(reloaded.startIfFirstVisit()).toBe(false);
+
+      // Replay button brings it back cleanly at step 0
+      const replayBtn = OnboardingTour.createReplayButton(() => reloaded.replay());
+      body.append(replayBtn);
+      replayBtn.click();
+      expect(reloaded.isOpen()).toBe(true);
+      expect(reloaded.getState().step).toBe(0);
+      expect(reloaded.getState().dismissed).toBe(false);
+      expect(storage.data.get(ONBOARDING_STORAGE_KEY)).toBeUndefined();
+    });
+  });
+
+  it('renders bilingual zh/en copy and falls back gracefully when localStorage is unavailable', async () => {
+    await withTestDom(({ body }) => {
+      const prevLang = getLang();
+      const throwingStorage: OnboardingStorageLike = {
+        getItem: () => {
+          throw new Error('SecurityError');
+        },
+        setItem: () => {
+          throw new Error('QuotaExceededError');
+        },
+        removeItem: () => {
+          throw new Error('SecurityError');
+        },
+      };
+
+      try {
+        // Explicit null storage (no localStorage)
+        const noStorageTour = new OnboardingTour({ storage: null, autoOpen: true });
+        body.append(noStorageTour.root);
+        expect(ONBOARDING_STEPS).toHaveLength(3);
+        expect(noStorageTour.isOpen()).toBe(true);
+
+        setLang('zh');
+        noStorageTour.render();
+        const titleEl = noStorageTour.root.querySelector('[data-testid="onboarding-step-title"]')!;
+        expect(titleEl.textContent).toContain('观察机械臂');
+
+        setLang('en');
+        noStorageTour.render();
+        expect(titleEl.textContent).toContain('Observe the Arm');
+
+        noStorageTour.next();
+        noStorageTour.next();
+        noStorageTour.next();
+        expect(noStorageTour.getState().completed).toBe(true);
+
+        // Throwing storage never throws uncaught exceptions
+        const safeTour = new OnboardingTour({ storage: throwingStorage, autoOpen: true });
+        expect(safeTour.isOpen()).toBe(true);
+        safeTour.skip();
+        expect(safeTour.getState().dismissed).toBe(true);
+        safeTour.replay();
+        expect(safeTour.isOpen()).toBe(true);
+      } finally {
+        setLang(prevLang);
+      }
+    });
+  });
+});
+
+describe('P1-4: Campaign Levels L6 (SO-ARM101) & L7 (Real-Arm Safety Rehearsal)', () => {
+  it('keeps LEVELS backward-compatible (L1-L5) while exposing L6 and L7 in ALL_LEVELS & getLevel()', () => {
+    expect(LEVELS).toHaveLength(5);
+    expect(EXTENDED_LEVELS).toHaveLength(2);
+    expect(ALL_LEVELS).toHaveLength(7);
+    expect(ALL_LEVELS.map((l) => l.index)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    expect(getLevel(6)?.id).toBe('level6_so101');
+    expect(getLevel('6')?.id).toBe('level6_so101');
+    expect(getLevel('level6_so101')?.index).toBe(6);
+    expect(getLevel(7)?.id).toBe('level7_safety');
+    expect(getLevel('7')?.id).toBe('level7_safety');
+    expect(getLevel('level7_safety')?.index).toBe(7);
+  });
+
+  it('defines Level 6 for SO-ARM101 lab_desktop with 5-DOF auto_yaw, no physical E-stop, park(), and bilingual metadata', () => {
+    const l6 = getLevel(6) as ExtendedLevelSpec;
+    expect(l6).toBeDefined();
+    expect(l6.robot).toBe('so-arm101');
+    expect(l6.armDof).toBe(5);
+    expect(l6.gripperDof).toBe(1);
+    expect(l6.autoYaw).toBe(true);
+    expect(l6.physicalEstop).toBe(false);
+    expect(l6.restingPosture).toBe('park()');
+    expect(l6.initialConfig.robot).toBe('so-arm101');
+    expect(l6.initialConfig.speedScale).toBeLessThanOrEqual(0.3);
+    expect(l6.bundlePath).toContain('template_so101_pick');
+
+    expect(l6.titleZh).toContain('SO-ARM101');
+    expect(l6.titleEn).toContain('SO-ARM101');
+    expect(l6.industrialScenarioZh).toContain('lab_desktop');
+    expect(l6.industrialScenarioEn).toContain('lab_desktop');
+    expect(l6.industrialScenarioZh).toContain('auto_yaw');
+    expect(l6.industrialScenarioEn).toContain('auto_yaw');
+    expect(l6.objectivesZh.length).toBeGreaterThanOrEqual(3);
+    expect(l6.objectivesEn.length).toBe(l6.objectivesZh.length);
+    expect(l6.hintsZh.length).toBeGreaterThanOrEqual(2);
+    expect(l6.hintsEn.length).toBe(l6.hintsZh.length);
+
+    const bom = computeFeasibilityAndBom(
+      l6.initialConfig,
+      {
+        success: true,
+        code: null,
+        cycleTimeS: 10.5,
+        simTimeS: 10.5,
+        stagesCompleted: { cube_picked: true, cube_placed: true },
+        collisionOccurred: false,
+        torqueHoldOccurred: false,
+        finalIo: {},
+      },
+      l6
+    );
+    expect(bom.bom.some((item) => item.sku === 'SEEED-102110750')).toBe(true);
+  });
+
+  it('defines Level 7 real-arm safety rehearsal covering PIN, lease, speed cap, recover(), and content_sha256 preflight', () => {
+    const l7 = getLevel(7) as ExtendedLevelSpec;
+    expect(l7).toBeDefined();
+    expect(l7.initialConfig.speedScale).toBeLessThanOrEqual(0.3);
+    expect(l7.titleZh).toBeTruthy();
+    expect(l7.titleEn).toBeTruthy();
+    expect(l7.objectivesZh.length).toBe(5);
+    expect(l7.objectivesEn.length).toBe(5);
+    expect(l7.hintsZh.length).toBeGreaterThanOrEqual(2);
+    expect(l7.hintsEn.length).toBe(l7.hintsZh.length);
+
+    const steps = l7.rehearsalSteps ?? [];
+    expect(steps.map((s) => s.id)).toEqual([
+      'operator_pin',
+      'single_lease',
+      'first_run_speed',
+      'fault_recovery',
+      'pose_sha256_preflight',
+    ]);
+    const joinedEn = steps.map((s) => `${s.titleEn} ${s.detailEn}`).join(' ');
+    expect(joinedEn).toContain('set_cookie: false');
+    expect(joinedEn).toContain('acquire');
+    expect(joinedEn).toContain('release_lease');
+    expect(joinedEn).toContain('speed_scale <= 0.30');
+    expect(joinedEn).toContain('arm.recover()');
+    expect(joinedEn).toContain('content_sha256');
+
+    const baseRes: EpisodeRunResult = {
+      success: true,
+      code: null,
+      cycleTimeS: 8.0,
+      simTimeS: 8.0,
+      stagesCompleted: {},
+      collisionOccurred: false,
+      torqueHoldOccurred: false,
+      finalIo: { keepout_active: true },
+    };
+    const allChecks = {
+      pinUnlockedAndLocked: true,
+      leaseAcquiredAndReleased: true,
+      speedWithinCap: true,
+      faultTriagePassed: true,
+      posePreflightPassed: true,
+    };
+    expect(evaluateLevelPass(l7, baseRes, { ...l7.initialConfig, speedScale: 0.3 }).success).toBe(false);
+    expect(
+      evaluateLevelPass(l7, baseRes, { ...l7.initialConfig, speedScale: 0.3 }, { l7Rehearsal: allChecks }).success
+    ).toBe(true);
+    const fastFail = evaluateLevelPass(
+      l7,
+      baseRes,
+      { ...l7.initialConfig, speedScale: 0.5 },
+      { l7Rehearsal: allChecks }
+    );
+    expect(fastFail.success).toBe(false);
+    expect(fastFail.code).toBe('INVALID_COMMAND');
+    expect(fastFail.message).toContain('speedScale <= 0.30');
+  });
+});
+
+describe('Codex R1 Regression Fixes (B1-B4, M6, m1, M10-M12, M14, m4)', () => {
+  it('B1: blocks live hardware execution on Level 7 in ?mode=armd while allowing WASM/other levels', () => {
+    expect(isLiveArmMotionBlockedForLevel(true, 'level7_safety')).toBe(true);
+    expect(isLiveArmMotionBlockedForLevel(false, 'level7_safety')).toBe(false);
+    expect(isLiveArmMotionBlockedForLevel(true, 'level6_so101')).toBe(false);
+    expect(isLiveArmMotionBlockedForLevel(true, 'level1_coffee')).toBe(false);
+  });
+
+  it('B2: derives move_pose & branch_ng poses in requirements and preserves custom pose names in RealArmWizardModal Step 3', async () => {
+    const blocks: ExtendedSandboxBlock[] = [
+      { id: 'd1', kind: 'detect', vision: 'yolo', targetLabel: 'pcb' },
+      { id: 'm1', kind: 'move_pose', pose: 'inspect_top', speed_scale: 0.25 },
+      { id: 'p1', kind: 'pick' },
+      {
+        id: 'b1',
+        kind: 'branch_ng',
+        condition: 'ng',
+        ng_pose: 'quarantine_a',
+        ok_pose: 'serve_tray',
+        speed_scale: 0.3,
+      },
+    ];
+    const req = deriveRealArmRequirements({
+      templateId: 'template_pcb',
+      config: {
+        toolId: 'default',
+        speedScale: 0.3,
+        linearSpeedMps: 0.04,
+        keepoutActive: true,
+        collisionGuard: true,
+      },
+      blocks: blocks as unknown as SandboxBlock[],
+    });
+    expect(req.requiredPoses.map((p) => p.name)).toEqual([
+      'scan',
+      'inspect_top',
+      'quarantine_a',
+      'serve_tray',
+    ]);
+
+    await withTestDom(async ({ body }) => {
+      const fakePoses = ['scan', 'inspect_top', 'quarantine_a', 'serve_tray', 'home'].map((name, i) => ({
+        name,
+        pose_id: `01JPOSE000000000000000000${i}`,
+        content_sha256: String(i + 1).repeat(64),
+        joint_names: ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6', 'gripper'],
+        stale: false,
+      }));
+      const fakeAdapter = {
+        configureEndpoint: () => {},
+        probeDevice: async (): Promise<ArmdProbeResult> => ({
+          reachable: true,
+          apiBaseUrl: 'http://192.168.42.1:8765/',
+          robot: 'b601dm',
+          dof: 7,
+          capabilities: { poses: true, place: true, grasp: true, keepout: true },
+          safety: { physical_estop: true },
+          poses: fakePoses,
+          keepoutCount: 0,
+          observation: { safety_state: 'idle', is_torqued: false, fault: null },
+        }),
+        getAuthStatus: () => ({ authEnforced: false, role: 'program', hasToken: false }),
+        listPoses: async () => fakePoses,
+        savePose: async (name: string) => {
+          const entry = fakePoses.find((p) => p.name === name)!;
+          return { ok: true, pose_id: entry.pose_id, content_sha256: entry.content_sha256, pose: entry };
+        },
+        setKeepout: async () => {},
+        setCollisionGuard: async () => {},
+        releaseLease: async () => {},
+        emergencyStop: async () => {},
+        destroy: async () => {},
+      } as unknown as ArmdLiveAdapter;
+
+      let exportedBindings: any[] = [];
+      const modal = openRealArmWizardModal({
+        templateId: 'template_pcb',
+        config: {
+          toolId: 'default',
+          speedScale: 0.3,
+          linearSpeedMps: 0.04,
+          keepoutActive: true,
+          collisionGuard: true,
+        },
+        scene: { dividerHeightMm: 50, aoiColumnEnabled: false, shuttleMode: 'off', jitterMm: 0, ngRatePct: 0 },
+        blocks: blocks as unknown as SandboxBlock[],
+        sandboxPassed: true,
+        createAdapter: () => fakeAdapter,
+        onExportZip: (bindings) => {
+          exportedBindings = bindings ?? [];
+        },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      body.querySelector('[data-testid="wizard-probe-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      body.querySelector('[data-testid="wizard-step-2"]')!.click();
+      await new Promise((r) => setTimeout(r, 10));
+      body.querySelector('[data-testid="wizard-sync-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      body.querySelector('[data-testid="wizard-step-3"]')!.click();
+      await new Promise((r) => setTimeout(r, 10));
+
+      expect(body.querySelector('[data-testid="wizard-pose-inspect_top"]')).not.toBeNull();
+      expect(body.querySelector('[data-testid="wizard-pose-quarantine_a"]')).not.toBeNull();
+      expect(body.querySelector('[data-testid="wizard-pose-serve_tray"]')).not.toBeNull();
+      expect(body.querySelector('[data-testid="wizard-pose-home"]')).not.toBeNull();
+
+      for (const pName of ['scan', 'inspect_top', 'quarantine_a', 'serve_tray', 'home']) {
+        body.querySelector(`[data-testid="wizard-pose-save-${pName}"]`)!.click();
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      body.querySelector('[data-testid="wizard-step-4"]')!.click();
+      await new Promise((r) => setTimeout(r, 10));
+      body.querySelector('[data-testid="wizard-export-zip-btn"]')!.click();
+      expect(exportedBindings.map((b) => b.name)).toEqual(
+        expect.arrayContaining(['scan', 'inspect_top', 'quarantine_a', 'serve_tray', 'home'])
+      );
+      modal.close();
+    });
+  });
+
+  it('B3 & B4: clamps move_pose/branch_ng speed_scale <= SPEED_SCALE (0.30) and skips blind pick when detect fails', async () => {
+    const blocks: ExtendedSandboxBlock[] = [
+      { id: 'd1', kind: 'detect', vision: 'yolo', targetLabel: 'cup' },
+      { id: 'm1', kind: 'move_pose', pose: 'inspect_top', speed_scale: 0.5 },
+      { id: 'p1', kind: 'pick' },
+      {
+        id: 'b1',
+        kind: 'branch_ng',
+        condition: 'detect_fail',
+        ng_pose: 'fallback_pose',
+        ok_pose: 'primary',
+        speed_scale: 0.5,
+      },
+    ];
+    const py = renderSandboxPython38Script({
+      templateId: 'template_coffee',
+      robot: 'b601dm',
+      toolId: 'default',
+      speedScale: 0.3,
+      linearSpeedMps: 0.04,
+      viaPointZ: 0.11,
+      dwellS: 1.5,
+      ngSorting: false,
+      cycles: 1,
+      scene: { dividerHeightMm: 0, aoiColumnEnabled: false, shuttleMode: 'off', jitterMm: 0, ngRatePct: 0 },
+      blocks,
+    });
+    expect(py).toContain('arm.move_to_pose("inspect_top", speed_scale=0.30');
+    expect(py).toContain('arm.move_to_pose("fallback_pose", speed_scale=0.30');
+    expect(py).toContain('if detect_failed:');
+    expect(py).toContain('Skipping pick: detection failed');
+
+    // ArmdLiveAdapter skips pick & blind pick_target when detect returns empty and jumps to branch_ng(detect_fail)
+    const origFetch = globalThis.fetch;
+    const origWs = (globalThis as any).WebSocket;
+    const sentCommands: Array<{ path: string; body: any }> = [];
+    class FakeWs {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((e: { data: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor(public url: string) {
+        setTimeout(() => this.onopen?.(), 0);
+      }
+      send(raw: string) {
+        const msg = JSON.parse(raw);
+        if (msg.type === 'acquire_lease') {
+          setTimeout(() => {
+            this.onmessage?.({
+              data: JSON.stringify({ type: 'lease_granted', seq: msg.seq, generation: 1, client_id: msg.client_id }),
+            });
+          }, 0);
+        } else if (msg.type === 'command') {
+          sentCommands.push({ path: msg.path, body: msg.body });
+          setTimeout(() => {
+            if (msg.path.startsWith('/api/v1/action/')) {
+              const actId = msg.request_id + 10;
+              this.onmessage?.({
+                data: JSON.stringify({ type: 'command_ack', request_id: msg.request_id, ok: true, action_id: actId, duration_s: 0.01 }),
+              });
+              setTimeout(() => {
+                this.onmessage?.({
+                  data: JSON.stringify({ positions: [0, 0, 0, 0, 0, 1.57, 0], action: { id: actId, state: 'done', holding: false } }),
+                });
+              }, 0);
+            } else {
+              this.onmessage?.({ data: JSON.stringify({ type: 'command_ack', request_id: msg.request_id, ok: true }) });
+            }
+          }, 0);
+        }
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    (globalThis as any).WebSocket = FakeWs;
+    globalThis.fetch = (async (url: string) => {
+      const u = String(url);
+      if (u.includes('/api/v1/observation/schema')) {
+        return { ok: true, status: 200, json: async () => ({ robot: 'b601dm', dof: 7, capabilities: { poses: true, place: true, grasp: true } }) } as any;
+      }
+      if (u.includes('/api/v1/observation')) {
+        return { ok: true, status: 200, json: async () => ({ epoch_id: 1, safety_state: 'idle', positions: [0, 0, 0, 0, 0, 1.57, 0], io: {} }) } as any;
+      }
+      if (u.includes('/api/v1/detection/trigger')) {
+        return { ok: true, status: 200, json: async () => ({ frame_id: 1, ts_ms: 100, detections: [] }) } as any;
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) } as any;
+    }) as any;
+    try {
+      const adapter = new ArmdLiveAdapter();
+      adapter.configureEndpoint('http://192.168.42.1:8765');
+      const runRes = await adapter.runSandboxBlocksLive(
+        [
+          { id: 'd1', kind: 'detect', vision: 'yolo', targetLabel: 'cup' },
+          { id: 'p1', kind: 'pick' },
+          { id: 'b1', kind: 'branch_ng', condition: 'detect_fail', ng_pose: 'fallback_pose', ok_pose: 'primary', speed_scale: 0.5 },
+        ],
+        { toolId: 'default', speedScale: 0.3, linearSpeedMps: 0.04, keepoutActive: false },
+        { speedScaleCap: 0.3 }
+      );
+      await adapter.destroy();
+      expect(runRes.success).toBe(true);
+      expect(runRes.stagesCompleted.pick_skipped_detect_fail).toBe(true);
+      expect(runRes.stagesCompleted.ng_bin).toBeUndefined();
+      expect(sentCommands.some((c) => c.path === '/api/v1/action/grasp')).toBe(false);
+      expect(sentCommands.some((c) => c.path === '/api/v1/action/gripper')).toBe(false);
+      expect(sentCommands.some((c) => c.path === '/api/v1/action/move_to_pose' && c.body.name === 'pick_target')).toBe(false);
+      expect(sentCommands.some((c) => c.path === '/api/v1/action/move_to_pose' && c.body.name === 'fallback_pose')).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+      (globalThis as any).WebSocket = origWs;
+    }
+  });
+
+  it('M6 & m1: propagates IndexedDB write errors without swapping to empty memory store and enforces maxProjects eviction in IDB', async () => {
+    const mockIdb = createMockIndexedDbFactory();
+    const store = createSandboxStore({
+      dbName: 'test_m6_m1_idb',
+      indexedDB: mockIdb.factory,
+      maxProjects: 2,
+    });
+    await store.saveProject({
+      id: 'p1',
+      name: 'One',
+      updatedAt: 1000,
+      sceneId: 'template_pcb',
+      toolId: 'suction',
+      robot: 'b601dm',
+      blocks: [{ id: 'd1', kind: 'detect', vision: 'yolo' }],
+    });
+    await store.saveProject({
+      id: 'p2',
+      name: 'Two',
+      updatedAt: 2000,
+      sceneId: 'template_pcb',
+      toolId: 'suction',
+      robot: 'b601dm',
+      blocks: [{ id: 'd1', kind: 'detect', vision: 'yolo' }],
+    });
+    await store.saveProject({
+      id: 'p3',
+      name: 'Three',
+      updatedAt: 3000,
+      sceneId: 'template_pcb',
+      toolId: 'suction',
+      robot: 'b601dm',
+      blocks: [{ id: 'd1', kind: 'detect', vision: 'yolo' }],
+    });
+    const list = await store.listProjects();
+    expect(list.map((p) => p.id)).toEqual(['p3', 'p2']);
+
+    // Simulate IndexedDB write quota failure on a new store pointing at an existing DB
+    const quotaFailFactory = {
+      open: (name: string, version?: number) => {
+        const innerReq = mockIdb.factory.open(name, version);
+        const patchDb = (db: any) => {
+          if (!db || db.__quotaPatched) return;
+          db.__quotaPatched = true;
+          const origTx = db.transaction.bind(db);
+          db.transaction = (stores: string | string[], mode?: string) => {
+            if (mode === 'readwrite') {
+              const tx: any = {
+                error: new Error('QuotaExceededError'),
+                oncomplete: null,
+                onerror: null,
+                onabort: null,
+                objectStore: () => ({
+                  put: () => {
+                    const req: any = { result: undefined, error: new Error('QuotaExceededError'), onsuccess: null, onerror: null };
+                    setTimeout(() => req.onerror?.({ target: req }), 0);
+                    return req;
+                  },
+                }),
+              };
+              setTimeout(() => tx.onerror?.({ target: tx }), 2);
+              return tx;
+            }
+            return origTx(stores, mode);
+          };
+        };
+        let userOnSuccess: ((ev: any) => void) | null = null;
+        Object.defineProperty(innerReq, 'onsuccess', {
+          configurable: true,
+          get: () => userOnSuccess,
+          set: (fn) => {
+            userOnSuccess = fn
+              ? (ev: any) => {
+                  patchDb(innerReq.result);
+                  fn(ev);
+                }
+              : null;
+          },
+        });
+        return innerReq;
+      },
+    } as unknown as IDBFactory;
+
+    const failStore = createSandboxStore({ dbName: 'test_m6_m1_idb', indexedDB: quotaFailFactory });
+    await expect(
+      failStore.saveProject({
+        id: 'p4',
+        name: 'Quota Fail',
+        updatedAt: 4000,
+        sceneId: 'template_pcb',
+        toolId: 'suction',
+        robot: 'b601dm',
+        blocks: [{ id: 'd1', kind: 'detect', vision: 'yolo' }],
+      })
+    ).rejects.toThrow(/QuotaExceededError/);
+    expect(await failStore.getBackendKind()).toBe('indexeddb');
+    expect((await failStore.listProjects()).map((p) => p.id)).toEqual(['p3', 'p2']);
+  });
+
+  it('M11 & M12: evaluates L7 fault triage and content_sha256 preflight inputs rather than blindly passing', () => {
+    expect(evaluateL7FaultTriage('WATCHDOG_TIMEOUT', true, 'recover').ok).toBe(true);
+    expect(evaluateL7FaultTriage('WATCHDOG_TIMEOUT', true, 'stop_and_clear').ok).toBe(false);
+    expect(evaluateL7FaultTriage('COLLISION', false, 'recover').ok).toBe(false);
+    expect(evaluateL7FaultTriage('COLLISION', false, 'stop_and_clear').ok).toBe(true);
+
+    const validSha = 'a'.repeat(64);
+    expect(
+      evaluateL7PosePreflight([{ poseName: 'home', expectedSha256: validSha, actualSha256: validSha, stale: false }]).ok
+    ).toBe(true);
+    expect(
+      evaluateL7PosePreflight([{ poseName: 'home', expectedSha256: validSha, actualSha256: 'b'.repeat(64), stale: false }]).code
+    ).toBe('POSE_HASH_MISMATCH');
+    expect(
+      evaluateL7PosePreflight([{ poseName: 'home', expectedSha256: validSha, actualSha256: validSha, stale: true }]).code
+    ).toBe('DATA_STALE');
+    expect(
+      evaluateL7PosePreflight([{ poseName: 'home', expectedSha256: 'short', actualSha256: validSha, stale: false }]).code
+    ).toBe('POSE_HASH_MISSING');
+  });
+
+  it('M14 & m4: completes tour when Step 3 Go to Sandbox action runs and clears completed on skip during replay', async () => {
+    await withTestDom(({ body }) => {
+      const data = new Map<string, string>();
+      const storage: OnboardingStorageLike = {
+        getItem: (k) => (data.has(k) ? data.get(k)! : null),
+        setItem: (k, v) => data.set(k, v),
+        removeItem: (k) => data.delete(k),
+      };
+      let actionCount = 0;
+      const tour = new OnboardingTour({
+        storage,
+        autoOpen: true,
+        onAction: () => {
+          actionCount++;
+        },
+      });
+      body.append(tour.root);
+
+      const nextBtn = tour.root.querySelector('[data-testid="onboarding-next-btn"]')!;
+      const actionBtn = tour.root.querySelector('[data-testid="onboarding-action-btn"]')!;
+      const skipBtn = tour.root.querySelector('[data-testid="onboarding-skip-btn"]')!;
+
+      // Advance to Step 3 and click action button -> marks completed and persists
+      nextBtn.click();
+      nextBtn.click();
+      expect(tour.getState().step).toBe(2);
+      actionBtn.click();
+      expect(actionCount).toBe(1);
+      expect(tour.getState().completed).toBe(true);
+      expect(tour.isOpen()).toBe(false);
+      expect(data.get(ONBOARDING_STORAGE_KEY)).toBe('completed');
+      expect(tour.startIfFirstVisit()).toBe(false);
+
+      // Replay and skip -> in-memory completed resets to false consistently with 'dismissed'
+      tour.replay();
+      expect(tour.isOpen()).toBe(true);
+      skipBtn.click();
+      expect(tour.getState().completed).toBe(false);
+      expect(tour.getState().dismissed).toBe(true);
+      expect(data.get(ONBOARDING_STORAGE_KEY)).toBe('dismissed');
+    });
+  });
+
+  it('R2 B-01, M-01, M-02, M-03: skips intervening move_pose(tray) on detect_fail across ArmdLiveAdapter/Python/WASM and preserves custom poseBindings in REQUIRED_POSES', async () => {
+    const detectFailPipeline: ExtendedSandboxBlock[] = [
+      { id: 'd1', kind: 'detect', vision: 'yolo', targetLabel: 'cup' },
+      { id: 'p1', kind: 'pick' },
+      { id: 'm1', kind: 'move_pose', pose: 'tray', speed_scale: 0.3 },
+      {
+        id: 'b1',
+        kind: 'branch_ng',
+        condition: 'detect_fail',
+        ng_pose: 'bin_ng',
+        ok_pose: 'primary',
+        speed_scale: 0.3,
+      },
+    ];
+
+    // 1. ArmdLiveAdapter: detect(empty) -> skip pick & move_pose('tray') -> bin_ng ONLY
+    const origFetch = globalThis.fetch;
+    const origWs = (globalThis as any).WebSocket;
+    const sentCommands: Array<{ path: string; body: any }> = [];
+    class FakeWsR2 {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((e: { data: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      onclose: (() => void) | null = null;
+      constructor(public url: string) {
+        setTimeout(() => this.onopen?.(), 0);
+      }
+      send(raw: string) {
+        const msg = JSON.parse(raw);
+        if (msg.type === 'acquire_lease') {
+          setTimeout(() => {
+            this.onmessage?.({
+              data: JSON.stringify({ type: 'lease_granted', seq: msg.seq, generation: 1, client_id: msg.client_id }),
+            });
+          }, 0);
+        } else if (msg.type === 'command') {
+          sentCommands.push({ path: msg.path, body: msg.body });
+          setTimeout(() => {
+            if (msg.path.startsWith('/api/v1/action/')) {
+              const actId = msg.request_id + 10;
+              this.onmessage?.({
+                data: JSON.stringify({ type: 'command_ack', request_id: msg.request_id, ok: true, action_id: actId, duration_s: 0.01 }),
+              });
+              setTimeout(() => {
+                this.onmessage?.({
+                  data: JSON.stringify({ positions: [0, 0, 0, 0, 0, 1.57, 0], action: { id: actId, state: 'done', holding: false } }),
+                });
+              }, 0);
+            } else {
+              this.onmessage?.({ data: JSON.stringify({ type: 'command_ack', request_id: msg.request_id, ok: true }) });
+            }
+          }, 0);
+        }
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    (globalThis as any).WebSocket = FakeWsR2;
+    globalThis.fetch = (async (url: string) => {
+      const u = String(url);
+      if (u.includes('/api/v1/observation/schema')) {
+        return { ok: true, status: 200, json: async () => ({ robot: 'b601dm', dof: 7, capabilities: { poses: true, place: true, grasp: true } }) } as any;
+      }
+      if (u.includes('/api/v1/observation')) {
+        return { ok: true, status: 200, json: async () => ({ epoch_id: 1, safety_state: 'idle', positions: [0, 0, 0, 0, 0, 1.57, 0], io: {} }) } as any;
+      }
+      if (u.includes('/api/v1/detection/trigger')) {
+        return { ok: true, status: 200, json: async () => ({ frame_id: 1, ts_ms: 100, detections: [] }) } as any;
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) } as any;
+    }) as any;
+    try {
+      const adapter = new ArmdLiveAdapter();
+      adapter.configureEndpoint('http://192.168.42.1:8765');
+      const liveRes = await adapter.runSandboxBlocksLive(
+        detectFailPipeline,
+        { toolId: 'default', speedScale: 0.3, linearSpeedMps: 0.04, keepoutActive: false },
+        { speedScaleCap: 0.3 }
+      );
+      await adapter.destroy();
+      expect(liveRes.success).toBe(true);
+      expect(liveRes.stagesCompleted.pick_skipped_detect_fail).toBe(true);
+      expect(liveRes.stagesCompleted.move_pose_skipped_detect_fail).toBe(true);
+      expect(liveRes.stagesCompleted.move_pose_tray).toBeUndefined();
+      const movePoseNames = sentCommands
+        .filter((c) => c.path === '/api/v1/action/move_to_pose')
+        .map((c) => c.body.name);
+      expect(movePoseNames).toEqual(['scan', 'bin_ng']);
+      expect(sentCommands.some((c) => c.path === '/api/v1/action/grasp')).toBe(false);
+    } finally {
+      globalThis.fetch = origFetch;
+      (globalThis as any).WebSocket = origWs;
+    }
+
+    // 2. zipExporter Python 3.8: catches ActionFailed and skips pick + move_pose('tray') in real python3 execution
+    const pyDetectFail = renderSandboxPython38Script({
+      templateId: 'template_coffee',
+      robot: 'b601dm',
+      toolId: 'default',
+      speedScale: 0.3,
+      linearSpeedMps: 0.04,
+      viaPointZ: 0.11,
+      dwellS: 1.5,
+      ngSorting: false,
+      cycles: 1,
+      scene: { dividerHeightMm: 0, aoiColumnEnabled: false, shuttleMode: 'off', jitterMm: 0, ngRatePct: 0 },
+      blocks: detectFailPipeline,
+    });
+    expect(pyDetectFail).toContain('except ActionFailed as exc:');
+    expect(pyDetectFail).toContain('Skipping move_pose: detection failed');
+    const pyExecResultRaw = execFileSync(
+      'python3',
+      [
+        '-c',
+        [
+          'import ast, json, sys, types',
+          'src = sys.stdin.read()',
+          'ast.parse(src, feature_version=(3, 8))',
+          'rebot_mod = types.ModuleType("rebot")',
+          'class ActionFailed(Exception):',
+          '    def __init__(self, code, message=""):',
+          '        super().__init__(message)',
+          '        self.code = code',
+          'class ArmFaultError(Exception): pass',
+          'class RebotError(Exception): pass',
+          'class Arm: pass',
+          'rebot_mod.Arm = Arm',
+          'rebot_mod.ActionFailed = ActionFailed',
+          'rebot_mod.ArmFaultError = ArmFaultError',
+          'rebot_mod.RebotError = RebotError',
+          'sys.modules["rebot"] = rebot_mod',
+          'ns = {}',
+          'exec(src, ns)',
+          'results = {}',
+          'for mode in ("empty", "raise"):',
+          '    calls = []',
+          '    class FakeArm:',
+          '        def feed(self): pass',
+          '        def move_to_pose(self, name, **kw): calls.append(("pose", name))',
+          '        def place(self, **kw): calls.append(("place", kw.get("pose")))',
+          '        def grasp(self, *a, **kw): calls.append(("grasp",))',
+          '        def gripper_close(self, *a, **kw): calls.append(("gripper_close",))',
+          '        def detect(self, **kw):',
+          '            if mode == "raise": raise ActionFailed("TARGET_LOST", "no target")',
+          '            return []',
+          '    ns["run_single_cycle"](FakeArm())',
+          '    results[mode] = calls',
+          'print(json.dumps(results))',
+        ].join('\n'),
+      ],
+      { input: pyDetectFail, encoding: 'utf8' }
+    );
+    const lastLine = pyExecResultRaw.trim().split('\n').pop() ?? '{}';
+    const pyExecResults = JSON.parse(lastLine);
+    expect(pyExecResults.empty).toEqual([['pose', 'scan'], ['pose', 'bin_ng'], ['pose', 'home']]);
+    expect(pyExecResults.raise).toEqual([['pose', 'scan'], ['pose', 'bin_ng'], ['pose', 'home']]);
+
+    // 3. WASM PhysicsEngineWorker: out-of-FOV detect fails -> skips pick & move_pose('tray') -> bin_ng
+    const bundlePath = path.resolve(process.cwd(), 'public/bundles', 'template_pcb', 'bundle.json');
+    const bundle = JSON.parse(fs.readFileSync(bundlePath, 'utf8')) as BundleFile;
+    bundle.bundle_url = path.resolve(process.cwd(), 'public/bundles', 'template_pcb') + '/';
+    const worker = new PhysicsEngineWorker();
+    await worker.init('./public');
+    await worker.loadBundle(bundle, 42);
+    worker.setVisionModelConfig({ fovyDeg: 8, noiseSigmaPxRgb: 0, noiseSigmaPxYolo: 0 });
+    const tpl = getTemplate('template_pcb')!;
+    const outFovScene = {
+      dividerHeightMm: 50 as const,
+      aoiColumnEnabled: false,
+      shuttleMode: 'off' as const,
+      jitterMm: 28 as const,
+      ngRatePct: 0 as const,
+    };
+    const wasmRes = await worker.runJobProgram(
+      {
+        ...tpl.initialConfig,
+        ...blocksToJobConfigPatch('template_pcb', detectFailPipeline, outFovScene),
+        sandboxScene: outFovScene,
+        sandboxBlocks: detectFailPipeline as unknown as SandboxBlock[],
+      },
+      undefined,
+      true
+    );
+    expect(wasmRes.success).toBe(true);
+    expect(wasmRes.stagesCompleted.pick_skipped_detect_fail).toBe(true);
+    expect(wasmRes.stagesCompleted.move_pose_skipped_detect_fail).toBe(true);
+    expect(wasmRes.stagesCompleted.move_pose_tray).toBeUndefined();
+    expect(wasmRes.stagesCompleted.branch_ng_taken).toBe(true);
+    expect(wasmRes.stagesCompleted.branch_ng_bin_ng).toBe(true);
+
+    // 4. M-02: custom poseBindings with role: 'place' / 'ng_bin' keep their custom names in REQUIRED_POSES & deploy_profile
+    const jointNames = ['joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6', 'gripper'];
+    const customBlocks: ExtendedSandboxBlock[] = [
+      { id: 'd1', kind: 'detect', vision: 'yolo', targetLabel: 'pcb' },
+      { id: 'm1', kind: 'move_pose', pose: 'inspect_top', speed_scale: 0.25 },
+      { id: 'p1', kind: 'pick' },
+      {
+        id: 'b1',
+        kind: 'branch_ng',
+        condition: 'ng',
+        ng_pose: 'quarantine_a',
+        ok_pose: 'serve_tray',
+        speed_scale: 0.3,
+      },
+    ];
+    const wizardStyleBindings = [
+      { name: 'scan', role: 'scan', pose_id: '01JSCAN0000000000000000001', content_sha256: '1'.repeat(64), joint_names: jointNames },
+      { name: 'inspect_top', role: 'place', pose_id: '01JINSP0000000000000000002', content_sha256: '2'.repeat(64), joint_names: jointNames },
+      { name: 'quarantine_a', role: 'ng_bin', pose_id: '01JQUAR0000000000000000003', content_sha256: '3'.repeat(64), joint_names: jointNames },
+      { name: 'serve_tray', role: 'place', pose_id: '01JSERV0000000000000000004', content_sha256: '4'.repeat(64), joint_names: jointNames },
+      { name: 'home', role: 'home', pose_id: '01JHOME0000000000000000005', content_sha256: '5'.repeat(64), joint_names: jointNames },
+    ];
+    const customPy = generateSandboxPythonScript(
+      'template_pcb',
+      {
+        ...tpl.initialConfig,
+        toolId: 'suction',
+        sandboxBlocks: customBlocks as unknown as SandboxBlock[],
+      },
+      wizardStyleBindings
+    );
+    const extractedPosesRaw = execFileSync(
+      'python3',
+      [
+        '-c',
+        [
+          'import ast, json, sys',
+          'tree = ast.parse(sys.stdin.read())',
+          'for node in tree.body:',
+          '    if isinstance(node, ast.Assign):',
+          '        for t in node.targets:',
+          '            if getattr(t, "id", None) == "REQUIRED_POSES":',
+          '                print(json.dumps(ast.literal_eval(node.value)))',
+        ].join('\n'),
+      ],
+      { input: customPy, encoding: 'utf8' }
+    );
+    const extractedPoses = JSON.parse(extractedPosesRaw.trim()) as Array<any>;
+    const byName = Object.fromEntries(extractedPoses.map((p) => [p.name, p]));
+    expect(byName.inspect_top?.pose_id).toBe('01JINSP0000000000000000002');
+    expect(byName.inspect_top?.content_sha256).toBe('2'.repeat(64));
+    expect(byName.quarantine_a?.pose_id).toBe('01JQUAR0000000000000000003');
+    expect(byName.quarantine_a?.content_sha256).toBe('3'.repeat(64));
+    expect(byName.serve_tray?.pose_id).toBe('01JSERV0000000000000000004');
+    expect(byName.serve_tray?.content_sha256).toBe('4'.repeat(64));
+    const profile = buildDeployProfileJson(
+      { ...tpl.initialConfig, toolId: 'suction', sandboxBlocks: customBlocks as unknown as SandboxBlock[] },
+      tpl,
+      undefined,
+      undefined,
+      null,
+      wizardStyleBindings
+    );
+    expect(profile.pose_bindings?.inspect_top?.pose_id).toBe('01JINSP0000000000000000002');
+    expect(profile.pose_bindings?.quarantine_a?.pose_id).toBe('01JQUAR0000000000000000003');
+    expect(profile.pose_bindings?.serve_tray?.pose_id).toBe('01JSERV0000000000000000004');
+    const mainPy = buildPython38MainPy(profile);
+    expect(mainPy).toContain('"name": "inspect_top", "pose_id": "01JINSP0000000000000000002"');
+    expect(mainPy).toContain('"name": "quarantine_a", "pose_id": "01JQUAR0000000000000000003"');
+    expect(mainPy).toContain('"name": "serve_tray", "pose_id": "01JSERV0000000000000000004"');
+  }, 30000);
 });

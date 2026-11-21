@@ -38,6 +38,7 @@ import {
   isSandboxTemplateId,
   normalizeSandboxSceneForTemplate,
   patchSceneWorldXmlAndKeepouts,
+  resolveSandboxPoseName,
   validateSandboxPatch,
 } from './sandboxSpec.ts';
 
@@ -1367,28 +1368,64 @@ export function deriveRealArmRequirements(params: {
   }
 
   for (const blk of blocks) {
-    if (blk.kind !== 'place') continue;
-    const tgt = blk.target ?? 'primary';
-    if (tgt === 'ng_bin') {
+    const extBlk = blk as SandboxBlock & {
+      pose?: string;
+      ng_pose?: string;
+      ok_pose?: string;
+    };
+    if (extBlk.kind === 'place') {
+      const tgt = extBlk.target ?? 'primary';
+      if (tgt === 'ng_bin') {
+        pushUniquePose(requiredPoses, {
+          name: 'bin_ng',
+          role: 'ng_bin',
+          labelZh: '不良品框 (bin_ng)',
+          labelEn: 'NG Bin Pose (bin_ng)',
+        });
+      } else if (tgt === 'tray') {
+        pushUniquePose(requiredPoses, {
+          name: 'tray',
+          role: 'tray',
+          labelZh: '托盘位 (tray)',
+          labelEn: 'Tray Pose (tray)',
+        });
+      } else {
+        pushUniquePose(requiredPoses, {
+          name: 'primary',
+          role: 'place',
+          labelZh: '出料框位 (primary)',
+          labelEn: 'Outfeed Bin Pose (primary)',
+        });
+      }
+    } else if ((extBlk.kind as string) === 'move_pose') {
+      const poseName = resolveSandboxPoseName(extBlk.pose, 'scan');
       pushUniquePose(requiredPoses, {
-        name: 'bin_ng',
-        role: 'ng_bin',
-        labelZh: '不良品框 (bin_ng)',
-        labelEn: 'NG Bin Pose (bin_ng)',
+        name: poseName,
+        role:
+          poseName === 'bin_ng'
+            ? 'ng_bin'
+            : poseName === 'tray'
+              ? 'tray'
+              : poseName === 'scan'
+                ? 'scan'
+                : 'place',
+        labelZh: `指定点位 (${poseName})`,
+        labelEn: `Target Pose (${poseName})`,
       });
-    } else if (tgt === 'tray') {
+    } else if ((extBlk.kind as string) === 'branch_ng') {
+      const ngPose = resolveSandboxPoseName(extBlk.ng_pose ?? 'bin_ng', 'bin_ng');
+      const okPose = resolveSandboxPoseName(extBlk.ok_pose ?? 'primary', 'primary');
       pushUniquePose(requiredPoses, {
-        name: 'tray',
-        role: 'tray',
-        labelZh: '托盘位 (tray)',
-        labelEn: 'Tray Pose (tray)',
+        name: ngPose,
+        role: ngPose === 'bin_ng' ? 'ng_bin' : 'place',
+        labelZh: `NG 分支点位 (${ngPose})`,
+        labelEn: `NG Branch Pose (${ngPose})`,
       });
-    } else {
       pushUniquePose(requiredPoses, {
-        name: 'primary',
-        role: 'place',
-        labelZh: '出料框位 (primary)',
-        labelEn: 'Outfeed Bin Pose (primary)',
+        name: okPose,
+        role: okPose === 'tray' ? 'tray' : 'place',
+        labelZh: `OK 分支点位 (${okPose})`,
+        labelEn: `OK Branch Pose (${okPose})`,
       });
     }
   }

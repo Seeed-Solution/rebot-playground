@@ -5,10 +5,10 @@
 
 import {
   ArmdLiveAdapter,
-  resolveCanonicalPoseName,
   type ArmdPoseBinding,
   type ArmdPoseEntry,
 } from '../adapters/ArmdLiveAdapter.ts';
+import { resolveSandboxPoseName } from '../engine/sandboxSpec.ts';
 import type {
   ArmdDetectionResult,
   ArmdProbeResult,
@@ -644,12 +644,19 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
   const workflowPoseSpecs = (
     req: ReturnType<typeof currentRequirements>
   ): Array<{ name: string; role: string; labelZh: string; labelEn: string }> => {
-    const list: Array<{ name: string; role: string; labelZh: string; labelEn: string }> = req.requiredPoses.map((p) => ({
-      ...p,
-      name: resolveCanonicalPoseName(p.role ?? p.name),
-    }));
-    const homeName = resolveCanonicalPoseName('home');
-    if (!list.some((p) => p.name === homeName)) {
+    const list: Array<{ name: string; role: string; labelZh: string; labelEn: string }> = [];
+    const seen = new Set<string>();
+    for (const p of req.requiredPoses) {
+      const resolvedName = resolveSandboxPoseName(p.name || p.role, 'primary');
+      if (!resolvedName || seen.has(resolvedName)) continue;
+      seen.add(resolvedName);
+      list.push({
+        ...p,
+        name: resolvedName,
+      });
+    }
+    const homeName = resolveSandboxPoseName('home', 'home');
+    if (!seen.has(homeName)) {
       list.push({
         name: homeName,
         role: 'home',
