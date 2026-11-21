@@ -10,8 +10,8 @@ import type {
   KeepoutBoxSpec,
   LoadoutSlotId,
   NgRatePct,
-  SandboxBlock,
-  SandboxBlockKind,
+  SandboxBlock as BaseSandboxBlock,
+  SandboxBlockKind as BaseSandboxBlockKind,
   SandboxBlockTarget,
   SandboxPatch,
   SandboxSceneSpec,
@@ -29,6 +29,27 @@ import {
   getTemplate,
   resolveVisionPipeline,
 } from './levels.ts';
+
+export type SandboxNgCondition = 'ng' | 'not_holding' | 'detect_fail';
+
+export interface SandboxMovePoseBlock {
+  id: string;
+  kind: 'move_pose';
+  pose: string;
+  speed_scale?: number;
+}
+
+export interface SandboxBranchNgBlock {
+  id: string;
+  kind: 'branch_ng';
+  condition?: SandboxNgCondition;
+  ng_pose?: string;
+  ok_pose?: string;
+  speed_scale?: number;
+}
+
+export type SandboxBlock = BaseSandboxBlock | SandboxMovePoseBlock | SandboxBranchNgBlock;
+export type SandboxBlockKind = SandboxBlock['kind'];
 
 /** Capability matrix describing which obstacles and chaos modes a template supports. */
 export interface TemplateSandboxCapabilities {
@@ -86,11 +107,32 @@ const VALID_DIVIDER_HEIGHTS: readonly DividerHeightMm[] = [0, 50, 80, 110];
 const VALID_SHUTTLE_MODES: readonly ShuttleMode[] = ['off', 'normal', 'fast'];
 const VALID_JITTER_LEVELS: readonly JitterLevelMm[] = [0, 15, 28];
 const VALID_NG_RATES: readonly NgRatePct[] = [0, 30, 100];
-const VALID_BLOCK_KINDS: readonly SandboxBlockKind[] = ['detect', 'pick', 'via', 'station', 'place'];
+const VALID_BLOCK_KINDS: readonly SandboxBlockKind[] = [
+  'detect',
+  'pick',
+  'via',
+  'station',
+  'place',
+  'move_pose',
+  'branch_ng',
+];
 const VALID_VISION_MODES: readonly SandboxVisionMode[] = ['fixed', 'rgb', 'yolo'];
 const VALID_STATION_KINDS = ['aoi', 'dwell'] as const;
 const VALID_VIA_CLEARANCES: readonly SandboxViaClearance[] = ['low', 'high', 'bypass'];
 const VALID_BLOCK_TARGETS: readonly SandboxBlockTarget[] = ['primary', 'ng_bin', 'tray'];
+const VALID_NG_CONDITIONS: readonly SandboxNgCondition[] = ['ng', 'not_holding', 'detect_fail'];
+
+const CANONICAL_POSE_ALIASES: Record<string, string> = {
+  home: 'home',
+  scan: 'scan',
+  pick: 'pick_target',
+  pick_target: 'pick_target',
+  place: 'primary',
+  primary: 'primary',
+  ng_bin: 'bin_ng',
+  bin_ng: 'bin_ng',
+  tray: 'tray',
+};
 
 const ALLOWED_PATCH_KEYS = new Set<string>([
   'templateId',
@@ -124,6 +166,11 @@ const ALLOWED_BLOCK_KEYS = new Set<string>([
   'viaZ',
   'clearance',
   'target',
+  'pose',
+  'speed_scale',
+  'condition',
+  'ng_pose',
+  'ok_pose',
 ]);
 
 const DYNAMIC_KEEPOUT_NAMES = new Set<string>([
@@ -399,11 +446,47 @@ export const SANDBOX_SCENE_PRESETS: Record<SandboxScenePresetId, SandboxScenePre
   },
 };
 
+/** Clamp first-run speed scale for move_pose / branch_ng blocks to safe range [0.1, 0.5]. */
+export function clampFirstRunMoveSpeed(value: unknown, fallback = 0.3): number {
+  const num = typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+  return Math.min(0.5, Math.max(0.1, Number(num.toFixed(4))));
+}
+
+/** Resolve canonical pose role alias or preserve a valid custom saved pose name. */
+export function resolveSandboxPoseName(poseOrRole: unknown, fallback = 'primary'): string {
+  const raw = typeof poseOrRole === 'string' ? poseOrRole.trim() : '';
+  if (!raw) return fallback;
+  if (Object.prototype.hasOwnProperty.call(CANONICAL_POSE_ALIASES, raw)) {
+    return CANONICAL_POSE_ALIASES[raw];
+  }
+  return SAFE_ID_RE.test(raw) ? raw : fallback;
+}
+
 /** Instantiate a fresh modular sandbox block with sensible template-aware defaults and a unique ID. */
+export function createSandboxBlock(
+  kind: BaseSandboxBlockKind,
+  templateId?: SandboxTemplateId | (string & {}),
+  overrides?: Partial<Omit<BaseSandboxBlock, 'id' | 'kind'>>
+): BaseSandboxBlock;
+export function createSandboxBlock(
+  kind: 'move_pose',
+  templateId?: SandboxTemplateId | (string & {}),
+  overrides?: Partial<Omit<SandboxMovePoseBlock, 'id' | 'kind'>>
+): SandboxMovePoseBlock;
+export function createSandboxBlock(
+  kind: 'branch_ng',
+  templateId?: SandboxTemplateId | (string & {}),
+  overrides?: Partial<Omit<SandboxBranchNgBlock, 'id' | 'kind'>>
+): SandboxBranchNgBlock;
 export function createSandboxBlock(
   kind: SandboxBlockKind,
   templateId?: SandboxTemplateId | (string & {}),
-  overrides?: Partial<Omit<SandboxBlock, 'id' | 'kind'>>
+  overrides?: Record<string, unknown>
+): SandboxBlock;
+export function createSandboxBlock(
+  kind: SandboxBlockKind,
+  templateId?: SandboxTemplateId | (string & {}),
+  overrides?: Record<string, unknown>
 ): SandboxBlock {
   blockIdCounter += 1;
   const id = `blk_${kind}_${blockIdCounter}`;
@@ -429,15 +512,28 @@ export function createSandboxBlock(
     case 'place':
       base = { id, kind, target: 'primary' };
       break;
+    case 'move_pose':
+      base = { id, kind, pose: 'scan', speed_scale: 0.3 };
+      break;
+    case 'branch_ng':
+      base = {
+        id,
+        kind,
+        condition: 'ng',
+        ng_pose: 'bin_ng',
+        ok_pose: 'primary',
+        speed_scale: 0.3,
+      };
+      break;
   }
 
-  return overrides ? { ...base, ...overrides, id, kind } : base;
+  return (overrides ? { ...base, ...overrides, id, kind } : base) as SandboxBlock;
 }
 
 /** Return the ordered default modular block pipeline that passes out of the box for a template. */
 export function defaultBlocksForTemplate(
   templateId: SandboxTemplateId | (string & {})
-): SandboxBlock[] {
+): BaseSandboxBlock[] {
   const tid = resolveTemplateId(templateId);
   switch (tid) {
     case 'template_coffee':
@@ -502,11 +598,20 @@ export function getSandboxBlockLabel(
       if (block.target === 'tray') return isZh ? '放置到料盘' : 'Place (Tray)';
       return isZh ? '放置到主出料区' : 'Place (Primary)';
     }
+    case 'move_pose': {
+      const pose = block.pose?.trim() || 'scan';
+      return isZh ? `移动至点位 (${pose})` : `Move Pose (${pose})`;
+    }
+    case 'branch_ng': {
+      const cond = block.condition ?? 'ng';
+      const ngPose = block.ng_pose?.trim() || 'bin_ng';
+      return isZh ? `NG 条件分支 (${cond} → ${ngPose})` : `Branch NG (${cond} → ${ngPose})`;
+    }
   }
 }
 
 function resolveViaZFromBlock(viaBlock: SandboxBlock | undefined, fallbackZ = 0.11): number {
-  if (!viaBlock) return fallbackZ;
+  if (!viaBlock || viaBlock.kind !== 'via') return fallbackZ;
   if (typeof viaBlock.viaZ === 'number' && Number.isFinite(viaBlock.viaZ)) {
     return viaBlock.viaZ;
   }
@@ -525,13 +630,17 @@ export function blocksToJobConfigPatch(
   const tplViaZ = getTemplate(tid)?.initialConfig?.viaPointZ;
 
   // 1. Vision from first detect block
-  const detectBlock = clonedBlocks.find((b) => b.kind === 'detect');
+  const detectBlock = clonedBlocks.find(
+    (b): b is BaseSandboxBlock => b.kind === 'detect'
+  );
   const visionMode: SandboxVisionMode = detectBlock?.vision ?? 'fixed';
   const pickVision = VISION_MODE_TO_PICK_VISION[visionMode];
   const mappedVision = PICK_VISION_PATCH_MAP[pickVision];
 
   // 2. Via / Path
-  const viaBlock = clonedBlocks.find((b) => b.kind === 'via');
+  const viaBlock = clonedBlocks.find(
+    (b): b is BaseSandboxBlock => b.kind === 'via'
+  );
   let viaPointZ: number | undefined;
   let pathMode: 'bypass' | 'direct_high';
   if (viaBlock) {
@@ -545,9 +654,13 @@ export function blocksToJobConfigPatch(
 
   // 3. Station / Dwell
   const dwellBlock = clonedBlocks.find(
-    (b) => b.kind === 'station' && (b.station ?? 'dwell') === 'dwell'
+    (b): b is BaseSandboxBlock =>
+      b.kind === 'station' && (b.station ?? 'dwell') === 'dwell'
   );
-  const aoiBlock = clonedBlocks.find((b) => b.kind === 'station' && b.station === 'aoi');
+  const aoiBlock = clonedBlocks.find(
+    (b): b is BaseSandboxBlock =>
+      b.kind === 'station' && b.station === 'aoi'
+  );
   let dwellS = 0;
   let stationMode: WorkflowStationMode = 'skip_station';
   if (dwellBlock) {
@@ -560,7 +673,9 @@ export function blocksToJobConfigPatch(
   }
 
   // 4. Place / NG sorting
-  const hasNgPlace = clonedBlocks.some((b) => b.kind === 'place' && b.target === 'ng_bin');
+  const hasNgPlace = clonedBlocks.some(
+    (b) => (b.kind === 'place' && b.target === 'ng_bin') || b.kind === 'branch_ng'
+  );
   const ngSorting = hasNgPlace;
   const onNg: 'sort_ng' | 'drop_stop' = hasNgPlace ? 'sort_ng' : 'drop_stop';
 
@@ -577,7 +692,7 @@ export function blocksToJobConfigPatch(
     normalizedScene.shuttleMode !== 'off';
 
   return {
-    sandboxBlocks: clonedBlocks,
+    sandboxBlocks: clonedBlocks as unknown as BaseSandboxBlock[],
     sandboxScene: normalizedScene,
     sandboxWorkflow: {
       pickVision,
@@ -653,7 +768,8 @@ export function syncBlocksFromSlotPatch(
 
     const detectIdx = next.findIndex((b) => b.kind === 'detect');
     if (detectIdx >= 0) {
-      next[detectIdx] = { ...next[detectIdx], vision };
+      const existing = next[detectIdx] as BaseSandboxBlock;
+      next[detectIdx] = { ...existing, vision };
     } else {
       next.unshift(createSandboxBlock('detect', tid, { vision }));
     }
@@ -672,7 +788,7 @@ export function syncBlocksFromSlotPatch(
       (patch.sandboxWorkflow?.routeMode === 'arch_safe' ? ARCH_SAFE_VIA_Z_M : undefined);
 
     if (viaIdx >= 0) {
-      const existing = next[viaIdx];
+      const existing = next[viaIdx] as BaseSandboxBlock;
       const nextZ = targetViaZ ?? existing.viaZ ?? 0.11;
       const nextClearance: SandboxViaClearance =
         patch.pathMode === 'bypass'
@@ -709,7 +825,8 @@ export function syncBlocksFromSlotPatch(
     const anyStationIdx = dwellIdx >= 0 ? dwellIdx : next.findIndex((b) => b.kind === 'station');
 
     if (anyStationIdx >= 0) {
-      next[anyStationIdx] = { ...next[anyStationIdx], dwellS: targetDwell };
+      const existing = next[anyStationIdx] as BaseSandboxBlock;
+      next[anyStationIdx] = { ...existing, dwellS: targetDwell };
     } else if (targetDwell > 0) {
       next = insertBlockBeforePlace(
         next,
@@ -737,7 +854,8 @@ export function syncBlocksFromSlotPatch(
       if (otherPlaceExists) {
         next = next.filter((b) => !(b.kind === 'place' && b.target === 'ng_bin'));
       } else {
-        next[ngIndices[0]] = { ...next[ngIndices[0]], target: 'primary' };
+        const existing = next[ngIndices[0]] as BaseSandboxBlock;
+        next[ngIndices[0]] = { ...existing, target: 'primary' };
       }
     }
   }
@@ -1020,7 +1138,7 @@ function buildSandboxControlPoints(
   const normalizedScene = normalizeSandboxSceneForTemplate(tid, scene);
   const layout = getTemplateObstacleLayout(tid);
 
-  const viaBlock = blocks.find((b) => b.kind === 'via');
+  const viaBlock = blocks.find((b): b is BaseSandboxBlock => b.kind === 'via');
   const viaZ = viaBlock
     ? resolveViaZFromBlock(viaBlock, viaBlock.clearance === 'low' ? 0.06 : 0.11)
     : normalizedScene.dividerHeightMm > 0
@@ -1033,8 +1151,11 @@ function buildSandboxControlPoints(
     (b) => b.kind === 'station' && (b.station ?? 'dwell') === 'dwell' && (b.dwellS ?? 1.5) > 0
   );
 
-  const placeBlocks = blocks.filter((b) => b.kind === 'place');
-  const hasNgBlock = placeBlocks.some((b) => b.target === 'ng_bin');
+  const placeBlocks = blocks.filter(
+    (b): b is BaseSandboxBlock => b.kind === 'place'
+  );
+  const hasBranchNg = blocks.some((b) => b.kind === 'branch_ng');
+  const hasNgBlock = placeBlocks.some((b) => b.target === 'ng_bin') || hasBranchNg;
   const onlyNgPlace = placeBlocks.length > 0 && placeBlocks.every((b) => b.target === 'ng_bin');
   const targetPlace =
     baseControlPoints.ng && ((hasNgBlock && normalizedScene.ngRatePct === 100) || onlyNgPlace)
@@ -1190,11 +1311,11 @@ function isFiniteInRange(value: unknown, min: number, max: number): value is num
   return typeof value === 'number' && Number.isFinite(value) && value >= min && value <= max;
 }
 
-function failInvalid(error: string): SandboxPatchValidationResult {
+function failInvalid(error: string): { ok: false; code: 'INVALID_PATCH'; error: string } {
   return { ok: false, code: 'INVALID_PATCH', error };
 }
 
-function failUnsupported(error: string): SandboxPatchValidationResult {
+function failUnsupported(error: string): { ok: false; code: 'UNSUPPORTED_CAPABILITY'; error: string } {
   return { ok: false, code: 'UNSUPPORTED_CAPABILITY', error };
 }
 
@@ -1371,129 +1492,211 @@ export function validateSandboxPatch(
   }
 
   if (rawPatch.blocks !== undefined) {
-    if (!Array.isArray(rawPatch.blocks)) {
-      return failInvalid('blocks must be an array.');
+    const blocksRes = validateSandboxBlocks(rawPatch.blocks, targetTemplateId);
+    if (!blocksRes.ok) {
+      return blocksRes;
     }
-    if (rawPatch.blocks.length === 0 || rawPatch.blocks.length > MAX_SANDBOX_BLOCKS) {
-      return failInvalid(`blocks must contain between 1 and ${MAX_SANDBOX_BLOCKS} items.`);
-    }
-
-    const clonedBlocks: SandboxBlock[] = [];
-    const seenIds = new Set<string>();
-
-    for (let i = 0; i < rawPatch.blocks.length; i++) {
-      const rawBlock = rawPatch.blocks[i];
-      if (!isPlainObject(rawBlock)) {
-        return failInvalid(`blocks[${i}] must be a plain object.`);
-      }
-      for (const key of Object.keys(rawBlock)) {
-        if (!ALLOWED_BLOCK_KEYS.has(key)) {
-          return failInvalid(`Unknown key '${key}' in blocks[${i}].`);
-        }
-      }
-
-      if (typeof rawBlock.id !== 'string' || !SAFE_ID_RE.test(rawBlock.id)) {
-        return failInvalid(`blocks[${i}].id must match /^[A-Za-z0-9_-]{1,64}$/.`);
-      }
-      if (seenIds.has(rawBlock.id)) {
-        return failInvalid(`Duplicate block id '${rawBlock.id}' in blocks[${i}].`);
-      }
-      seenIds.add(rawBlock.id);
-
-      if (
-        typeof rawBlock.kind !== 'string' ||
-        !(VALID_BLOCK_KINDS as readonly string[]).includes(rawBlock.kind)
-      ) {
-        return failInvalid(`Invalid block kind '${String(rawBlock.kind)}' in blocks[${i}].`);
-      }
-
-      const clonedBlock: SandboxBlock = {
-        id: rawBlock.id,
-        kind: rawBlock.kind as SandboxBlockKind,
-      };
-
-      if (rawBlock.vision !== undefined) {
-        if (
-          typeof rawBlock.vision !== 'string' ||
-          !(VALID_VISION_MODES as readonly string[]).includes(rawBlock.vision)
-        ) {
-          return failInvalid(`Invalid vision '${String(rawBlock.vision)}' in blocks[${i}].`);
-        }
-        clonedBlock.vision = rawBlock.vision as SandboxVisionMode;
-      }
-
-      if (rawBlock.targetLabel !== undefined) {
-        if (typeof rawBlock.targetLabel !== 'string') {
-          return failInvalid(`blocks[${i}].targetLabel must be a string.`);
-        }
-        const trimmedLabel = rawBlock.targetLabel.trim();
-        if (trimmedLabel.length > 0) {
-          if (!SAFE_LABEL_RE.test(trimmedLabel)) {
-            return failInvalid(
-              `blocks[${i}].targetLabel must match /^[A-Za-z0-9 _.-]{1,64}$/.`
-            );
-          }
-          clonedBlock.targetLabel = trimmedLabel;
-        }
-      }
-
-      if (rawBlock.station !== undefined) {
-        if (
-          typeof rawBlock.station !== 'string' ||
-          !(VALID_STATION_KINDS as readonly string[]).includes(rawBlock.station)
-        ) {
-          return failInvalid(`Invalid station '${String(rawBlock.station)}' in blocks[${i}].`);
-        }
-        if (rawBlock.station === 'aoi' && !caps.supportsAoi) {
-          return failUnsupported(`Template '${targetTemplateId}' does not support AOI station.`);
-        }
-        clonedBlock.station = rawBlock.station as 'aoi' | 'dwell';
-      }
-
-      if (rawBlock.dwellS !== undefined) {
-        if (!isFiniteInRange(rawBlock.dwellS, 0, 5.0)) {
-          return failInvalid(`blocks[${i}].dwellS must be between 0 and 5.0.`);
-        }
-        clonedBlock.dwellS = rawBlock.dwellS;
-      }
-
-      if (rawBlock.viaZ !== undefined) {
-        if (!isFiniteInRange(rawBlock.viaZ, 0.02, 0.22)) {
-          return failInvalid(`blocks[${i}].viaZ must be between 0.02 and 0.22.`);
-        }
-        clonedBlock.viaZ = rawBlock.viaZ;
-      }
-
-      if (rawBlock.clearance !== undefined) {
-        if (
-          typeof rawBlock.clearance !== 'string' ||
-          !(VALID_VIA_CLEARANCES as readonly string[]).includes(rawBlock.clearance)
-        ) {
-          return failInvalid(`Invalid clearance '${String(rawBlock.clearance)}' in blocks[${i}].`);
-        }
-        clonedBlock.clearance = rawBlock.clearance as SandboxViaClearance;
-      }
-
-      if (rawBlock.target !== undefined) {
-        if (
-          typeof rawBlock.target !== 'string' ||
-          !(VALID_BLOCK_TARGETS as readonly string[]).includes(rawBlock.target)
-        ) {
-          return failInvalid(`Invalid target '${String(rawBlock.target)}' in blocks[${i}].`);
-        }
-        if (rawBlock.target === 'ng_bin' && !caps.supportsNg) {
-          return failUnsupported(`Template '${targetTemplateId}' does not support NG bin routing.`);
-        }
-        clonedBlock.target = rawBlock.target as SandboxBlockTarget;
-      }
-
-      clonedBlocks.push(clonedBlock);
-    }
-
-    out.blocks = clonedBlocks;
+    out.blocks = blocksRes.blocks as unknown as BaseSandboxBlock[];
   }
 
   return { ok: true, patch: out };
+}
+
+/** Validate and normalize an untrusted array of modular sandbox blocks without mutating inputs. */
+export function validateSandboxBlocks(
+  rawBlocks: unknown,
+  currentTemplateId: SandboxTemplateId | (string & {})
+): { ok: true; blocks: SandboxBlock[] } | { ok: false; code: 'INVALID_PATCH' | 'UNSUPPORTED_CAPABILITY'; error: string } {
+  const targetTemplateId: SandboxTemplateId = isSandboxTemplateId(currentTemplateId)
+    ? currentTemplateId
+    : 'template_pcb';
+  const caps = TEMPLATE_CAPABILITIES[targetTemplateId];
+
+  if (!Array.isArray(rawBlocks)) {
+    return failInvalid('blocks must be an array.');
+  }
+  if (rawBlocks.length === 0 || rawBlocks.length > MAX_SANDBOX_BLOCKS) {
+    return failInvalid(`blocks must contain between 1 and ${MAX_SANDBOX_BLOCKS} items.`);
+  }
+
+  const clonedBlocks: SandboxBlock[] = [];
+  const seenIds = new Set<string>();
+
+  for (let i = 0; i < rawBlocks.length; i++) {
+    const rawBlock = rawBlocks[i];
+    if (!isPlainObject(rawBlock)) {
+      return failInvalid(`blocks[${i}] must be a plain object.`);
+    }
+    for (const key of Object.keys(rawBlock)) {
+      if (!ALLOWED_BLOCK_KEYS.has(key)) {
+        return failInvalid(`Unknown key '${key}' in blocks[${i}].`);
+      }
+    }
+
+    if (typeof rawBlock.id !== 'string' || !SAFE_ID_RE.test(rawBlock.id)) {
+      return failInvalid(`blocks[${i}].id must match /^[A-Za-z0-9_-]{1,64}$/.`);
+    }
+    if (seenIds.has(rawBlock.id)) {
+      return failInvalid(`Duplicate block id '${rawBlock.id}' in blocks[${i}].`);
+    }
+    seenIds.add(rawBlock.id);
+
+    if (
+      typeof rawBlock.kind !== 'string' ||
+      !(VALID_BLOCK_KINDS as readonly string[]).includes(rawBlock.kind)
+    ) {
+      return failInvalid(`Invalid block kind '${String(rawBlock.kind)}' in blocks[${i}].`);
+    }
+
+    if (rawBlock.kind === 'move_pose') {
+      if (typeof rawBlock.pose !== 'string' || !SAFE_ID_RE.test(rawBlock.pose.trim())) {
+        return failInvalid(`blocks[${i}].pose must match /^[A-Za-z0-9_-]{1,64}$/.`);
+      }
+      const moveBlock: SandboxMovePoseBlock = {
+        id: rawBlock.id,
+        kind: 'move_pose',
+        pose: rawBlock.pose.trim(),
+      };
+      if (rawBlock.speed_scale !== undefined) {
+        if (
+          typeof rawBlock.speed_scale !== 'number' ||
+          !Number.isFinite(rawBlock.speed_scale) ||
+          rawBlock.speed_scale <= 0 ||
+          rawBlock.speed_scale > 1.0
+        ) {
+          return failInvalid(`blocks[${i}].speed_scale must be a finite number in (0, 1.0].`);
+        }
+        moveBlock.speed_scale = clampFirstRunMoveSpeed(rawBlock.speed_scale);
+      }
+      clonedBlocks.push(moveBlock);
+      continue;
+    }
+
+    if (rawBlock.kind === 'branch_ng') {
+      const branchBlock: SandboxBranchNgBlock = {
+        id: rawBlock.id,
+        kind: 'branch_ng',
+      };
+      if (rawBlock.condition !== undefined) {
+        if (
+          typeof rawBlock.condition !== 'string' ||
+          !(VALID_NG_CONDITIONS as readonly string[]).includes(rawBlock.condition)
+        ) {
+          return failInvalid(`Invalid condition '${String(rawBlock.condition)}' in blocks[${i}].`);
+        }
+        branchBlock.condition = rawBlock.condition as SandboxNgCondition;
+      }
+      if (rawBlock.ng_pose !== undefined) {
+        if (typeof rawBlock.ng_pose !== 'string' || !SAFE_ID_RE.test(rawBlock.ng_pose.trim())) {
+          return failInvalid(`blocks[${i}].ng_pose must match /^[A-Za-z0-9_-]{1,64}$/.`);
+        }
+        branchBlock.ng_pose = rawBlock.ng_pose.trim();
+      }
+      if (rawBlock.ok_pose !== undefined) {
+        if (typeof rawBlock.ok_pose !== 'string' || !SAFE_ID_RE.test(rawBlock.ok_pose.trim())) {
+          return failInvalid(`blocks[${i}].ok_pose must match /^[A-Za-z0-9_-]{1,64}$/.`);
+        }
+        branchBlock.ok_pose = rawBlock.ok_pose.trim();
+      }
+      if (rawBlock.speed_scale !== undefined) {
+        if (
+          typeof rawBlock.speed_scale !== 'number' ||
+          !Number.isFinite(rawBlock.speed_scale) ||
+          rawBlock.speed_scale <= 0 ||
+          rawBlock.speed_scale > 1.0
+        ) {
+          return failInvalid(`blocks[${i}].speed_scale must be a finite number in (0, 1.0].`);
+        }
+        branchBlock.speed_scale = clampFirstRunMoveSpeed(rawBlock.speed_scale);
+      }
+      clonedBlocks.push(branchBlock);
+      continue;
+    }
+
+    const clonedBlock: BaseSandboxBlock = {
+      id: rawBlock.id,
+      kind: rawBlock.kind as BaseSandboxBlockKind,
+    };
+
+    if (rawBlock.vision !== undefined) {
+      if (
+        typeof rawBlock.vision !== 'string' ||
+        !(VALID_VISION_MODES as readonly string[]).includes(rawBlock.vision)
+      ) {
+        return failInvalid(`Invalid vision '${String(rawBlock.vision)}' in blocks[${i}].`);
+      }
+      clonedBlock.vision = rawBlock.vision as SandboxVisionMode;
+    }
+
+    if (rawBlock.targetLabel !== undefined) {
+      if (typeof rawBlock.targetLabel !== 'string') {
+        return failInvalid(`blocks[${i}].targetLabel must be a string.`);
+      }
+      const trimmedLabel = rawBlock.targetLabel.trim();
+      if (trimmedLabel.length > 0) {
+        if (!SAFE_LABEL_RE.test(trimmedLabel)) {
+          return failInvalid(
+            `blocks[${i}].targetLabel must match /^[A-Za-z0-9 _.-]{1,64}$/.`
+          );
+        }
+        clonedBlock.targetLabel = trimmedLabel;
+      }
+    }
+
+    if (rawBlock.station !== undefined) {
+      if (
+        typeof rawBlock.station !== 'string' ||
+        !(VALID_STATION_KINDS as readonly string[]).includes(rawBlock.station)
+      ) {
+        return failInvalid(`Invalid station '${String(rawBlock.station)}' in blocks[${i}].`);
+      }
+      if (rawBlock.station === 'aoi' && !caps.supportsAoi) {
+        return failUnsupported(`Template '${targetTemplateId}' does not support AOI station.`);
+      }
+      clonedBlock.station = rawBlock.station as 'aoi' | 'dwell';
+    }
+
+    if (rawBlock.dwellS !== undefined) {
+      if (!isFiniteInRange(rawBlock.dwellS, 0, 5.0)) {
+        return failInvalid(`blocks[${i}].dwellS must be between 0 and 5.0.`);
+      }
+      clonedBlock.dwellS = rawBlock.dwellS;
+    }
+
+    if (rawBlock.viaZ !== undefined) {
+      if (!isFiniteInRange(rawBlock.viaZ, 0.02, 0.22)) {
+        return failInvalid(`blocks[${i}].viaZ must be between 0.02 and 0.22.`);
+      }
+      clonedBlock.viaZ = rawBlock.viaZ;
+    }
+
+    if (rawBlock.clearance !== undefined) {
+      if (
+        typeof rawBlock.clearance !== 'string' ||
+        !(VALID_VIA_CLEARANCES as readonly string[]).includes(rawBlock.clearance)
+      ) {
+        return failInvalid(`Invalid clearance '${String(rawBlock.clearance)}' in blocks[${i}].`);
+      }
+      clonedBlock.clearance = rawBlock.clearance as SandboxViaClearance;
+    }
+
+    if (rawBlock.target !== undefined) {
+      if (
+        typeof rawBlock.target !== 'string' ||
+        !(VALID_BLOCK_TARGETS as readonly string[]).includes(rawBlock.target)
+      ) {
+        return failInvalid(`Invalid target '${String(rawBlock.target)}' in blocks[${i}].`);
+      }
+      if (rawBlock.target === 'ng_bin' && !caps.supportsNg) {
+        return failUnsupported(`Template '${targetTemplateId}' does not support NG bin routing.`);
+      }
+      clonedBlock.target = rawBlock.target as SandboxBlockTarget;
+    }
+
+    clonedBlocks.push(clonedBlock);
+  }
+
+  return { ok: true, blocks: clonedBlocks };
 }
 
 // ---------------------------------------------------------------------------

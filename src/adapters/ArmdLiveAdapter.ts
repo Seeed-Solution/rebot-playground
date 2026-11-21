@@ -27,12 +27,15 @@ import {
   inferRequiredHardwareIo,
 } from '../engine/realArmDeploy.ts';
 import {
+  clampFirstRunMoveSpeed,
   computeFramedPackDigest,
   computeSha256HexWithFallback,
+  resolveSandboxPoseName,
   validateFullSha256Hex,
   validatePackId,
   validateSafePackRelativePath,
   validateSandboxPack,
+  type SandboxBlock as ExtendedSandboxBlock,
   type SandboxPackFileInput,
 } from '../engine/sandboxSpec.ts';
 
@@ -3086,14 +3089,14 @@ export class ArmdLiveAdapter implements SimAdapter {
   }
 
   public async runSandboxBlocksLive(
-    blocks: SandboxBlock[],
+    blocks: ReadonlyArray<ExtendedSandboxBlock | SandboxBlock>,
     config: JobRunConfig,
     opts?: {
       speedScaleCap?: number;
       targetLabel?: string | null;
       customAsset?: CustomSandboxAssetV1 | null;
       keepoutBoxes?: Array<{ name: string; min_m: [number, number, number]; max_m: [number, number, number] }>;
-      onBlockStart?: (index: number, block: SandboxBlock) => void;
+      onBlockStart?: (index: number, block: ExtendedSandboxBlock) => void;
       onProgress?: (snapshot: SimSnapshot) => void;
       signal?: AbortSignal;
     }
@@ -3171,6 +3174,10 @@ export class ArmdLiveAdapter implements SimAdapter {
     let failedBlockId: string | undefined;
     let failedBlockIndex: number | undefined;
     let detectedHit: ArmdDetectionHit | null = null;
+    let isHolding = false;
+    let detectFailed = false;
+    let partIsNg = config.sandboxScene?.ngRatePct === 100;
+    let alreadyPlaced = false;
     let approachHeightM = 0.08;
     const approachSpeedMps = Math.min(
       0.04,
@@ -3227,11 +3234,16 @@ export class ArmdLiveAdapter implements SimAdapter {
       stagesCompleted.home = true;
 
       const snap0 = await this.getSnapshot();
-      if (snap0 && opts?.onProgress) opts.onProgress(snap0);
+      if (snap0) {
+        if (snap0.io?.board_ng === true || snap0.io?.fixture_test_pass === false) {
+          partIsNg = true;
+        }
+        if (opts?.onProgress) opts.onProgress(snap0);
+      }
 
       for (let idx = 0; idx < blocks.length; idx++) {
         checkAbort();
-        const blk = blocks[idx];
+        const blk = blocks[idx] as ExtendedSandboxBlock;
         failedBlockId = blk.id;
         failedBlockIndex = idx;
         opts?.onBlockStart?.(idx, blk);
@@ -3240,8 +3252,12 @@ export class ArmdLiveAdapter implements SimAdapter {
         switch (blk.kind) {
           case 'detect': {
             const vision = blk.vision ?? 'fixed';
+            const hasDetectFailBranch = blocks
+              .slice(idx + 1)
+              .some((b) => b.kind === 'branch_ng' && (b as any).condition === 'detect_fail');
             if (vision === 'fixed') {
               detectedHit = null;
+              detectFailed = false;
               stagesCompleted.detect_fixed = true;
             } else {
               checkAbort();
@@ -3260,6 +3276,12 @@ export class ArmdLiveAdapter implements SimAdapter {
               });
               checkAbort();
               if (!detRes.ok || detRes.detections.length === 0) {
+                if (hasDetectFailBranch) {
+                  detectFailed = true;
+                  detectedHit = null;
+                  stagesCompleted.detect_failed = true;
+                  break;
+                }
                 const err: any = new Error(
                   detRes.error
                     ? `Detection error: ${detRes.error}`
@@ -3269,12 +3291,19 @@ export class ArmdLiveAdapter implements SimAdapter {
                 throw err;
               }
               detectedHit = detRes.detections[0];
+              detectFailed = false;
+              if (String(detectedHit.label ?? '').toLowerCase().includes('ng')) {
+                partIsNg = true;
+              }
               stagesCompleted.detected = true;
             }
             break;
           }
 
           case 'pick': {
+            const hasNotHoldingBranch = blocks
+              .slice(idx + 1)
+              .some((b) => b.kind === 'branch_ng' && (b as any).condition === 'not_holding');
             if (detectedHit) {
               checkAbort();
               const dryUrl = this.toFetchUrl(this.resolveApiUrl('api/v1/action/grasp'));
@@ -3319,10 +3348,16 @@ export class ArmdLiveAdapter implements SimAdapter {
               if (detectedHit.ts_ms !== undefined) graspBody.ts_ms = detectedHit.ts_ms;
               const graspRes = await this.sendCommand('/api/v1/action/grasp', graspBody);
               if (graspRes?.action?.holding === false || graspRes?.holding === false) {
+                if (hasNotHoldingBranch) {
+                  isHolding = false;
+                  stagesCompleted.pick_missed = true;
+                  break;
+                }
                 const err: any = new Error('Gripper closed without holding detected target.');
                 err.code = 'NOT_HOLDING';
                 throw err;
               }
+              isHolding = true;
               stagesCompleted.picked = true;
             } else {
               checkAbort();
@@ -3340,10 +3375,16 @@ export class ArmdLiveAdapter implements SimAdapter {
                 tag: `${stepTag} (close)`,
               });
               if (closeRes?.action?.holding === false || closeRes?.holding === false) {
+                if (hasNotHoldingBranch) {
+                  isHolding = false;
+                  stagesCompleted.pick_missed = true;
+                  break;
+                }
                 const err: any = new Error('Gripper closed without holding workpiece at pick_target.');
                 err.code = 'NOT_HOLDING';
                 throw err;
               }
+              isHolding = true;
               stagesCompleted.picked = true;
             }
             break;
@@ -3371,6 +3412,7 @@ export class ArmdLiveAdapter implements SimAdapter {
           }
 
           case 'place': {
+            if (alreadyPlaced) break;
             checkAbort();
             const tgt = blk.target ?? 'primary';
             const poseName = resolveCanonicalPoseName(tgt);
@@ -3382,13 +3424,78 @@ export class ArmdLiveAdapter implements SimAdapter {
               speed_scale: speedScale,
               tag: `${stepTag} (${poseName})`,
             });
+            isHolding = false;
+            alreadyPlaced = true;
             stagesCompleted[`placed_${poseName}`] = true;
+            break;
+          }
+
+          case 'move_pose': {
+            checkAbort();
+            const poseName = resolveSandboxPoseName(blk.pose, 'scan');
+            const blkSpeed = Math.min(
+              speedCap,
+              clampFirstRunMoveSpeed(blk.speed_scale, speedScale)
+            );
+            await this.sendCommand('/api/v1/action/move_to_pose', {
+              name: poseName,
+              speed_scale: blkSpeed,
+              tag: `${stepTag} (${poseName})`,
+            });
+            stagesCompleted[`move_pose_${poseName}`] = true;
+            break;
+          }
+
+          case 'branch_ng': {
+            checkAbort();
+            const condition = blk.condition ?? 'ng';
+            const ngPose = resolveSandboxPoseName(blk.ng_pose ?? 'bin_ng', 'bin_ng');
+            const okPose = resolveSandboxPoseName(blk.ok_pose ?? 'primary', 'primary');
+            const blkSpeed = Math.min(
+              speedCap,
+              clampFirstRunMoveSpeed(blk.speed_scale, speedScale)
+            );
+            const takeNg =
+              condition === 'not_holding'
+                ? !isHolding
+                : condition === 'detect_fail'
+                  ? detectFailed
+                  : partIsNg;
+            const targetPose = takeNg ? ngPose : okPose;
+            if (isHolding && !alreadyPlaced) {
+              await this.sendCommand('/api/v1/action/place', {
+                pose: targetPose,
+                approach_height_m: approachHeightM,
+                release: true,
+                retreat: true,
+                speed_scale: blkSpeed,
+                tag: `${stepTag} (${takeNg ? 'NG' : 'OK'} -> ${targetPose})`,
+              });
+              isHolding = false;
+              alreadyPlaced = true;
+            } else {
+              await this.sendCommand('/api/v1/action/move_to_pose', {
+                name: targetPose,
+                speed_scale: blkSpeed,
+                tag: `${stepTag} (${takeNg ? 'NG' : 'OK'} -> ${targetPose})`,
+              });
+            }
+            stagesCompleted[takeNg ? 'branch_ng_taken' : 'branch_ok_taken'] = true;
+            stagesCompleted[`branch_${takeNg ? 'ng' : 'ok'}_${targetPose}`] = true;
+            if (takeNg) {
+              stagesCompleted.ng_bin = true;
+            }
             break;
           }
         }
 
         const stepSnap = await this.getSnapshot();
-        if (stepSnap && opts?.onProgress) opts.onProgress(stepSnap);
+        if (stepSnap) {
+          if (stepSnap.io?.board_ng === true || stepSnap.io?.fixture_test_pass === false) {
+            partIsNg = true;
+          }
+          if (opts?.onProgress) opts.onProgress(stepSnap);
+        }
       }
 
       checkAbort();

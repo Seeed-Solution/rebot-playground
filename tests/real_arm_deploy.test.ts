@@ -36,13 +36,28 @@ import {
   validateCustomSandboxAsset,
 } from '../src/engine/realArmDeploy.ts';
 import { PhysicsEngineWorker } from '../src/engine/physics.worker.ts';
-import { validateSandboxPatch } from '../src/engine/sandboxSpec.ts';
+import {
+  blocksToJobConfigPatch,
+  clampFirstRunMoveSpeed,
+  createSandboxBlock,
+  resolveSandboxPoseName,
+  validateSandboxBlocks,
+  validateSandboxPatch,
+  type SandboxBlock as ExtendedSandboxBlock,
+} from '../src/engine/sandboxSpec.ts';
 import {
   buildDeployProfileJson,
   buildPython38MainPy,
   buildReadmeDeployMd,
   generateSandboxPythonScript,
+  renderSandboxPython38Script,
 } from '../src/exporter/zipExporter.ts';
+import {
+  SCHEMA_VERSION,
+  STORE_SCHEMA,
+  createSandboxStore,
+  migrateAndValidateProjectRecord,
+} from '../src/storage/sandboxStore.ts';
 import {
   openCustomAssetImportModal,
   openRealArmWizardModal,
@@ -6008,5 +6023,824 @@ finally:
         globalThis.fetch = origFetch;
       }
     });
+  });
+});
+
+function createMockIndexedDbFactory(): {
+  factory: IDBFactory;
+  rawInjectRecord: (dbName: string, storeName: string, key: string, value: unknown) => void;
+} {
+  const databases = new Map<string, Map<string, Map<string, unknown>>>();
+
+  const getDbStores = (name: string): Map<string, Map<string, unknown>> => {
+    let db = databases.get(name);
+    if (!db) {
+      db = new Map();
+      databases.set(name, db);
+    }
+    return db;
+  };
+
+  const makeRequest = <T>(exec: () => T): IDBRequest<T> => {
+    const req: any = {
+      result: undefined,
+      error: null,
+      onsuccess: null,
+      onerror: null,
+    };
+    setTimeout(() => {
+      try {
+        req.result = exec();
+        req.onsuccess?.({ target: req });
+      } catch (err) {
+        req.error = err;
+        req.onerror?.({ target: req });
+      }
+    }, 0);
+    return req as IDBRequest<T>;
+  };
+
+  const factory = {
+    open(name: string, _version?: number): IDBOpenDBRequest {
+      const stores = getDbStores(name);
+      const isNew = stores.size === 0;
+      const db: any = {
+        name,
+        version: _version ?? 1,
+        onversionchange: null,
+        objectStoreNames: {
+          contains: (s: string) => stores.has(s),
+        },
+        createObjectStore: (s: string) => {
+          if (!stores.has(s)) stores.set(s, new Map());
+          return { createIndex: () => {} };
+        },
+        transaction: (storeNames: string | string[], _mode?: string) => {
+          const names = Array.isArray(storeNames) ? storeNames : [storeNames];
+          const tx: any = {
+            error: null,
+            oncomplete: null,
+            onerror: null,
+            onabort: null,
+            objectStore: (sName: string) => {
+              if (!names.includes(sName)) {
+                throw new Error(`Store ${sName} not in transaction`);
+              }
+              let map = stores.get(sName);
+              if (!map) {
+                map = new Map();
+                stores.set(sName, map);
+              }
+              return {
+                put: (val: any) =>
+                  makeRequest(() => {
+                    const key = String(val?.id ?? val?.key ?? '');
+                    map!.set(key, JSON.parse(JSON.stringify(val)));
+                    return key;
+                  }),
+                get: (key: string) =>
+                  makeRequest(() => {
+                    const v = map!.get(String(key));
+                    return v === undefined ? undefined : JSON.parse(JSON.stringify(v));
+                  }),
+                getAll: () =>
+                  makeRequest(() =>
+                    Array.from(map!.values()).map((v) => JSON.parse(JSON.stringify(v)))
+                  ),
+                delete: (key: string) =>
+                  makeRequest(() => {
+                    map!.delete(String(key));
+                    return undefined;
+                  }),
+                clear: () =>
+                  makeRequest(() => {
+                    map!.clear();
+                    return undefined;
+                  }),
+              };
+            },
+          };
+          setTimeout(() => tx.oncomplete?.({ target: tx }), 5);
+          return tx;
+        },
+        close: () => {},
+      };
+
+      const openReq: any = {
+        result: db,
+        error: null,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+        onblocked: null,
+      };
+      setTimeout(() => {
+        if (isNew) {
+          openReq.onupgradeneeded?.({ target: openReq });
+        }
+        openReq.onsuccess?.({ target: openReq });
+      }, 0);
+      return openReq as IDBOpenDBRequest;
+    },
+  } as unknown as IDBFactory;
+
+  return {
+    factory,
+    rawInjectRecord: (dbName, storeName, key, value) => {
+      const db = getDbStores(dbName);
+      let s = db.get(storeName);
+      if (!s) {
+        s = new Map();
+        db.set(storeName, s);
+      }
+      s.set(key, value);
+    },
+  };
+}
+
+describe('P1-3: Versioned IndexedDB Workspace Persistence (sandboxStore.ts)', () => {
+  it('supports save/load/list/delete round-trip and falls back cleanly when indexedDB is absent or throws', async () => {
+    const store = createSandboxStore({ indexedDB: null });
+    expect(store.schema).toBe(STORE_SCHEMA);
+    expect(store.schemaVersion).toBe(SCHEMA_VERSION);
+    expect(await store.getBackendKind()).toBe('memory');
+
+    const proj1 = await store.saveProject({
+      id: 'proj_pcb_1',
+      name: 'PCB NG Sorter',
+      updatedAt: 1_700_000_001_000,
+      sceneId: 'template_pcb',
+      toolId: 'suction',
+      robot: 'b601dm',
+      blocks: [
+        { id: 'd1', kind: 'detect', vision: 'yolo', targetLabel: 'pcb' },
+        { id: 'm1', kind: 'move_pose', pose: 'inspect_top', speed_scale: 0.4 },
+        { id: 'b1', kind: 'branch_ng', condition: 'ng', ng_pose: 'bin_ng', ok_pose: 'primary', speed_scale: 0.3 },
+      ],
+      customPackMeta: { id: 'pack_1', source: 'local', baseTemplateId: 'template_pcb' },
+      poseBindings: {
+        inspect_top: {
+          name: 'inspect_top',
+          pose_id: '01JINSP0000000000000000001',
+          content_sha256: 'a'.repeat(64),
+        },
+      },
+    });
+    expect(proj1.schema).toBe('rebot-sandbox-store/v1');
+    expect(proj1.schemaVersion).toBe(1);
+    expect(proj1.blocks[1]).toEqual({ id: 'm1', kind: 'move_pose', pose: 'inspect_top', speed_scale: 0.4 });
+
+    const proj2 = await store.saveProject({
+      id: 'proj_coffee_2',
+      name: 'Coffee Station',
+      updatedAt: 1_700_000_002_000,
+      sceneId: 'template_coffee',
+      toolId: 'wide_cup_gripper',
+      robot: 'b601dm',
+      blocks: [{ id: 'd2', kind: 'detect', vision: 'yolo' }],
+    });
+
+    await store.setActiveProjectId(proj1.id);
+    expect(await store.getActiveProjectId()).toBe('proj_pcb_1');
+
+    const loaded = await store.loadProject('proj_pcb_1');
+    expect(loaded).not.toBeNull();
+    expect(loaded?.poseBindings.inspect_top?.pose_id).toBe('01JINSP0000000000000000001');
+    expect(loaded?.customPackMeta?.id).toBe('pack_1');
+    // Mutating returned object does not mutate stored state
+    loaded!.name = 'MUTATED';
+    expect((await store.loadProject('proj_pcb_1'))?.name).toBe('PCB NG Sorter');
+
+    const list = await store.listProjects();
+    expect(list.map((p) => p.id)).toEqual([proj2.id, proj1.id]);
+
+    expect(await store.deleteProject(proj1.id)).toBe(true);
+    expect(await store.loadProject(proj1.id)).toBeNull();
+    expect(await store.getActiveProjectId()).toBeNull();
+    expect(await store.deleteProject('does_not_exist')).toBe(false);
+
+    // Throwing IDBFactory falls back to memory without rejecting
+    const throwingIdb = {
+      open: () => {
+        throw new Error('SecurityError: IDB disabled');
+      },
+    } as unknown as IDBFactory;
+    const fallbackStore = createSandboxStore({ indexedDB: throwingIdb });
+    expect(await fallbackStore.getBackendKind()).toBe('memory');
+    const saved = await fallbackStore.saveProject({
+      id: 'safe_fallback',
+      name: 'Private Mode Project',
+      sceneId: 'template_so101_pick',
+      toolId: 'default',
+      robot: 'so-arm101',
+      blocks: [{ id: 'm_pick', kind: 'move_pose', pose: 'pick', speed_scale: 0.3 }],
+    });
+    expect(saved.robot).toBe('so-arm101');
+    expect((await fallbackStore.loadProject('safe_fallback'))?.name).toBe('Private Mode Project');
+  });
+
+  it('validates versioned IndexedDB records, runs migrations, and recovers from corrupt DB entries', async () => {
+    const mockIdb = createMockIndexedDbFactory();
+    const store = createSandboxStore({
+      dbName: 'test_p13_idb',
+      indexedDB: mockIdb.factory,
+      migrations: {
+        0: (raw) => ({
+          ...raw,
+          schema: STORE_SCHEMA,
+          schemaVersion: 1,
+          sceneId: raw.legacyScene ?? 'template_pcb',
+          toolId: 'suction',
+          robot: 'b601dm',
+          customPackMeta: { migratedFromV0: true },
+          poseBindings: {},
+        }),
+      },
+    });
+
+    expect(await store.getBackendKind()).toBe('indexeddb');
+    await store.saveProject({
+      id: 'valid_proj',
+      name: 'Valid IDB Project',
+      updatedAt: 1_700_000_010_000,
+      sceneId: 'template_pcb',
+      toolId: 'suction',
+      robot: 'b601dm',
+      blocks: [
+        { id: 'd1', kind: 'detect', vision: 'yolo' },
+        { id: 'br1', kind: 'branch_ng', condition: 'ng', ng_pose: 'bin_ng', ok_pose: 'primary', speed_scale: 0.3 },
+      ],
+    });
+
+    // Inject corrupt entries + a legacy v0 entry + a future v99 entry directly into mock IndexedDB
+    mockIdb.rawInjectRecord('test_p13_idb', 'projects', 'corrupt_null_blocks', {
+      id: 'corrupt_null_blocks',
+      name: 'Broken',
+      schema: STORE_SCHEMA,
+      schemaVersion: 1,
+      sceneId: 'template_pcb',
+      toolId: 'suction',
+      robot: 'b601dm',
+      blocks: 'not-an-array',
+    });
+    mockIdb.rawInjectRecord('test_p13_idb', 'projects', 'corrupt_wrong_schema', {
+      id: 'corrupt_wrong_schema',
+      name: 'Wrong Schema',
+      schema: 'other/v1',
+      schemaVersion: 1,
+      sceneId: 'template_pcb',
+      toolId: 'suction',
+      robot: 'b601dm',
+      blocks: [{ id: 'd1', kind: 'detect', vision: 'yolo' }],
+    });
+    mockIdb.rawInjectRecord('test_p13_idb', 'projects', 'future_v99', {
+      id: 'future_v99',
+      name: 'Future Schema',
+      schema: 'rebot-sandbox-store/v99',
+      schemaVersion: 99,
+      sceneId: 'template_pcb',
+      toolId: 'suction',
+      robot: 'b601dm',
+      blocks: [{ id: 'd1', kind: 'detect', vision: 'yolo' }],
+    });
+    mockIdb.rawInjectRecord('test_p13_idb', 'projects', 'legacy_v0', {
+      id: 'legacy_v0',
+      name: 'Legacy V0 Project',
+      updatedAt: 1_700_000_005_000,
+      legacyScene: 'template_pcb',
+      blocks: [{ id: 'm1', kind: 'move_pose', pose: 'scan', speed_scale: 0.9 }],
+    });
+
+    const listed = await store.listProjects();
+    expect(listed.map((p) => p.id)).toEqual(['valid_proj', 'legacy_v0']);
+    expect(store.getLastCorruptSkippedCount()).toBe(3);
+
+    const migrated = await store.loadProject('legacy_v0');
+    expect(migrated?.schema).toBe(STORE_SCHEMA);
+    expect(migrated?.schemaVersion).toBe(SCHEMA_VERSION);
+    expect(migrated?.customPackMeta).toEqual({ migratedFromV0: true });
+    expect((migrated?.blocks[0] as any).speed_scale).toBe(0.5);
+
+    expect(await store.loadProject('corrupt_null_blocks')).toBeNull();
+    expect(await store.loadProject('future_v99')).toBeNull();
+    expect(migrateAndValidateProjectRecord(null)).toBeNull();
+    expect(migrateAndValidateProjectRecord({ schemaVersion: -1 })).toBeNull();
+    store.close();
+  });
+});
+
+describe('P1-3: move_pose & branch_ng Workflow Blocks (Spec, UI, WASM, Live, Python 3.8)', () => {
+  it('validates move_pose and branch_ng blocks, clamps speed_scale to 0.1..0.5, and rejects unsafe inputs', () => {
+    expect(clampFirstRunMoveSpeed(0.95)).toBe(0.5);
+    expect(clampFirstRunMoveSpeed(0.02)).toBe(0.1);
+    expect(clampFirstRunMoveSpeed(0.35)).toBe(0.35);
+    expect(resolveSandboxPoseName('pick')).toBe('pick_target');
+    expect(resolveSandboxPoseName('custom_bin_2')).toBe('custom_bin_2');
+
+    const validRes = validateSandboxBlocks(
+      [
+        { id: 'd1', kind: 'detect', vision: 'yolo', targetLabel: 'pcb' },
+        { id: 'm1', kind: 'move_pose', pose: 'inspect_a', speed_scale: 0.9 },
+        { id: 'b1', kind: 'branch_ng', condition: 'not_holding', ng_pose: 'bin_ng', ok_pose: 'tray_ok', speed_scale: 0.05 },
+      ],
+      'template_pcb'
+    );
+    expect(validRes.ok).toBe(true);
+    if (validRes.ok) {
+      expect(validRes.blocks[1]).toEqual({ id: 'm1', kind: 'move_pose', pose: 'inspect_a', speed_scale: 0.5 });
+      expect(validRes.blocks[2]).toEqual({
+        id: 'b1',
+        kind: 'branch_ng',
+        condition: 'not_holding',
+        ng_pose: 'bin_ng',
+        ok_pose: 'tray_ok',
+        speed_scale: 0.1,
+      });
+    }
+
+    // Also validates via validateSandboxPatch
+    expect(
+      validateSandboxPatch(
+        { blocks: [{ id: 'm1', kind: 'move_pose', pose: 'scan', speed_scale: 0.4 }] },
+        'template_coffee'
+      ).ok
+    ).toBe(true);
+
+    // Rejects unsafe pose names, invalid conditions, out-of-range speed_scale, unknown keys
+    expect(validateSandboxBlocks([{ id: 'm1', kind: 'move_pose', pose: 'bad pose!' }], 'template_pcb').ok).toBe(false);
+    expect(validateSandboxBlocks([{ id: 'm1', kind: 'move_pose', pose: 'scan', speed_scale: 1.5 }], 'template_pcb').ok).toBe(false);
+    expect(validateSandboxBlocks([{ id: 'm1', kind: 'move_pose', pose: 'scan', speed_scale: 0 }], 'template_pcb').ok).toBe(false);
+    expect(validateSandboxBlocks([{ id: 'b1', kind: 'branch_ng', condition: 'invalid_cond' }], 'template_pcb').ok).toBe(false);
+    expect(validateSandboxBlocks([{ id: 'b1', kind: 'branch_ng', ng_pose: 'bad;rm' }], 'template_pcb').ok).toBe(false);
+    expect(validateSandboxBlocks([{ id: 'b1', kind: 'branch_ng', evil: 1 }], 'template_pcb').ok).toBe(false);
+    expect(createSandboxBlock('move_pose', 'template_pcb')).toMatchObject({ kind: 'move_pose', pose: 'scan', speed_scale: 0.3 });
+    expect(createSandboxBlock('branch_ng', 'template_pcb')).toMatchObject({
+      kind: 'branch_ng',
+      condition: 'ng',
+      ng_pose: 'bin_ng',
+      ok_pose: 'primary',
+      speed_scale: 0.3,
+    });
+  });
+
+  it('supports adding, editing, and project switching for move_pose & branch_ng in SandboxWorkbench UI', async () => {
+    await withTestDom(async () => {
+      const tpl = getTemplate('template_pcb')!;
+      let blocks: ExtendedSandboxBlock[] = [
+        { id: 'd1', kind: 'detect', vision: 'yolo' },
+        { id: 'm1', kind: 'move_pose', pose: 'scan', speed_scale: 0.3 },
+        { id: 'b1', kind: 'branch_ng', condition: 'ng', ng_pose: 'bin_ng', ok_pose: 'primary', speed_scale: 0.3 },
+      ];
+      let switchedTo: string | null = null;
+      let createdNew = 0;
+      let deletedId: string | null = null;
+
+      const wb = buildSandboxWorkbench({
+        templateId: 'template_pcb',
+        scene: { dividerHeightMm: 50, aoiColumnEnabled: false, shuttleMode: 'off', jitterMm: 0, ngRatePct: 0 },
+        blocks: blocks as unknown as SandboxBlock[],
+        config: { ...tpl.initialConfig, toolId: 'suction' },
+        activeTab: 'blocks',
+        expandedBlockId: 'm1',
+        disabled: false,
+        projectStore: {
+          projects: [
+            { id: 'p1', name: 'PCB Line A', updatedAt: 200, sceneId: 'template_pcb' },
+            { id: 'p2', name: 'Coffee Line B', updatedAt: 100, sceneId: 'template_coffee' },
+          ],
+          activeProjectId: 'p1',
+          storageBackend: 'indexeddb',
+          onSelectProject: (id) => {
+            switchedTo = id;
+          },
+          onNewProject: () => {
+            createdNew += 1;
+          },
+          onDeleteProject: (id) => {
+            deletedId = id;
+          },
+        },
+        onTabChange: () => {},
+        onBlocksChange: (next) => {
+          blocks = next as unknown as ExtendedSandboxBlock[];
+        },
+        onSceneChange: () => {},
+        onResetDefaults: () => {},
+      }) as unknown as TestDomNode;
+
+      // Project switcher controls
+      expect(wb.querySelector('[data-testid="sandbox-project-storage-badge"]')?.textContent).toBe('IDB');
+      const selectEl = wb.querySelector('[data-testid="sandbox-project-select"]')!;
+      selectEl.value = 'p2';
+      selectEl.dispatchEvent({ type: 'change' });
+      expect(switchedTo).toBe('p2');
+      wb.querySelector('[data-testid="sandbox-project-new-btn"]')!.click();
+      expect(createdNew).toBe(1);
+      wb.querySelector('[data-testid="sandbox-project-del-btn"]')!.click();
+      expect(deletedId).toBe('p1');
+
+      // Edit move_pose pose input & verify callback
+      const poseInput = wb.querySelector('[data-testid="block-1-pose-input"]')!;
+      expect(poseInput).not.toBeNull();
+      poseInput.value = 'fixture_inspect';
+      poseInput.dispatchEvent({ type: 'change' });
+      expect((blocks[1] as any).pose).toBe('fixture_inspect');
+
+      // Add a new branch_ng block via add bar
+      wb.querySelector('[data-testid="sandbox-add-branch_ng"]')!.click();
+      expect(blocks[blocks.length - 1].kind).toBe('branch_ng');
+
+      // Re-render with branch_ng expanded and edit condition & poses
+      const wbBranch = buildSandboxWorkbench({
+        templateId: 'template_pcb',
+        scene: { dividerHeightMm: 50, aoiColumnEnabled: false, shuttleMode: 'off', jitterMm: 0, ngRatePct: 0 },
+        blocks: blocks as unknown as SandboxBlock[],
+        config: { ...tpl.initialConfig, toolId: 'suction' },
+        activeTab: 'blocks',
+        expandedBlockId: 'b1',
+        disabled: false,
+        onTabChange: () => {},
+        onBlocksChange: (next) => {
+          blocks = next as unknown as ExtendedSandboxBlock[];
+        },
+        onSceneChange: () => {},
+        onResetDefaults: () => {},
+      }) as unknown as TestDomNode;
+
+      wbBranch.querySelector('[data-testid="block-2-condition-not_holding"]')!.click();
+      expect((blocks[2] as any).condition).toBe('not_holding');
+      const ngInput = wbBranch.querySelector('[data-testid="block-2-ng-pose-input"]')!;
+      ngInput.value = 'quarantine_a';
+      ngInput.dispatchEvent({ type: 'change' });
+      expect((blocks[2] as any).ng_pose).toBe('quarantine_a');
+    });
+  });
+
+  it('executes move_pose and branch_ng deterministically in WASM PhysicsEngineWorker (OK, NG, and not_holding)', async () => {
+    const bundlePath = path.resolve(process.cwd(), 'public/bundles', 'template_pcb', 'bundle.json');
+    const bundle = JSON.parse(fs.readFileSync(bundlePath, 'utf8')) as BundleFile;
+    bundle.bundle_url = path.resolve(process.cwd(), 'public/bundles', 'template_pcb') + '/';
+
+    const worker = new PhysicsEngineWorker();
+    await worker.init('./public');
+    await worker.loadBundle(bundle, 42);
+
+    const tpl = getTemplate('template_pcb')!;
+    const workflowBlocks: ExtendedSandboxBlock[] = [
+      { id: 'd1', kind: 'detect', vision: 'yolo' },
+      { id: 'm1', kind: 'move_pose', pose: 'scan', speed_scale: 0.4 },
+      { id: 'p1', kind: 'pick' },
+      { id: 'v1', kind: 'via', clearance: 'high', viaZ: 0.11 },
+      { id: 'b1', kind: 'branch_ng', condition: 'ng', ng_pose: 'bin_ng', ok_pose: 'primary', speed_scale: 0.3 },
+    ];
+
+    // 1. OK branch (ngRatePct = 0) -> routes to primary
+    const okScene = {
+      dividerHeightMm: 50 as const,
+      aoiColumnEnabled: false,
+      shuttleMode: 'off' as const,
+      jitterMm: 0 as const,
+      ngRatePct: 0 as const,
+    };
+    const okCfg: JobRunConfig = {
+      ...tpl.initialConfig,
+      ...blocksToJobConfigPatch('template_pcb', workflowBlocks, okScene),
+      sandboxScene: okScene,
+      sandboxBlocks: workflowBlocks as unknown as SandboxBlock[],
+    };
+    const okRes = await worker.runJobProgram(okCfg, undefined, true);
+    expect(okRes.success).toBe(true);
+    expect(okRes.stagesCompleted.move_pose_scan).toBe(true);
+    expect(okRes.stagesCompleted.branch_ok_taken).toBe(true);
+    expect(okRes.stagesCompleted.branch_ok_primary).toBe(true);
+    expect(okRes.finalIo.branch_ng_taken).toBe(0);
+
+    // 2. NG branch (ngRatePct = 100) -> routes to bin_ng
+    worker.resetScene(42);
+    const ngScene = { ...okScene, ngRatePct: 100 as const };
+    const ngCfg: JobRunConfig = {
+      ...tpl.initialConfig,
+      ...blocksToJobConfigPatch('template_pcb', workflowBlocks, ngScene),
+      sandboxScene: ngScene,
+      sandboxBlocks: workflowBlocks as unknown as SandboxBlock[],
+    };
+    const ngRes = await worker.runJobProgram(ngCfg, undefined, true);
+    expect(ngRes.success).toBe(true);
+    expect(ngRes.stagesCompleted.branch_ng_taken).toBe(true);
+    expect(ngRes.stagesCompleted.branch_ng_bin_ng).toBe(true);
+    expect(ngRes.stagesCompleted.ng_bin).toBe(true);
+    expect(ngRes.stagesCompleted.quarantined).toBe(true);
+    expect(ngRes.finalIo.routed_ng_quarantine).toBe(1);
+    expect(ngRes.finalIo.ng_sorted_correctly).toBe(1);
+
+    // 3. not_holding branch without pick -> falls back cleanly to bin_ng move_pose
+    worker.resetScene(42);
+    const notHoldBlocks: ExtendedSandboxBlock[] = [
+      { id: 'd1', kind: 'detect', vision: 'yolo' },
+      { id: 'b1', kind: 'branch_ng', condition: 'not_holding', ng_pose: 'bin_ng', ok_pose: 'primary', speed_scale: 0.3 },
+    ];
+    const notHoldCfg: JobRunConfig = {
+      ...tpl.initialConfig,
+      ...blocksToJobConfigPatch('template_pcb', notHoldBlocks, okScene),
+      sandboxScene: okScene,
+      sandboxBlocks: notHoldBlocks as unknown as SandboxBlock[],
+    };
+    const notHoldRes = await worker.runJobProgram(notHoldCfg, undefined, true);
+    expect(notHoldRes.success).toBe(true);
+    expect(notHoldRes.stagesCompleted.branch_ng_taken).toBe(true);
+    expect(notHoldRes.stagesCompleted.ng_bin).toBe(true);
+  }, 30000);
+
+  it('executes move_pose and branch_ng (OK & NG branches) via ArmdLiveAdapter.runSandboxBlocksLive', async () => {
+    const origFetch = globalThis.fetch;
+    const origWs = (globalThis as any).WebSocket;
+
+    const runScenario = async (opts: {
+      boardNg: boolean;
+      holding?: boolean;
+      detectHits?: Array<{ label: string; score: number; box_norm: [number, number, number, number] }>;
+      blocks: ExtendedSandboxBlock[];
+    }) => {
+      const sentCommands: Array<{ path: string; body: any }> = [];
+
+      class FakeWs {
+        static OPEN = 1;
+        readyState = 1;
+        onopen: (() => void) | null = null;
+        onmessage: ((e: { data: string }) => void) | null = null;
+        onerror: (() => void) | null = null;
+        onclose: (() => void) | null = null;
+        constructor(public url: string) {
+          setTimeout(() => this.onopen?.(), 0);
+        }
+        send(raw: string) {
+          const msg = JSON.parse(raw);
+          if (msg.type === 'acquire_lease') {
+            setTimeout(() => {
+              this.onmessage?.({
+                data: JSON.stringify({
+                  type: 'lease_granted',
+                  seq: msg.seq,
+                  generation: 9,
+                  client_id: msg.client_id,
+                }),
+              });
+            }, 0);
+          } else if (msg.type === 'command') {
+            sentCommands.push({ path: msg.path, body: msg.body });
+            setTimeout(() => {
+              if (msg.path.startsWith('/api/v1/action/')) {
+                const actId = msg.request_id + 500;
+                this.onmessage?.({
+                  data: JSON.stringify({
+                    type: 'command_ack',
+                    request_id: msg.request_id,
+                    ok: true,
+                    action_id: actId,
+                    duration_s: 0.02,
+                  }),
+                });
+                setTimeout(() => {
+                  this.onmessage?.({
+                    data: JSON.stringify({
+                      positions: [0, 0, 0, 0, 0, 1.57, 0],
+                      action: { id: actId, state: 'done', holding: opts.holding ?? true },
+                    }),
+                  });
+                }, 0);
+              } else {
+                this.onmessage?.({
+                  data: JSON.stringify({
+                    type: 'command_ack',
+                    request_id: msg.request_id,
+                    ok: true,
+                  }),
+                });
+              }
+            }, 0);
+          }
+        }
+        close() {
+          this.readyState = 3;
+        }
+      }
+
+      (globalThis as any).WebSocket = FakeWs;
+      globalThis.fetch = (async (url: string) => {
+        const u = String(url);
+        if (u.includes('/api/v1/observation/schema')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ robot: 'b601dm', dof: 7, capabilities: { poses: true, place: true, grasp: true } }),
+          } as any;
+        }
+        if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              epoch_id: 1,
+              safety_state: 'idle',
+              positions: [0, 0, 0, 0, 0, 1.57, 0],
+              io: { board_ng: opts.boardNg },
+            }),
+          } as any;
+        }
+        if (u.includes('/api/v1/detection/trigger')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              frame_id: 1,
+              ts_ms: 100,
+              detections:
+                opts.detectHits ?? [{ label: opts.boardNg ? 'cup_ng' : 'cup', score: 0.92, box_norm: [0.3, 0.3, 0.5, 0.5] }],
+            }),
+          } as any;
+        }
+        if (u.includes('/api/v1/action/grasp')) {
+          return { ok: true, status: 200, json: async () => ({ reachable: true }) } as any;
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) } as any;
+      }) as any;
+
+      const adapter = new ArmdLiveAdapter();
+      adapter.configureEndpoint('http://192.168.42.1:8765');
+      const res = await adapter.runSandboxBlocksLive(
+        opts.blocks,
+        {
+          toolId: 'default',
+          speedScale: 0.9,
+          linearSpeedMps: 0.04,
+          keepoutActive: false,
+        },
+        { speedScaleCap: 0.3 }
+      );
+      await adapter.destroy();
+      return { res, sentCommands };
+    };
+
+    try {
+      const blocks: ExtendedSandboxBlock[] = [
+        { id: 'd1', kind: 'detect', vision: 'yolo', targetLabel: '' },
+        { id: 'm1', kind: 'move_pose', pose: 'pick', speed_scale: 0.8 },
+        { id: 'm2', kind: 'move_pose', pose: 'bin_a', speed_scale: 0.25 },
+        { id: 'p1', kind: 'pick' },
+        { id: 'b1', kind: 'branch_ng', condition: 'ng', ng_pose: 'bin_ng_custom', ok_pose: 'tray_a', speed_scale: 0.8 },
+      ];
+
+      // 1. OK branch -> place at tray_a; move_pose('pick') maps canonically to 'pick_target' with speed capped <= 0.3
+      const okRun = await runScenario({ boardNg: false, blocks });
+      expect(okRun.res.success).toBe(true);
+      expect(okRun.res.stagesCompleted.move_pose_pick_target).toBe(true);
+      expect(okRun.res.stagesCompleted.move_pose_bin_a).toBe(true);
+      expect(okRun.res.stagesCompleted.branch_ok_taken).toBe(true);
+      expect(okRun.res.stagesCompleted.branch_ok_tray_a).toBe(true);
+      const moveCmds = okRun.sentCommands.filter((c) => c.path === '/api/v1/action/move_to_pose');
+      expect(moveCmds.find((c) => c.body.name === 'pick_target')?.body.speed_scale).toBe(0.3);
+      expect(moveCmds.find((c) => c.body.name === 'bin_a')?.body.speed_scale).toBe(0.25);
+      const okPlace = okRun.sentCommands.find((c) => c.path === '/api/v1/action/place');
+      expect(okPlace?.body.pose).toBe('tray_a');
+      expect(okPlace?.body.speed_scale).toBe(0.3);
+
+      // 2. NG branch -> place at bin_ng_custom
+      const ngRun = await runScenario({ boardNg: true, blocks });
+      expect(ngRun.res.success).toBe(true);
+      expect(ngRun.res.stagesCompleted.branch_ng_taken).toBe(true);
+      expect(ngRun.res.stagesCompleted.branch_ng_bin_ng_custom).toBe(true);
+      expect(ngRun.res.stagesCompleted.ng_bin).toBe(true);
+      const ngPlace = ngRun.sentCommands.find((c) => c.path === '/api/v1/action/place');
+      expect(ngPlace?.body.pose).toBe('bin_ng_custom');
+
+      // 3. not_holding branch -> pick returns holding:false, routes via move_to_pose('bin_ng')
+      const notHoldRun = await runScenario({
+        boardNg: false,
+        holding: false,
+        blocks: [
+          { id: 'd1', kind: 'detect', vision: 'yolo' },
+          { id: 'p1', kind: 'pick' },
+          { id: 'b1', kind: 'branch_ng', condition: 'not_holding', ng_pose: 'bin_ng', ok_pose: 'primary', speed_scale: 0.3 },
+        ],
+      });
+      expect(notHoldRun.res.success).toBe(true);
+      expect(notHoldRun.res.stagesCompleted.pick_missed).toBe(true);
+      expect(notHoldRun.res.stagesCompleted.branch_ng_taken).toBe(true);
+      expect(
+        notHoldRun.sentCommands.some((c) => c.path === '/api/v1/action/move_to_pose' && c.body.name === 'bin_ng')
+      ).toBe(true);
+
+      // 4. detect_fail branch -> empty detections triggers branch_ng('detect_fail') -> move_to_pose('fallback_pose')
+      const detectFailRun = await runScenario({
+        boardNg: false,
+        detectHits: [],
+        blocks: [
+          { id: 'd1', kind: 'detect', vision: 'yolo' },
+          { id: 'b1', kind: 'branch_ng', condition: 'detect_fail', ng_pose: 'fallback_pose', ok_pose: 'primary', speed_scale: 0.2 },
+        ],
+      });
+      expect(detectFailRun.res.success).toBe(true);
+      expect(detectFailRun.res.stagesCompleted.detect_failed).toBe(true);
+      expect(detectFailRun.res.stagesCompleted.branch_ng_taken).toBe(true);
+      expect(detectFailRun.res.stagesCompleted.branch_ng_fallback_pose).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+      (globalThis as any).WebSocket = origWs;
+    }
+  });
+
+  it('emits valid Python 3.8 code for move_pose & branch_ng and includes all referenced poses in REQUIRED_POSES', () => {
+    const py = renderSandboxPython38Script({
+      templateId: 'template_coffee',
+      robot: 'b601dm',
+      toolId: 'default',
+      speedScale: 0.3,
+      linearSpeedMps: 0.04,
+      viaPointZ: 0.11,
+      dwellS: 1.5,
+      ngSorting: true,
+      cycles: 2,
+      scene: { dividerHeightMm: 50, aoiColumnEnabled: false, shuttleMode: 'off', jitterMm: 0, ngRatePct: 0 },
+      blocks: [
+        { id: 'd1', kind: 'detect', vision: 'yolo', targetLabel: 'cup' },
+        { id: 'm1', kind: 'move_pose', pose: 'pick', speed_scale: 0.9 },
+        { id: 'm2', kind: 'move_pose', pose: 'inspect_top', speed_scale: 0.25 },
+        { id: 'p1', kind: 'pick' },
+        {
+          id: 'b1',
+          kind: 'branch_ng',
+          condition: 'ng',
+          ng_pose: 'quarantine_a',
+          ok_pose: 'serve_tray',
+          speed_scale: 0.8,
+        },
+        {
+          id: 'b2',
+          kind: 'branch_ng',
+          condition: 'not_holding',
+          ng_pose: 'retry_bin',
+          ok_pose: 'primary',
+          speed_scale: 0.2,
+        },
+      ],
+      poseBindings: [
+        { name: 'scan', pose_id: '01JSCAN0000000000000000001', content_sha256: '1'.repeat(64) },
+        { name: 'pick_target', pose_id: '01JPICK0000000000000000002', content_sha256: '2'.repeat(64) },
+        { name: 'inspect_top', pose_id: '01JINSP0000000000000000003', content_sha256: '3'.repeat(64) },
+        { name: 'quarantine_a', pose_id: '01JQUAR0000000000000000004', content_sha256: '4'.repeat(64) },
+        { name: 'serve_tray', pose_id: '01JSERV0000000000000000005', content_sha256: '5'.repeat(64) },
+        { name: 'retry_bin', pose_id: '01JRETR0000000000000000006', content_sha256: '6'.repeat(64) },
+        { name: 'primary', pose_id: '01JPRIM0000000000000000007', content_sha256: '7'.repeat(64) },
+        { name: 'home', pose_id: '01JHOME0000000000000000008', content_sha256: '8'.repeat(64) },
+      ],
+    });
+
+    // Must parse strictly as Python 3.8
+    execFileSync(
+      'python3',
+      ['-c', 'import sys, ast; ast.parse(sys.stdin.read(), feature_version=(3, 8))'],
+      { input: py, encoding: 'utf8' }
+    );
+
+    // Emits clamped move_to_pose and branch_ng conditional routing
+    expect(py).toContain('arm.move_to_pose("pick_target", speed_scale=0.50');
+    expect(py).toContain('arm.move_to_pose("inspect_top", speed_scale=0.25');
+    expect(py).toContain('if is_ng:');
+    expect(py).toContain('arm.place(pose="quarantine_a", speed_scale=0.50');
+    expect(py).toContain('arm.place(pose="serve_tray", speed_scale=0.50');
+    expect(py).toContain('if not is_holding:');
+    expect(py).toContain('arm.move_to_pose("retry_bin", speed_scale=0.20');
+
+    // REQUIRED_POSES includes scan, pick_target (canonicalized from 'pick'), inspect_top, quarantine_a, serve_tray, retry_bin, primary, home
+    const requiredPoseNamesRaw = execFileSync(
+      'python3',
+      [
+        '-c',
+        [
+          'import ast, json, sys',
+          'tree = ast.parse(sys.stdin.read())',
+          'for node in tree.body:',
+          '    if isinstance(node, ast.Assign):',
+          '        for t in node.targets:',
+          '            if getattr(t, "id", None) == "REQUIRED_POSES":',
+          '                val = ast.literal_eval(node.value)',
+          '                print(json.dumps([p["name"] for p in val]))',
+        ].join('\n'),
+      ],
+      { input: py, encoding: 'utf8' }
+    );
+    const requiredPoseNames = JSON.parse(requiredPoseNamesRaw.trim());
+    expect(requiredPoseNames).toEqual(
+      expect.arrayContaining([
+        'scan',
+        'pick_target',
+        'inspect_top',
+        'quarantine_a',
+        'serve_tray',
+        'retry_bin',
+        'primary',
+        'home',
+      ])
+    );
   });
 });

@@ -13,7 +13,7 @@ import type {
   LevelControls,
   LevelSpec,
   LoadoutSlotId,
-  SandboxBlock,
+  SandboxBlock as BaseSandboxBlock,
   SandboxSceneSpec,
   SandboxTemplateId,
   SandboxTemplateSpec,
@@ -57,7 +57,13 @@ import {
   syncBlocksFromSlotPatch,
   validateSandboxPatch,
   type SandboxBaseControlPoints,
+  type SandboxBlock,
 } from './engine/sandboxSpec.ts';
+import {
+  createSandboxStore,
+  type SandboxProjectCustomPackMeta,
+  type SandboxProjectRecord,
+} from './storage/sandboxStore.ts';
 import { ensureFailureVisual } from './engine/failureCatalog.ts';
 import {
   buildDeployProfileJson,
@@ -142,10 +148,13 @@ function loadProgress(): Set<string> {
 
 class App {
   private readonly isArmd = new URLSearchParams(window.location.search).get('mode') === 'armd';
+  private readonly explicitUrlTemplate: SandboxTemplateId | null = (() => {
+    const tpl = new URLSearchParams(window.location.search).get('template');
+    return tpl && isSandboxTemplateId(tpl) ? tpl : null;
+  })();
   private readonly initialSandboxTemplate: SandboxTemplateId | null = (() => {
     const params = new URLSearchParams(window.location.search);
-    const tpl = params.get('template');
-    const validTpl = tpl && isSandboxTemplateId(tpl) ? tpl : null;
+    const validTpl = this.explicitUrlTemplate;
     const sandboxFlag =
       params.get('sandbox') === '1' ||
       params.get('sandbox') === 'true' ||
@@ -219,7 +228,14 @@ class App {
   private slotDirty = false;
   private missionCollapsed = window.matchMedia('(max-width: 767px), (max-height: 500px)').matches;
 
-  // Sandbox workbench session state
+  // Sandbox workbench session state & versioned IndexedDB persistence
+  private readonly sandboxStore = createSandboxStore();
+  private sandboxProjects: SandboxProjectRecord[] = [];
+  private activeSandboxProjectId: string | null = null;
+  private sandboxStorageBackend: 'indexeddb' | 'memory' = 'indexeddb';
+  private sandboxSaveTimer = 0;
+  private restoringSandboxProject = false;
+  private initialSandboxRestored = false;
   private sandboxScene: SandboxSceneSpec = defaultSandboxSceneForTemplate('template_pcb');
   private sandboxBlocks: SandboxBlock[] = defaultBlocksForTemplate('template_pcb');
   private sandboxTab: SandboxWorkbenchTab = 'blocks';
@@ -410,6 +426,7 @@ class App {
       // WASM: render the level preview on frame 1; MuJoCo init + bundle load hydrate in the background
       void this.ensureAdapterInit().catch(() => {});
       await this.loadSpec(initialSpec);
+      void this.initSandboxPersistence(sandboxTplId !== null && !this.explicitUrlTemplate);
       return;
     }
     try {
@@ -423,6 +440,7 @@ class App {
     this.bindAdapter();
     if (this.armd && this.adapter instanceof ArmdLiveAdapter) await this.armd.attach(this.adapter);
     await this.loadSpec(initialSpec);
+    void this.initSandboxPersistence(sandboxTplId !== null && !this.explicitUrlTemplate);
   }
 
   private cloneJobConfig(cfg: JobRunConfig): JobRunConfig {
@@ -438,7 +456,9 @@ class App {
       ...(cfg.visionPipeline ? { visionPipeline: { ...cfg.visionPipeline } } : {}),
       ...(cfg.sandboxWorkflow ? { sandboxWorkflow: { ...cfg.sandboxWorkflow } } : {}),
       ...(cfg.sandboxScene ? { sandboxScene: { ...cfg.sandboxScene } } : {}),
-      ...(cfg.sandboxBlocks ? { sandboxBlocks: cfg.sandboxBlocks.map((b) => ({ ...b })) } : {}),
+      ...(cfg.sandboxBlocks
+        ? { sandboxBlocks: cfg.sandboxBlocks.map((b) => ({ ...b })) as BaseSandboxBlock[] }
+        : {}),
       ...(cfg.customKeepoutBoxes
         ? {
             customKeepoutBoxes: cfg.customKeepoutBoxes.map((b) => ({
@@ -646,7 +666,7 @@ class App {
       mode: this.mode,
       templateId,
       scene: { ...this.sandboxScene },
-      blocks: this.sandboxBlocks.map((b) => ({ ...b })),
+      blocks: this.sandboxBlocks.map((b) => ({ ...b })) as BaseSandboxBlock[],
       config: this.cloneJobConfig(this.config),
       lastResult: this.cloneEpisodeResult(this.result),
       capabilities: { ...getTemplateSandboxCapabilities(templateId) },
@@ -676,11 +696,12 @@ class App {
         tplSpec,
         this.result ?? undefined,
         this.bundle ?? undefined,
-        clonedAsset
+        clonedAsset,
+        this.wizardPoseBindings
       ),
-      pythonScript: generateSandboxPythonScript(templateId, this.config),
+      pythonScript: generateSandboxPythonScript(templateId, this.config, this.wizardPoseBindings),
       scene: { ...this.sandboxScene },
-      blocks: this.sandboxBlocks.map((b) => ({ ...b })),
+      blocks: this.sandboxBlocks.map((b) => ({ ...b })) as BaseSandboxBlock[],
       customAsset: clonedAsset,
     };
   }
@@ -789,8 +810,8 @@ class App {
             ...this.sandboxScene,
             ...(p.scene ?? {}),
           });
-          let nextBlocks = p.blocks
-            ? p.blocks.map((b) => ({ ...b }))
+          let nextBlocks: SandboxBlock[] = p.blocks
+            ? (p.blocks.map((b) => ({ ...b })) as SandboxBlock[])
             : this.sandboxBlocks.map((b) => ({ ...b }));
 
           if (p.viaPointZ !== undefined) {
@@ -821,7 +842,7 @@ class App {
             ...this.config,
             ...derived,
             sandboxScene: nextScene,
-            sandboxBlocks: nextBlocks,
+            sandboxBlocks: nextBlocks as BaseSandboxBlock[],
             programId: targetTid,
           };
           if (p.toolId !== undefined) nextConfig.toolId = p.toolId;
@@ -862,6 +883,7 @@ class App {
           this.bumpWorkspaceRevision();
           this.applyingAsset = false;
           this.renderDock();
+          this.scheduleSandboxAutoSave();
 
           const snapshot = this.getSandboxStateSnapshot();
           this.bridgeHandle?.emitEvent('stateChanged', snapshot);
@@ -1076,6 +1098,268 @@ class App {
     this.mode = m;
     this.header.setMode(m);
     await this.loadSpec(m === 'campaign' ? LEVELS[0] : SANDBOX_TEMPLATES[0]);
+    if (m === 'sandbox') {
+      void this.initSandboxPersistence(!this.initialSandboxRestored);
+    }
+  }
+
+  private async initSandboxPersistence(restoreActive: boolean): Promise<void> {
+    try {
+      this.sandboxStorageBackend = await this.sandboxStore.getBackendKind();
+      this.sandboxProjects = await this.sandboxStore.listProjects();
+      const savedActiveId = await this.sandboxStore.getActiveProjectId();
+      if (restoreActive && !this.initialSandboxRestored && this.mode === 'sandbox') {
+        this.initialSandboxRestored = true;
+        const candidateId =
+          (savedActiveId && this.sandboxProjects.some((p) => p.id === savedActiveId)
+            ? savedActiveId
+            : this.sandboxProjects[0]?.id) ?? null;
+        if (candidateId) {
+          await this.restoreSandboxProject(candidateId);
+          return;
+        }
+      }
+      if (!this.activeSandboxProjectId && savedActiveId && this.sandboxProjects.some((p) => p.id === savedActiveId)) {
+        this.activeSandboxProjectId = savedActiveId;
+      }
+      if (this.mode === 'sandbox') {
+        this.renderMission();
+      }
+    } catch {
+      // Never crash app on storage failure
+    }
+  }
+
+  private scheduleSandboxAutoSave(): void {
+    if (
+      this.mode !== 'sandbox' ||
+      isLevel(this.spec) ||
+      this.restoringSandboxProject ||
+      this.loading ||
+      this.applyingAsset
+    ) {
+      return;
+    }
+    window.clearTimeout(this.sandboxSaveTimer);
+    this.sandboxSaveTimer = window.setTimeout(() => {
+      void this.persistCurrentSandboxProject();
+    }, 220);
+  }
+
+  private async persistCurrentSandboxProject(): Promise<void> {
+    if (
+      this.mode !== 'sandbox' ||
+      isLevel(this.spec) ||
+      this.restoringSandboxProject
+    ) {
+      return;
+    }
+    try {
+      const existing = this.activeSandboxProjectId
+        ? this.sandboxProjects.find((p) => p.id === this.activeSandboxProjectId)
+        : undefined;
+      const defaultName =
+        this.customSandboxAsset?.name ??
+        (isLevel(this.spec) ? pick(this.spec.titleZh, this.spec.titleEn) : pick(this.spec.nameZh, this.spec.nameEn));
+      const projectName = existing?.name ?? defaultName;
+      const customPackMeta: SandboxProjectCustomPackMeta | null = this.customSandboxAsset
+        ? {
+            id: this.customSandboxAsset.id,
+            name: this.customSandboxAsset.name,
+            source: this.customSandboxAsset.source ?? 'local',
+            baseTemplateId: this.customSandboxAsset.baseTemplateId,
+            ...(this.customSandboxAsset.armdSceneId ? { armdSceneId: this.customSandboxAsset.armdSceneId } : {}),
+            ...(this.customSandboxAsset.armdBaseUrl ? { armdBaseUrl: this.customSandboxAsset.armdBaseUrl } : {}),
+            ...(this.customSandboxAsset.targetLabel ? { targetLabel: this.customSandboxAsset.targetLabel } : {}),
+            asset: cloneCustomSandboxAsset(this.customSandboxAsset) ?? undefined,
+          }
+        : null;
+      const poseBindings: Record<string, ArmdPoseBinding> = {};
+      for (const b of this.wizardPoseBindings ?? []) {
+        if (b?.name) poseBindings[b.name] = { ...b };
+      }
+      const saved = await this.sandboxStore.saveProject({
+        ...(this.activeSandboxProjectId ? { id: this.activeSandboxProjectId } : {}),
+        name: projectName,
+        sceneId: this.spec.id,
+        toolId: this.config.toolId,
+        robot: this.config.robot ?? ('robot' in this.spec ? this.spec.robot : 'b601dm'),
+        scene: this.sandboxScene,
+        speedScale: this.config.speedScale,
+        linearSpeedMps: this.config.linearSpeedMps,
+        keepoutActive: this.config.keepoutActive,
+        collisionGuard: this.config.collisionGuard,
+        blocks: this.sandboxBlocks,
+        customPackMeta,
+        poseBindings,
+      });
+      this.activeSandboxProjectId = saved.id;
+      await this.sandboxStore.setActiveProjectId(saved.id);
+      this.sandboxProjects = await this.sandboxStore.listProjects();
+      if (!this.running && !this.slotPointerDown) {
+        this.renderMission();
+      }
+    } catch {
+      // Never crash app on auto-save failure
+    }
+  }
+
+  private async restoreSandboxProject(projectId: string): Promise<void> {
+    if (this.running || this.loading || this.applyingAsset) return;
+    const proj = await this.sandboxStore.loadProject(projectId);
+    if (!proj) return;
+    this.restoringSandboxProject = true;
+    try {
+      if (this.mode !== 'sandbox') {
+        this.mode = 'sandbox';
+        this.header.setMode('sandbox');
+      }
+      if (proj.customPackMeta?.asset) {
+        const val = validateCustomSandboxAsset(proj.customPackMeta.asset);
+        if (val.ok) {
+          await this.applyCustomSandboxAsset(val.asset);
+        }
+      } else {
+        const tplSpec =
+          SANDBOX_TEMPLATES.find((tp) => tp.id === proj.sceneId) ?? SANDBOX_TEMPLATES[0];
+        if (this.spec.id !== tplSpec.id || this.customSandboxAsset) {
+          await this.loadSpec(tplSpec, { skipRemoteActivate: this.isArmd });
+        }
+        if (!this.isArmd && this.warmingUp()) {
+          await this.engineReadyPromise;
+        }
+      }
+      const tid: SandboxTemplateId = isSandboxTemplateId(this.spec.id) ? this.spec.id : 'template_pcb';
+      const nextScene = normalizeSandboxSceneForTemplate(tid, proj.scene ?? this.sandboxScene);
+      const nextBlocks = proj.blocks.map((b) => ({ ...b }));
+      const patch = blocksToJobConfigPatch(tid, nextBlocks, nextScene);
+      this.sandboxScene = nextScene;
+      this.sandboxBlocks = nextBlocks;
+      this.sandboxExpandedBlockId = nextBlocks[0]?.id ?? null;
+      this.config = {
+        ...this.config,
+        ...patch,
+        programId: tid,
+        robot: proj.robot,
+        toolId: proj.toolId || this.config.toolId,
+        ...(proj.speedScale !== undefined ? { speedScale: proj.speedScale } : {}),
+        ...(proj.linearSpeedMps !== undefined ? { linearSpeedMps: proj.linearSpeedMps } : {}),
+        ...(proj.keepoutActive !== undefined ? { keepoutActive: proj.keepoutActive } : {}),
+        ...(proj.collisionGuard !== undefined ? { collisionGuard: proj.collisionGuard } : {}),
+      };
+      const restoredBindings = Object.values(proj.poseBindings ?? {});
+      this.wizardPoseBindings = restoredBindings.length > 0 ? restoredBindings.map((b) => ({ ...b })) : null;
+      this.activeSandboxProjectId = proj.id;
+      await this.sandboxStore.setActiveProjectId(proj.id);
+      this.sandboxProjects = await this.sandboxStore.listProjects();
+      this.recomputeSandboxKeepouts();
+      this.pushViewportContext();
+      this.pushParamPreview();
+      this.refreshKeepouts();
+      this.updateGhostPreview(SCENE_PREVIEWS[tid]?.sceneId ?? tid);
+      await this.syncConfig(
+        [
+          'toolId',
+          'robot',
+          'speedScale',
+          'linearSpeedMps',
+          'keepoutActive',
+          'collisionGuard',
+          'sandboxBlocks',
+          'sandboxScene',
+          'sandboxWorkflow',
+          'visionPreset',
+          'visionPipeline',
+          'policyEnabled',
+          'viaPointZ',
+          'pathMode',
+          'dwellS',
+          'ngSorting',
+        ],
+        this.config
+      );
+      this.renderDock();
+      this.bridgeHandle?.emitEvent('stateChanged', this.getSandboxStateSnapshot());
+    } catch {
+      // Never crash on corrupt/stale project restore
+    } finally {
+      this.restoringSandboxProject = false;
+    }
+  }
+
+  private async createNewSandboxProject(): Promise<void> {
+    if (this.running || this.loading || this.applyingAsset || this.mode !== 'sandbox') return;
+    const tid: SandboxTemplateId = isSandboxTemplateId(this.spec.id) ? this.spec.id : 'template_pcb';
+    const tpl = SANDBOX_TEMPLATES.find((tItem) => tItem.id === tid) ?? SANDBOX_TEMPLATES[0];
+    this.activeSandboxProjectId = null;
+    this.wizardPoseBindings = null;
+    this.customSandboxAsset = null;
+    this.sandboxScene = defaultSandboxSceneForTemplate(tid);
+    this.sandboxBlocks = defaultBlocksForTemplate(tid);
+    this.sandboxExpandedBlockId =
+      this.sandboxBlocks.find((b) => b.kind === 'via' || b.kind === 'detect')?.id ??
+      this.sandboxBlocks[0]?.id ??
+      null;
+    const patch = blocksToJobConfigPatch(tid, this.sandboxBlocks, this.sandboxScene);
+    this.config = { ...tpl.initialConfig, ...patch, programId: tid };
+    const nextIdx = this.sandboxProjects.length + 1;
+    const name = `${pick(tpl.shortNameZh ?? tpl.nameZh, tpl.shortNameEn ?? tpl.nameEn)} #${nextIdx}`;
+    const saved = await this.sandboxStore.saveProject({
+      name,
+      sceneId: tid,
+      toolId: this.config.toolId,
+      robot: this.config.robot ?? tpl.robot,
+      scene: this.sandboxScene,
+      speedScale: this.config.speedScale,
+      linearSpeedMps: this.config.linearSpeedMps,
+      keepoutActive: this.config.keepoutActive,
+      collisionGuard: this.config.collisionGuard,
+      blocks: this.sandboxBlocks,
+      customPackMeta: null,
+      poseBindings: {},
+    });
+    this.activeSandboxProjectId = saved.id;
+    await this.sandboxStore.setActiveProjectId(saved.id);
+    this.sandboxProjects = await this.sandboxStore.listProjects();
+    this.recomputeSandboxKeepouts();
+    this.pushViewportContext();
+    this.pushParamPreview();
+    this.refreshKeepouts();
+    this.updateGhostPreview(SCENE_PREVIEWS[tid]?.sceneId ?? tid);
+    await this.syncConfig(
+      [
+        'toolId',
+        'robot',
+        'sandboxBlocks',
+        'sandboxScene',
+        'sandboxWorkflow',
+        'visionPreset',
+        'visionPipeline',
+        'policyEnabled',
+        'viaPointZ',
+        'pathMode',
+        'dwellS',
+        'ngSorting',
+        'keepoutActive',
+      ],
+      this.config
+    );
+    this.renderDock();
+  }
+
+  private async deleteSandboxProject(projectId: string): Promise<void> {
+    if (this.running || this.loading || this.applyingAsset) return;
+    await this.sandboxStore.deleteProject(projectId);
+    this.sandboxProjects = await this.sandboxStore.listProjects();
+    if (this.activeSandboxProjectId === projectId) {
+      this.activeSandboxProjectId = null;
+      if (this.sandboxProjects.length > 0) {
+        await this.restoreSandboxProject(this.sandboxProjects[0].id);
+        return;
+      }
+      await this.sandboxStore.setActiveProjectId(null);
+    }
+    this.renderMission();
   }
 
   /**
@@ -1438,7 +1722,7 @@ class App {
       );
       nextConfig = {
         ...nextConfig,
-        sandboxBlocks: this.sandboxBlocks.map((b) => ({ ...b })),
+        sandboxBlocks: this.sandboxBlocks.map((b) => ({ ...b })) as BaseSandboxBlock[],
         sandboxScene: { ...this.sandboxScene },
         sandboxWorkflow: derived.sandboxWorkflow,
         pathMode: derived.pathMode,
@@ -1511,6 +1795,7 @@ class App {
       this.renderDock();
       if (!isLevel(this.spec)) {
         this.bridgeHandle?.emitEvent('stateChanged', this.getSandboxStateSnapshot());
+        this.scheduleSandboxAutoSave();
       }
     });
     this.renderDock();
@@ -1574,6 +1859,7 @@ class App {
     this.bumpWorkspaceRevision();
     this.renderDock();
     this.bridgeHandle?.emitEvent('stateChanged', this.getSandboxStateSnapshot());
+    this.scheduleSandboxAutoSave();
   }
 
   /** Engine still hydrating behind the preview (WASM only): config lives in this.config until loadBundle. */
@@ -2110,8 +2396,8 @@ class App {
         targetTpl.id,
         asset.scene ? { ...this.sandboxScene, ...asset.scene } : this.sandboxScene
       );
-      let nextBlocks = asset.blocks
-        ? asset.blocks.map((b) => ({ ...b }))
+      let nextBlocks: SandboxBlock[] = asset.blocks
+        ? (asset.blocks.map((b) => ({ ...b })) as SandboxBlock[])
         : defaultBlocksForTemplate(targetTpl.id);
       if (asset.targetLabel) {
         nextBlocks = nextBlocks.map((b) =>
@@ -2134,7 +2420,7 @@ class App {
         robot: asset.robot,
         toolId: asset.toolId || this.config.toolId,
         sandboxScene: nextScene,
-        sandboxBlocks: nextBlocks,
+        sandboxBlocks: nextBlocks as BaseSandboxBlock[],
         keepoutActive: nextCustomKeepouts
           ? true
           : Boolean(patch.keepoutActive ?? this.config.keepoutActive),
@@ -2207,6 +2493,7 @@ class App {
       this.renderDock();
       this.bumpWorkspaceRevision();
       this.bridgeHandle?.emitEvent('stateChanged', this.getSandboxStateSnapshot());
+      this.scheduleSandboxAutoSave();
     } catch (err) {
       if (!staleOp()) {
         await this.restoreWorkspaceSnapshot(prev, err);
@@ -2255,7 +2542,7 @@ class App {
           robot: this.spec.robot,
           toolId: this.spec.defaultTool,
           sandboxScene: nextScene,
-          sandboxBlocks: nextBlocks,
+          sandboxBlocks: nextBlocks as BaseSandboxBlock[],
         };
         delete nextCfg.customKeepoutBoxes;
         delete nextCfg.requiredHardwareIo;
@@ -2334,6 +2621,7 @@ class App {
       }
       this.bumpWorkspaceRevision();
       this.bridgeHandle?.emitEvent('stateChanged', this.getSandboxStateSnapshot());
+      this.scheduleSandboxAutoSave();
     } finally {
       this.applyingAsset = false;
       this.renderDock();
@@ -2365,7 +2653,7 @@ class App {
       templateId: this.spec.id,
       config: this.config,
       scene: this.sandboxScene,
-      blocks: this.sandboxBlocks,
+      blocks: this.sandboxBlocks as BaseSandboxBlock[],
       customAsset: cloneCustomSandboxAsset(this.customSandboxAsset),
       baseKeepoutBoxes: this.keepoutBoxes,
       sandboxPassed: this.isSandboxPassed(),
@@ -2397,6 +2685,7 @@ class App {
         if (this.workspaceRevision !== openRev) return;
         if (poseBindings && poseBindings.length > 0) {
           this.wizardPoseBindings = poseBindings.map((p) => ({ ...p }));
+          this.scheduleSandboxAutoSave();
         }
         this.exportZip(true, poseBindings);
       },
@@ -2743,6 +3032,25 @@ class App {
               });
             },
             onOpenRealArmWizard: !this.isArmd ? () => this.openRealArmWizard() : undefined,
+            projectStore: {
+              projects: this.sandboxProjects.map((p) => ({
+                id: p.id,
+                name: p.name,
+                updatedAt: p.updatedAt,
+                sceneId: p.sceneId,
+              })),
+              activeProjectId: this.activeSandboxProjectId,
+              storageBackend: this.sandboxStorageBackend,
+              onSelectProject: (projectId) => {
+                void this.restoreSandboxProject(projectId);
+              },
+              onNewProject: () => {
+                void this.createNewSandboxProject();
+              },
+              onDeleteProject: (projectId) => {
+                void this.deleteSandboxProject(projectId);
+              },
+            },
             pageBridge: {
               status: this.pageBridgeStatus,
               popoverOpen: this.bridgePopoverOpen,

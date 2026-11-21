@@ -18,7 +18,7 @@ import type {
   JobRunConfig,
   LevelSpec,
   RobotId,
-  SandboxBlock,
+  SandboxBlock as BaseSandboxBlock,
   SandboxSceneSpec,
   SandboxTemplateSpec,
   SandboxWorkflowSpec,
@@ -37,11 +37,14 @@ import {
   inferRequiredHardwareIo,
 } from '../engine/realArmDeploy.ts';
 import {
+  clampFirstRunMoveSpeed,
   defaultBlocksForTemplate,
   defaultSandboxSceneForTemplate,
   getTemplateObstacleLayout,
   isSandboxTemplateId,
   normalizeSandboxSceneForTemplate,
+  resolveSandboxPoseName,
+  type SandboxBlock,
 } from '../engine/sandboxSpec.ts';
 
 export interface DeployProfileV1 {
@@ -789,7 +792,7 @@ def get_sim_io() -> dict:
     except (urllib.error.URLError, OSError) as err:
         raise RuntimeError(f"Failed to connect to IO proxy at {target}: {err}") from err`;
 
-function renderSandboxPython38Script(params: {
+export function renderSandboxPython38Script(params: {
   templateId: string;
   robot: RobotId;
   toolId: string;
@@ -874,6 +877,8 @@ function renderSandboxPython38Script(params: {
   const stepLines: string[] = [
     `    detected = None`,
     `    is_ng = False`,
+    `    is_holding = False`,
+    `    detect_failed = False`,
     `    placed = False`,
     ...(usesVision
       ? [`    run_step(arm, "Move to scan pose", lambda: arm.move_to_pose(${pyStr(resolveCanonicalPoseName('scan'))}, speed_scale=speed_scale, tag="scan"))`]
@@ -893,6 +898,7 @@ function renderSandboxPython38Script(params: {
           stepLines.push(
             `    # Fixed nominal pick pose (no camera detection)`,
             `    detected = None`,
+            `    detect_failed = False`,
             `    is_ng = False`
           );
         } else {
@@ -904,6 +910,7 @@ function renderSandboxPython38Script(params: {
             `    # Vision localization (${commentSafe(vision)}) via reCamera`,
             `    detections = run_step(arm, ${pyStr(`Detect workpiece (${vision})`)}, lambda: ${detectCall})`,
             `    detected = detections[0] if detections else None`,
+            `    detect_failed = detected is None`,
             `    if detected is not None:`,
             `        print(f"Detected {detected.label} (score={detected.score:.2f})")`,
             `        is_ng = "ng" in str(getattr(detected, "label", "")).lower()`,
@@ -916,6 +923,9 @@ function renderSandboxPython38Script(params: {
       }
 
       case 'pick': {
+        const hasNotHoldingBranch = blocks
+          .slice(idx + 1)
+          .some((b) => b.kind === 'branch_ng' && b.condition === 'not_holding');
         if (usesSpindleIo) {
           stepLines.push(
             `    run_step(arm, "Approach screw 1", lambda: arm.move_to((${pickXyz[0].toFixed(3)}, ${pickXyz[1].toFixed(3)}, 0.090), speed=linear_speed${autoYaw}))`,
@@ -923,35 +933,52 @@ function renderSandboxPython38Script(params: {
             `    set_tool_io("spindle_rpm", 300)`,
             `    time.sleep(0.40)`,
             `    set_tool_io("spindle_rpm", 0)`,
+            `    is_holding = True`,
             `    run_step(arm, "Retract from screw 1", lambda: arm.move_to((${pickXyz[0].toFixed(3)}, ${pickXyz[1].toFixed(3)}, 0.090), speed=linear_speed${autoYaw}))`
           );
         } else if (usesSuctionIo) {
           stepLines.push(
             `    if detected is not None:`,
             `        grasp_res = run_step(arm, "Grasp detected workpiece", lambda: arm.grasp(detected))`,
-            `        if not grasp_res.holding:`,
-            `            raise ActionFailed("NOT_HOLDING", "Vacuum suction did not hold detected PCB")`,
+            `        is_holding = bool(getattr(grasp_res, "holding", False))`,
+            ...(hasNotHoldingBranch
+              ? []
+              : [
+                  `        if not is_holding:`,
+                  `            raise ActionFailed("NOT_HOLDING", "Vacuum suction did not hold detected PCB")`,
+                ]),
             `    else:`,
             `        run_step(arm, "Approach pick above", lambda: arm.move_to((${pickXyz[0].toFixed(3)}, ${pickXyz[1].toFixed(3)}, 0.080), speed=linear_speed${autoYaw}))`,
             `        run_step(arm, "Descend to PCB", lambda: arm.move_to(${fmtTuple(pickXyz)}, speed=linear_speed${autoYaw}))`,
             `        run_step(arm, "Engage suction", lambda: set_tool_io("vacuum", True))`,
+            `        is_holding = True`,
             `        run_step(arm, "Lift PCB", lambda: arm.move_to((${pickXyz[0].toFixed(3)}, ${pickXyz[1].toFixed(3)}, 0.080), speed=linear_speed${autoYaw}))`
           );
         } else {
           stepLines.push(
             `    if detected is not None:`,
             `        grasp_res = run_step(arm, "Grasp detected workpiece", lambda: arm.grasp(detected))`,
-            `        if not grasp_res.holding:`,
-            `            raise ActionFailed("NOT_HOLDING", "Gripper missed detected workpiece")`,
+            `        is_holding = bool(getattr(grasp_res, "holding", False))`,
+            ...(hasNotHoldingBranch
+              ? []
+              : [
+                  `        if not is_holding:`,
+                  `            raise ActionFailed("NOT_HOLDING", "Gripper missed detected workpiece")`,
+                ]),
             `    else:`,
             `        run_step(arm, "Open gripper", lambda: arm.gripper_open(tag=${pyStr(`${tagPrefix} (open)`)}))`,
             `        run_step(arm, "Approach pick above", lambda: arm.move_to((${pickXyz[0].toFixed(3)}, ${pickXyz[1].toFixed(3)}, 0.095), speed=linear_speed${autoYaw}, tag=${pyStr(`${tagPrefix} (approach)`)}))`,
             `        run_step(arm, "Descend to workpiece", lambda: arm.move_to(${fmtTuple(pickXyz)}, speed=linear_speed${autoYaw}, tag=${pyStr(`${tagPrefix} (descend)`)}))`,
             `        def _close_grasp():`,
             `            res = arm.gripper_close(tag=${pyStr(`${tagPrefix} (close)`)})`,
-            `            if not res.holding:`,
-            `                raise ActionFailed("NOT_HOLDING", "Gripper closed without holding workpiece")`,
-            `        run_step(arm, "Close gripper", _close_grasp)`,
+            ...(hasNotHoldingBranch
+              ? [`            return bool(getattr(res, "holding", False))`]
+              : [
+                  `            if not res.holding:`,
+                  `                raise ActionFailed("NOT_HOLDING", "Gripper closed without holding workpiece")`,
+                  `            return True`,
+                ]),
+            `        is_holding = bool(run_step(arm, "Close gripper", _close_grasp))`,
             `        run_step(arm, "Lift workpiece", lambda: arm.move_to((${pickXyz[0].toFixed(3)}, ${pickXyz[1].toFixed(3)}, 0.095), speed=linear_speed${autoYaw}, tag=${pyStr(`${tagPrefix} (lift)`)}))`
           );
         }
@@ -1061,12 +1088,14 @@ function renderSandboxPython38Script(params: {
             stepLines.push(
               `    if is_ng and not placed:`,
               `        run_step(arm, "Place NG workpiece in ${ngPose}", lambda: arm.place(pose=${pyStr(ngPose)}, speed_scale=speed_scale, tag=${pyStr(`${tagPrefix} (${ngPose})`)}))`,
+              `        is_holding = False`,
               `        placed = True`
             );
           } else {
             stepLines.push(
               `    if not placed:`,
               `        run_step(arm, "Quarantine workpiece in ${ngPose}", lambda: arm.place(pose=${pyStr(ngPose)}, speed_scale=speed_scale, tag=${pyStr(`${tagPrefix} (${ngPose})`)}))`,
+              `        is_holding = False`,
               `        placed = True`
             );
           }
@@ -1076,6 +1105,7 @@ function renderSandboxPython38Script(params: {
             stepLines.push(
               `    if not is_ng and not placed:`,
               `        run_step(arm, ${pyStr(`Place good workpiece at ${poseName}`)}, lambda: arm.place(pose=${pyStr(poseName)}, speed_scale=speed_scale, tag=${pyStr(`${tagPrefix} (${poseName})`)}))`,
+              `        is_holding = False`,
               `        placed = True`
             );
           } else {
@@ -1084,10 +1114,54 @@ function renderSandboxPython38Script(params: {
               `        raise ActionFailed("INVALID_COMMAND", "NG workpiece detected without a bin_ng route")`,
               `    if not placed:`,
               `        run_step(arm, ${pyStr(`Place workpiece at ${poseName}`)}, lambda: arm.place(pose=${pyStr(poseName)}, speed_scale=speed_scale, tag=${pyStr(`${tagPrefix} (${poseName})`)}))`,
+              `        is_holding = False`,
               `        placed = True`
             );
           }
         }
+        break;
+      }
+
+      case 'move_pose': {
+        const poseName = resolveSandboxPoseName(block.pose, 'scan');
+        const blkSpeed = clampFirstRunMoveSpeed(block.speed_scale, speedScale);
+        stepLines.push(
+          `    # Move to named pose ${commentSafe(poseName)} (speed_scale=${blkSpeed.toFixed(2)})`,
+          `    run_step(arm, ${pyStr(`Move to pose ${poseName}`)}, lambda: arm.move_to_pose(${pyStr(poseName)}, speed_scale=${blkSpeed.toFixed(2)}, tag=${pyStr(`${tagPrefix} (${poseName})`)}))`
+        );
+        break;
+      }
+
+      case 'branch_ng': {
+        const condition = block.condition ?? 'ng';
+        const ngPose = resolveSandboxPoseName(block.ng_pose ?? 'bin_ng', 'bin_ng');
+        const okPose = resolveSandboxPoseName(block.ok_pose ?? 'primary', 'primary');
+        const blkSpeed = clampFirstRunMoveSpeed(block.speed_scale, speedScale);
+        const condExpr =
+          condition === 'not_holding'
+            ? 'not is_holding'
+            : condition === 'detect_fail'
+              ? 'detect_failed'
+              : 'is_ng';
+        stepLines.push(
+          `    # Conditional NG branch (${commentSafe(condition)}): NG -> ${commentSafe(ngPose)}, OK -> ${commentSafe(okPose)}`,
+          `    if ${condExpr}:`,
+          `        print(${pyStr(`-> Branch (${condition}) -> NG pose '${ngPose}'`)})`,
+          `        if is_holding and not placed:`,
+          `            run_step(arm, ${pyStr(`Place NG workpiece at ${ngPose}`)}, lambda: arm.place(pose=${pyStr(ngPose)}, speed_scale=${blkSpeed.toFixed(2)}, tag=${pyStr(`${tagPrefix} (NG -> ${ngPose})`)}))`,
+          `            is_holding = False`,
+          `            placed = True`,
+          `        else:`,
+          `            run_step(arm, ${pyStr(`Move to NG pose ${ngPose}`)}, lambda: arm.move_to_pose(${pyStr(ngPose)}, speed_scale=${blkSpeed.toFixed(2)}, tag=${pyStr(`${tagPrefix} (NG -> ${ngPose})`)}))`,
+          `    else:`,
+          `        print(${pyStr(`-> Branch (${condition}) -> OK pose '${okPose}'`)})`,
+          `        if is_holding and not placed:`,
+          `            run_step(arm, ${pyStr(`Place OK workpiece at ${okPose}`)}, lambda: arm.place(pose=${pyStr(okPose)}, speed_scale=${blkSpeed.toFixed(2)}, tag=${pyStr(`${tagPrefix} (OK -> ${okPose})`)}))`,
+          `            is_holding = False`,
+          `            placed = True`,
+          `        else:`,
+          `            run_step(arm, ${pyStr(`Move to OK pose ${okPose}`)}, lambda: arm.move_to_pose(${pyStr(okPose)}, speed_scale=${blkSpeed.toFixed(2)}, tag=${pyStr(`${tagPrefix} (OK -> ${okPose})`)}))`
+        );
         break;
       }
     }
@@ -1099,13 +1173,27 @@ function renderSandboxPython38Script(params: {
   const blocksConfigLiteral = blocks
     .map((b) => {
       const parts = [`"id": ${pyStr(b.id)}`, `"kind": ${pyStr(b.kind)}`];
-      if (b.vision) parts.push(`"vision": ${pyStr(b.vision)}`);
-      if (b.targetLabel) parts.push(`"target_label": ${pyStr(b.targetLabel)}`);
-      if (b.station) parts.push(`"station": ${pyStr(b.station)}`);
-      if (b.dwellS !== undefined) parts.push(`"dwell_s": ${finiteOr(b.dwellS, dwellS).toFixed(2)}`);
-      if (b.clearance) parts.push(`"clearance": ${pyStr(b.clearance)}`);
-      if (b.viaZ !== undefined) parts.push(`"via_z": ${finiteOr(b.viaZ, viaPointZ).toFixed(3)}`);
-      if (b.target) parts.push(`"target": ${pyStr(b.target)}`);
+      if (b.kind === 'detect' || b.kind === 'pick' || b.kind === 'via' || b.kind === 'station' || b.kind === 'place') {
+        if (b.vision) parts.push(`"vision": ${pyStr(b.vision)}`);
+        if (b.targetLabel) parts.push(`"target_label": ${pyStr(b.targetLabel)}`);
+        if (b.station) parts.push(`"station": ${pyStr(b.station)}`);
+        if (b.dwellS !== undefined) parts.push(`"dwell_s": ${finiteOr(b.dwellS, dwellS).toFixed(2)}`);
+        if (b.clearance) parts.push(`"clearance": ${pyStr(b.clearance)}`);
+        if (b.viaZ !== undefined) parts.push(`"via_z": ${finiteOr(b.viaZ, viaPointZ).toFixed(3)}`);
+        if (b.target) parts.push(`"target": ${pyStr(b.target)}`);
+      } else if (b.kind === 'move_pose') {
+        parts.push(`"pose": ${pyStr(resolveSandboxPoseName(b.pose, 'scan'))}`);
+        if (b.speed_scale !== undefined) {
+          parts.push(`"speed_scale": ${clampFirstRunMoveSpeed(b.speed_scale, speedScale).toFixed(2)}`);
+        }
+      } else if (b.kind === 'branch_ng') {
+        if (b.condition) parts.push(`"condition": ${pyStr(b.condition)}`);
+        if (b.ng_pose) parts.push(`"ng_pose": ${pyStr(resolveSandboxPoseName(b.ng_pose, 'bin_ng'))}`);
+        if (b.ok_pose) parts.push(`"ok_pose": ${pyStr(resolveSandboxPoseName(b.ok_pose, 'primary'))}`);
+        if (b.speed_scale !== undefined) {
+          parts.push(`"speed_scale": ${clampFirstRunMoveSpeed(b.speed_scale, speedScale).toFixed(2)}`);
+        }
+      }
       return `        {${parts.join(', ')}},`;
     })
     .join('\n');
@@ -1115,6 +1203,11 @@ function renderSandboxPython38Script(params: {
   for (const blk of blocks) {
     if (blk.kind === 'place') {
       scriptPoseNames.push(resolveCanonicalPoseName(blk.target ?? 'primary'));
+    } else if (blk.kind === 'move_pose') {
+      scriptPoseNames.push(resolveSandboxPoseName(blk.pose, 'scan'));
+    } else if (blk.kind === 'branch_ng') {
+      scriptPoseNames.push(resolveSandboxPoseName(blk.ng_pose ?? 'bin_ng', 'bin_ng'));
+      scriptPoseNames.push(resolveSandboxPoseName(blk.ok_pose ?? 'primary', 'primary'));
     }
   }
   scriptPoseNames.push(resolveCanonicalPoseName('home'));
@@ -1850,7 +1943,7 @@ export function buildReadmeDeployMd(profile: DeployProfileV1): string {
             policyEnabled: profile.program.policy_enabled,
             robot: profile.robot,
           },
-          blocks,
+          blocks: blocks as BaseSandboxBlock[],
         })
       : null;
   const poseSection = req

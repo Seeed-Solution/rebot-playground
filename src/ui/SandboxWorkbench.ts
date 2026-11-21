@@ -10,8 +10,6 @@ import type {
   JobRunConfig,
   LoadoutSlotId,
   NgRatePct,
-  SandboxBlock,
-  SandboxBlockKind,
   SandboxBlockTarget,
   SandboxSceneSpec,
   SandboxTemplateId,
@@ -21,7 +19,11 @@ import type {
 } from '../adapters/types.ts';
 import {
   SANDBOX_SCENE_PRESETS,
+  type SandboxBlock,
+  type SandboxBlockKind,
+  type SandboxNgCondition,
   type SandboxScenePresetId,
+  clampFirstRunMoveSpeed,
   createSandboxBlock,
   defaultTargetLabelForTemplate,
   getTemplateSandboxCapabilities,
@@ -49,6 +51,15 @@ export interface SandboxWorkbenchBridgeProps {
   onOpenLocalLaunch?: (url: string) => void;
 }
 
+export interface SandboxWorkbenchProjectProps {
+  projects: ReadonlyArray<{ id: string; name: string; updatedAt: number; sceneId: string }>;
+  activeProjectId: string | null;
+  storageBackend?: 'indexeddb' | 'memory';
+  onSelectProject: (projectId: string) => void;
+  onNewProject: () => void;
+  onDeleteProject: (projectId: string) => void;
+}
+
 export interface SandboxWorkbenchOptions {
   templateId: SandboxTemplateId | string;
   scene: SandboxSceneSpec;
@@ -63,6 +74,7 @@ export interface SandboxWorkbenchOptions {
   customAsset?: CustomSandboxAssetV1 | null;
   sandboxPassed?: boolean;
   pageBridge?: SandboxWorkbenchBridgeProps;
+  projectStore?: SandboxWorkbenchProjectProps;
   onTabChange: (tab: SandboxWorkbenchTab) => void;
   onExpandedChange?: (blockId: string | null) => void;
   onBlocksChange: (blocks: SandboxBlock[]) => void;
@@ -95,7 +107,15 @@ type SvgIconName =
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const MAX_BLOCKS = 12;
-const BLOCK_KINDS: readonly SandboxBlockKind[] = ['detect', 'pick', 'via', 'station', 'place'];
+const BLOCK_KINDS: readonly SandboxBlockKind[] = [
+  'detect',
+  'pick',
+  'via',
+  'station',
+  'place',
+  'move_pose',
+  'branch_ng',
+];
 const PRESET_IDS: readonly SandboxScenePresetId[] = ['baseline', 'high_divider', 'full_cell_chaos'];
 const DIVIDER_OPTIONS: readonly DividerHeightMm[] = [0, 50, 80, 110];
 const SHUTTLE_OPTIONS: readonly ShuttleMode[] = ['off', 'normal', 'fast'];
@@ -103,6 +123,15 @@ const JITTER_OPTIONS: readonly JitterLevelMm[] = [0, 15, 28];
 const NG_OPTIONS: readonly NgRatePct[] = [0, 30, 100];
 const VIA_Z_CHIPS: readonly number[] = [0.04, 0.08, 0.11, 0.145];
 const DWELL_S_CHIPS: readonly number[] = [0.1, 0.4, 1.5, 2.2];
+const MOVE_POSE_QUICK_POSES: readonly string[] = ['scan', 'home', 'pick_target', 'primary', 'bin_ng', 'tray'];
+const MOVE_SPEED_CHIPS: readonly number[] = [0.15, 0.3, 0.5];
+const NG_CONDITIONS: readonly SandboxNgCondition[] = ['ng', 'not_holding', 'detect_fail'];
+
+function blockKindLabel(kind: SandboxBlockKind): string {
+  if (kind === 'move_pose') return pick('点位移动', 'Move Pose');
+  if (kind === 'branch_ng') return pick('NG 条件分支', 'Branch NG');
+  return t(`sandbox.block.${kind}`);
+}
 
 function svgIcon(name: SvgIconName): SVGSVGElement {
   const svg = document.createElementNS(SVG_NS, 'svg');
@@ -205,9 +234,9 @@ function buildEffectiveConfig(opts: {
     sandboxScene: opts.scene
       ? normalizeSandboxSceneForTemplate(tid, opts.scene)
       : opts.config.sandboxScene,
-    sandboxBlocks: opts.blocks
+    sandboxBlocks: (opts.blocks
       ? opts.blocks.map((b) => ({ ...b }))
-      : opts.config.sandboxBlocks?.map((b) => ({ ...b })),
+      : opts.config.sandboxBlocks?.map((b) => ({ ...b }))) as JobRunConfig['sandboxBlocks'],
   };
 }
 
@@ -233,6 +262,17 @@ function blockSummaryChip(block: SandboxBlock, config: JobRunConfig): string {
       if (block.target === 'ng_bin') return 'NG Bin';
       if (block.target === 'tray') return 'Tray';
       return 'Primary';
+    }
+    case 'move_pose': {
+      const pose = block.pose?.trim() || 'scan';
+      const spd = clampFirstRunMoveSpeed(block.speed_scale, 0.3).toFixed(2);
+      return `${pose} · ${spd}×`;
+    }
+    case 'branch_ng': {
+      const cond = block.condition ?? 'ng';
+      const ngPose = block.ng_pose?.trim() || 'bin_ng';
+      const okPose = block.ok_pose?.trim() || 'primary';
+      return `${cond} → ${ngPose}/${okPose}`;
     }
   }
 }
@@ -395,8 +435,8 @@ function buildBlockParams(
   opts: SandboxWorkbenchOptions,
   caps: ReturnType<typeof getTemplateSandboxCapabilities>
 ): HTMLElement | null {
-  const updateBlock = (patch: Partial<SandboxBlock>) => {
-    const next = opts.blocks.map((b, i) => (i === index ? { ...b, ...patch } : { ...b }));
+  const updateBlock = (patch: Record<string, unknown>) => {
+    const next = opts.blocks.map((b, i) => (i === index ? ({ ...b, ...patch } as SandboxBlock) : { ...b }));
     opts.onBlocksChange(next);
   };
 
@@ -648,6 +688,183 @@ function buildBlockParams(
         ),
       ]);
     }
+
+    case 'move_pose': {
+      const currentPose = block.pose?.trim() || 'scan';
+      const currentSpeed = clampFirstRunMoveSpeed(block.speed_scale, 0.3);
+      const poseInput = el('input', {
+        type: 'text',
+        class: 'wf-label-input mono',
+        'data-testid': `block-${index}-pose-input`,
+        placeholder: 'scan',
+        'aria-label': pick('目标点位名称', 'Target Pose Name'),
+      }) as HTMLInputElement;
+      poseInput.value = currentPose;
+      poseInput.disabled = opts.disabled;
+      poseInput.addEventListener('click', (e) => e.stopPropagation());
+      poseInput.addEventListener('change', () => {
+        const val = poseInput.value.trim();
+        if (val) updateBlock({ pose: val });
+      });
+
+      const rows: HTMLElement[] = [
+        el('div', { class: 'wf-param-row' }, [
+          el('span', { class: 'wf-param-label' }, [pick('目标点位', 'Pose')]),
+          el('div', { class: 'wf-chip-group' }, [
+            ...MOVE_POSE_QUICK_POSES.map((p) =>
+              makeChipButton(
+                p,
+                currentPose === p,
+                opts.disabled,
+                `block-${index}-pose-${p}`,
+                () => updateBlock({ pose: p }),
+                'mono'
+              )
+            ),
+            poseInput,
+          ]),
+        ]),
+        el('div', { class: 'wf-param-row' }, [
+          el('span', { class: 'wf-param-label' }, [pick('速度比例', 'Speed')]),
+          el(
+            'div',
+            { class: 'wf-chip-group' },
+            MOVE_SPEED_CHIPS.map((s) =>
+              makeChipButton(
+                `${s.toFixed(2)}×`,
+                Math.abs(currentSpeed - s) < 0.025,
+                opts.disabled,
+                `block-${index}-speed-${s.toFixed(2)}`,
+                () => updateBlock({ speed_scale: s }),
+                'mono'
+              )
+            )
+          ),
+        ]),
+      ];
+
+      if (expanded) {
+        const range = el('input', {
+          type: 'range',
+          class: 'wf-range',
+          min: '0.1',
+          max: '0.5',
+          step: '0.05',
+          value: currentSpeed.toFixed(2),
+          'data-testid': `block-${index}-speed-slider`,
+          'aria-label': pick('速度比例', 'Speed Scale'),
+        }) as HTMLInputElement;
+        range.disabled = opts.disabled;
+        const readout = el('span', { class: 'wf-range-val mono' }, [`${currentSpeed.toFixed(2)}×`]);
+        range.addEventListener('click', (e) => e.stopPropagation());
+        range.addEventListener('input', () => {
+          readout.textContent = `${Number(range.value).toFixed(2)}×`;
+        });
+        range.addEventListener('change', () => {
+          updateBlock({ speed_scale: clampFirstRunMoveSpeed(Number(range.value), 0.3) });
+        });
+        rows.push(el('div', { class: 'wf-range-row' }, [range, readout]));
+      }
+
+      return el('div', { class: 'wf-block-params' }, rows);
+    }
+
+    case 'branch_ng': {
+      const condition: SandboxNgCondition = block.condition ?? 'ng';
+      const ngPose = block.ng_pose?.trim() || 'bin_ng';
+      const okPose = block.ok_pose?.trim() || 'primary';
+      const currentSpeed = clampFirstRunMoveSpeed(block.speed_scale, 0.3);
+
+      const condLabel = (c: SandboxNgCondition): string => {
+        if (c === 'not_holding') return pick('未夹持', 'Not Holding');
+        if (c === 'detect_fail') return pick('未检出', 'Detect Fail');
+        return pick('NG 不良', 'NG Part');
+      };
+
+      const ngInput = el('input', {
+        type: 'text',
+        class: 'wf-label-input mono',
+        'data-testid': `block-${index}-ng-pose-input`,
+        placeholder: 'bin_ng',
+        'aria-label': pick('NG 跳转点位', 'NG Pose'),
+      }) as HTMLInputElement;
+      ngInput.value = ngPose;
+      ngInput.disabled = opts.disabled;
+      ngInput.addEventListener('click', (e) => e.stopPropagation());
+      ngInput.addEventListener('change', () => {
+        const val = ngInput.value.trim();
+        updateBlock({ ng_pose: val || 'bin_ng' });
+      });
+
+      const okInput = el('input', {
+        type: 'text',
+        class: 'wf-label-input mono',
+        'data-testid': `block-${index}-ok-pose-input`,
+        placeholder: 'primary',
+        'aria-label': pick('OK 跳转点位', 'OK Pose'),
+      }) as HTMLInputElement;
+      okInput.value = okPose;
+      okInput.disabled = opts.disabled;
+      okInput.addEventListener('click', (e) => e.stopPropagation());
+      okInput.addEventListener('change', () => {
+        const val = okInput.value.trim();
+        updateBlock({ ok_pose: val || 'primary' });
+      });
+
+      return el('div', { class: 'wf-block-params' }, [
+        el('div', { class: 'wf-param-row' }, [
+          el('span', { class: 'wf-param-label' }, [pick('触发条件', 'Condition')]),
+          el(
+            'div',
+            { class: 'wf-chip-group' },
+            NG_CONDITIONS.map((c) =>
+              makeChipButton(
+                condLabel(c),
+                condition === c,
+                opts.disabled,
+                `block-${index}-condition-${c}`,
+                () => updateBlock({ condition: c })
+              )
+            )
+          ),
+        ]),
+        el('div', { class: 'wf-param-row' }, [
+          el('span', { class: 'wf-param-label' }, [pick('NG 点位', 'NG Pose')]),
+          el('div', { class: 'wf-chip-group' }, [
+            makeChipButton('bin_ng', ngPose === 'bin_ng', opts.disabled, `block-${index}-ng-pose-bin_ng`, () =>
+              updateBlock({ ng_pose: 'bin_ng' }), 'mono'),
+            ngInput,
+          ]),
+        ]),
+        el('div', { class: 'wf-param-row' }, [
+          el('span', { class: 'wf-param-label' }, [pick('OK 点位', 'OK Pose')]),
+          el('div', { class: 'wf-chip-group' }, [
+            makeChipButton('primary', okPose === 'primary', opts.disabled, `block-${index}-ok-pose-primary`, () =>
+              updateBlock({ ok_pose: 'primary' }), 'mono'),
+            makeChipButton('tray', okPose === 'tray', opts.disabled, `block-${index}-ok-pose-tray`, () =>
+              updateBlock({ ok_pose: 'tray' }), 'mono'),
+            okInput,
+          ]),
+        ]),
+        el('div', { class: 'wf-param-row' }, [
+          el('span', { class: 'wf-param-label' }, [pick('速度比例', 'Speed')]),
+          el(
+            'div',
+            { class: 'wf-chip-group' },
+            MOVE_SPEED_CHIPS.map((s) =>
+              makeChipButton(
+                `${s.toFixed(2)}×`,
+                Math.abs(currentSpeed - s) < 0.025,
+                opts.disabled,
+                `block-${index}-branch-speed-${s.toFixed(2)}`,
+                () => updateBlock({ speed_scale: s }),
+                'mono'
+              )
+            )
+          ),
+        ]),
+      ]);
+    }
   }
 }
 
@@ -743,7 +960,7 @@ function buildBlocksTab(
         'aria-expanded': String(isExpanded),
       }, [
         el('span', { class: 'wf-step-num mono' }, [String(index + 1).padStart(2, '0')]),
-        el('span', { class: 'wf-block-kind' }, [t(`sandbox.block.${block.kind}`)]),
+        el('span', { class: 'wf-block-kind' }, [blockKindLabel(block.kind)]),
         el('span', { class: 'wf-block-summary mono' }, [blockSummaryChip(block, opts.config)]),
       ]);
 
@@ -782,7 +999,7 @@ function buildBlocksTab(
           type: 'button',
           class: 'wf-add-btn',
           'data-testid': `sandbox-add-${kind}`,
-        }, [svgIcon('add'), el('span', {}, [t(`sandbox.block.${kind}`)])]);
+        }, [svgIcon('add'), el('span', {}, [blockKindLabel(kind)])]);
         btn.disabled = opts.disabled || blocks.length >= MAX_BLOCKS;
         btn.addEventListener('click', () => {
           if (opts.disabled || blocks.length >= MAX_BLOCKS) return;
@@ -1304,8 +1521,83 @@ export function buildSandboxWorkbench(opts: SandboxWorkbenchOptions): HTMLElemen
     ]);
   }
 
+  const buildProjectControl = (): HTMLElement | null => {
+    const ps = opts.projectStore;
+    if (!ps) return null;
+
+    const selectEl = el('select', {
+      class: 'wf-label-input mono',
+      'data-testid': 'sandbox-project-select',
+      'aria-label': pick('工作区项目', 'Workspace Project'),
+    }) as HTMLSelectElement;
+    selectEl.disabled = opts.disabled;
+
+    if (ps.projects.length === 0) {
+      const emptyOpt = el('option', { value: '' }, [pick('默认临时工程', 'Unsaved Workspace')]) as HTMLOptionElement;
+      selectEl.appendChild(emptyOpt);
+    } else {
+      for (const proj of ps.projects) {
+        const opt = el('option', { value: proj.id }, [`${proj.name} (${proj.sceneId})`]) as HTMLOptionElement;
+        if (proj.id === ps.activeProjectId) opt.selected = true;
+        selectEl.appendChild(opt);
+      }
+      if (ps.activeProjectId) {
+        selectEl.value = ps.activeProjectId;
+      }
+    }
+    selectEl.addEventListener('change', () => {
+      if (opts.disabled || !selectEl.value) return;
+      ps.onSelectProject(selectEl.value);
+    });
+
+    const newBtn = el('button', {
+      type: 'button',
+      class: 'sandbox-tool-btn',
+      'data-testid': 'sandbox-project-new-btn',
+      title: pick('新建工程', 'New Project'),
+    }, [svgIcon('add'), el('span', {}, [pick('新建', 'New')])]);
+    newBtn.disabled = opts.disabled;
+    newBtn.addEventListener('click', () => {
+      if (opts.disabled) return;
+      ps.onNewProject();
+    });
+
+    const delBtn = el('button', {
+      type: 'button',
+      class: 'wf-act-btn is-danger',
+      'data-testid': 'sandbox-project-del-btn',
+      'aria-label': pick('删除当前工程', 'Delete Project'),
+      title: pick('删除当前工程', 'Delete Project'),
+    }, [svgIcon('delete')]);
+    delBtn.disabled = opts.disabled || !ps.activeProjectId;
+    delBtn.addEventListener('click', () => {
+      if (opts.disabled || !ps.activeProjectId) return;
+      ps.onDeleteProject(ps.activeProjectId);
+    });
+
+    const storageLabel = ps.storageBackend === 'memory' ? 'MEM' : 'IDB';
+    const badgeEl = el('span', {
+      class: 'sandbox-bridge-session mono',
+      'data-testid': 'sandbox-project-storage-badge',
+      title:
+        ps.storageBackend === 'memory'
+          ? pick('内存持久化回退模式', 'In-memory fallback storage')
+          : pick('IndexedDB 自动持久化', 'IndexedDB auto-saved'),
+    }, [storageLabel]);
+
+    return el('div', { class: 'wf-param-row', 'data-testid': 'sandbox-project-bar' }, [
+      el('span', { class: 'wf-param-label' }, [pick('工程', 'Project')]),
+      selectEl,
+      newBtn,
+      delBtn,
+      badgeEl,
+    ]);
+  };
+
+  const projectBar = buildProjectControl();
   const header = el('div', { class: 'sandbox-header' }, [
     buildBridgeControl(opts),
+    ...(projectBar ? [projectBar] : []),
     ...(assetChip ? [assetChip] : []),
     el('div', { class: 'sandbox-tabs', role: 'tablist' }, [tabBlocksBtn, tabCellBtn]),
     el('div', { class: 'sandbox-toolbar' }, toolbarBtns),

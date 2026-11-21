@@ -12,8 +12,7 @@ import type {
   GuardStatus,
   JobRunConfig,
   KeepoutBoxSpec,
-  SandboxBlock,
-  SandboxBlockKind,
+  SandboxBlock as BaseSandboxBlock,
   SandboxSceneSpec,
   SandboxTemplateId,
   SimSnapshot,
@@ -51,6 +50,7 @@ import {
   MAX_PACK_TOTAL_VERTICES,
   MAX_TOTAL_PACK_BYTES,
   PackValidationError,
+  clampFirstRunMoveSpeed,
   computeFramedPackDigest,
   computeSha256HexWithFallback,
   computeSandboxDynamicTrajectory,
@@ -61,6 +61,7 @@ import {
   isSandboxTemplateId,
   normalizeSandboxSceneForTemplate,
   patchSceneWorldXmlAndKeepouts,
+  resolveSandboxPoseName,
   rewriteMjcfXmlAssetPaths,
   validateFullSha256Hex,
   validateMjcfXml,
@@ -68,6 +69,8 @@ import {
   validateSafePackRelativePath,
   validateSandboxPack,
   type MjcfAssetReference,
+  type SandboxBlock,
+  type SandboxBlockKind,
   type SandboxPackFileInput,
   type ValidatedMjcfXmlInfo,
   type ValidatedSandboxPackResult,
@@ -4691,11 +4694,141 @@ export class PhysicsEngineWorker {
     let cupBid = cupObjPre ? cupObjPre.bid : -1;
     let coffeeMidQ: number[] | null = null;
     let workpiecePicked = false;
+    let lastDetectFailed = false;
 
-    const hasNgPlaceBlock = blocks.some((b) => b.kind === 'place' && b.target === 'ng_bin');
-    const hasPrimaryPlaceBlock = blocks.some(
-      (b) => b.kind === 'place' && (b.target === 'primary' || b.target === 'tray' || !b.target)
+    const hasNgPlaceBlock = blocks.some(
+      (b) => (b.kind === 'place' && b.target === 'ng_bin') || b.kind === 'branch_ng'
     );
+    const hasPrimaryPlaceBlock = blocks.some(
+      (b) => (b.kind === 'place' && (b.target === 'primary' || b.target === 'tray' || !b.target)) || b.kind === 'branch_ng'
+    );
+
+    const performMoveToNamedPose = async (
+      rawPose: string,
+      speedScaleVal?: number
+    ): Promise<string> => {
+      const poseName = resolveSandboxPoseName(rawPose, 'scan');
+      const clampedSpeed = clampFirstRunMoveSpeed(speedScaleVal, config.speedScale ?? 0.3);
+      const moveCfg: JobRunConfig = { ...config, speedScale: clampedSpeed };
+      const taught = config.taughtPoses?.[poseName] ?? config.taughtPoses?.[rawPose];
+      const dof = this.idx?.dof ?? 6;
+      if (
+        Array.isArray(taught) &&
+        taught.length >= dof - 1 &&
+        taught.every((v) => typeof v === 'number' && Number.isFinite(v))
+      ) {
+        await this.executeMoveJoints(taught, clampedSpeed, onProgress, fastForward);
+      } else if (poseName === 'home') {
+        const homeQ =
+          this.idx?.robot === 'so-arm101'
+            ? [0, 0, 0, 0, 0, 0]
+            : [0, 0, 0, 0, 0, 1.5708, 0];
+        await this.executeMoveJoints(homeQ, clampedSpeed, onProgress, fastForward);
+        currentXY = [0.22, 0.0];
+      } else if (poseName === 'scan') {
+        if (templateId === 'template_so101_pick') {
+          await this.executeMoveJoints(
+            [0.25, -1.05, 0.75, 1.62, Math.PI / 2, 0.5],
+            clampedSpeed,
+            onProgress,
+            fastForward
+          );
+        } else {
+          const moveRpy =
+            templateId === 'template_coffee'
+              ? ([0, 0.16, 0.35] as [number, number, number])
+              : topRpy;
+          await this.executeCartesianMove(
+            [nominalPickXY[0], nominalPickXY[1], Math.max(lastViaZ, 0.14)],
+            moveCfg,
+            onProgress,
+            fastForward,
+            moveRpy
+          );
+        }
+        currentXY = [...nominalPickXY];
+      } else if (poseName === 'pick_target') {
+        const moveRpy =
+          templateId === 'template_coffee'
+            ? ([0, 0.16, 0.35] as [number, number, number])
+            : topRpy;
+        await this.executeCartesianMove(
+          [nominalPickXY[0], nominalPickXY[1], Math.max(lastViaZ, 0.09)],
+          moveCfg,
+          onProgress,
+          fastForward,
+          moveRpy
+        );
+        currentXY = [...nominalPickXY];
+      } else if (poseName === 'bin_ng') {
+        const ngDest: [number, number] = [0.16, 0.14];
+        const moveRpy =
+          templateId === 'template_coffee'
+            ? ([0, 0.25, 1.1] as [number, number, number])
+            : topRpy;
+        if (templateId === 'template_so101_pick' && this.idx) {
+          const panQ = this.positions.slice(0, this.idx.dof);
+          panQ[0] = -0.68;
+          panQ[this.idx.dof - 1] = -0.17;
+          await this.executeMoveJoints(panQ, clampedSpeed, onProgress, fastForward);
+        } else {
+          await this.executeCartesianMove(
+            [ngDest[0], ngDest[1], Math.max(lastViaZ, 0.09)],
+            moveCfg,
+            onProgress,
+            fastForward,
+            moveRpy
+          );
+        }
+        currentXY = ngDest;
+      } else if (poseName === 'primary' || poseName === 'tray') {
+        const okDest: [number, number] =
+          templateId === 'template_pcb'
+            ? [0.26, 0.14]
+            : templateId === 'template_coffee'
+              ? [0.255, -0.14]
+              : templateId === 'template_so101_pick'
+                ? [0.22, 0.08]
+                : [0.25, 0.0];
+        const moveRpy =
+          templateId === 'template_coffee'
+            ? ([0, 0.16, 0.35] as [number, number, number])
+            : topRpy;
+        if (templateId === 'template_so101_pick' && this.idx) {
+          const panQ = this.positions.slice(0, this.idx.dof);
+          panQ[0] = -0.415;
+          panQ[this.idx.dof - 1] = -0.17;
+          await this.executeMoveJoints(panQ, clampedSpeed, onProgress, fastForward);
+        } else {
+          await this.executeCartesianMove(
+            [okDest[0], okDest[1], Math.max(lastViaZ, 0.09)],
+            moveCfg,
+            onProgress,
+            fastForward,
+            moveRpy
+          );
+        }
+        currentXY = okDest;
+      } else {
+        const hoverDest: [number, number] = [0.22, 0.0];
+        const moveRpy =
+          templateId === 'template_coffee'
+            ? ([0, 0.16, 0.35] as [number, number, number])
+            : topRpy;
+        await this.executeCartesianMove(
+          [hoverDest[0], hoverDest[1], Math.max(lastViaZ, 0.11)],
+          moveCfg,
+          onProgress,
+          fastForward,
+          moveRpy
+        );
+        currentXY = hoverDest;
+      }
+      result.stagesCompleted[`move_pose_${poseName}`] = true;
+      this.io[`pose_${poseName}`] = 1;
+      this.stepIo();
+      return poseName;
+    };
 
     try {
       for (let idx = 0; idx < blocks.length; idx++) {
@@ -4756,8 +4889,12 @@ export class PhysicsEngineWorker {
             }
 
             const visionMode = block.vision ?? 'fixed';
+            const hasDownstreamDetectFailBranch = blocks
+              .slice(idx + 1)
+              .some((b) => b.kind === 'branch_ng' && b.condition === 'detect_fail');
             if (visionMode === 'fixed') {
               detectedPickXY = [...nominalPickXY];
+              lastDetectFailed = false;
               this.io.recamera_scan = false;
               this.io.servo_tracking = false;
             } else {
@@ -4811,6 +4948,10 @@ export class PhysicsEngineWorker {
                 });
                 this.io.servo_tracking = false;
                 result.stagesCompleted.vision_localized = false;
+                if (hasDownstreamDetectFailBranch) {
+                  lastDetectFailed = true;
+                  continue;
+                }
                 result.code = 'NOT_HOLDING';
                 result.message = `Target outside camera FOV (${camDet.reason ?? 'OUT_OF_FOV'}): not detected in ${visionMode} vision mode.`;
                 result.failureVisual = makePoseOffsetMiss({
@@ -4835,6 +4976,7 @@ export class PhysicsEngineWorker {
                 return this.finalizeResult(result, startSimTime, startTimeMs, programId);
               }
 
+              lastDetectFailed = false;
               this.io.vision_detected = true;
               delete this.io.target_out_of_fov;
               detectedPickXY =
@@ -4926,6 +5068,9 @@ export class PhysicsEngineWorker {
             }
 
             // 2. Blind vs actual XY offset tolerance check
+            const hasDownstreamNotHoldingBranch = blocks
+              .slice(idx + 1)
+              .some((b) => b.kind === 'branch_ng' && b.condition === 'not_holding');
             const offsetErr = Math.hypot(
               detectedPickXY[0] - actualXY[0],
               detectedPickXY[1] - actualXY[1]
@@ -4969,6 +5114,11 @@ export class PhysicsEngineWorker {
                 await this.executeGripperAction(0.0, 0.4, onProgress, fastForward);
                 await this.executeCartesianMove([detectedPickXY[0], detectedPickXY[1], 0.08], config, onProgress, fastForward);
               }
+              if (hasDownstreamNotHoldingBranch) {
+                workpiecePicked = false;
+                currentXY = [detectedPickXY[0], detectedPickXY[1]];
+                continue;
+              }
               result.code = 'NOT_HOLDING';
               result.message = `Pick pose missed jittered workpiece by ${Math.round(offsetErr * 1000)}mm (vision localization required).`;
               result.failureVisual = makePoseOffsetMiss({
@@ -5002,6 +5152,11 @@ export class PhysicsEngineWorker {
               delete this.io.detected_x;
               delete this.io.detected_y;
               if (!this.attachedObject) {
+                if (hasDownstreamNotHoldingBranch) {
+                  workpiecePicked = false;
+                  currentXY = [pickX, pickY];
+                  continue;
+                }
                 result.code = 'NOT_HOLDING';
                 result.message = 'Vacuum failed to engage PCB.';
                 result.failedBlockId = block.id;
@@ -5029,6 +5184,11 @@ export class PhysicsEngineWorker {
               delete this.io.detected_y;
 
               if (!this.graspedByContacts().has('cup')) {
+                if (hasDownstreamNotHoldingBranch) {
+                  workpiecePicked = false;
+                  currentXY = [pickX, pickY];
+                  continue;
+                }
                 result.code = 'NOT_HOLDING';
                 result.message = 'Gripper closed but contacts did not grasp cup.';
                 result.failedBlockId = block.id;
@@ -5042,6 +5202,11 @@ export class PhysicsEngineWorker {
               const cupZ = cupBid >= 0 ? this.data.xpos[cupBid * 3 + 2] : 0;
               const tcpZ = this.data.site_xpos[this.tcpSiteId * 3 + 2];
               if (cupZ < tcpZ - 0.03 || !this.graspedByContacts().has('cup')) {
+                if (hasDownstreamNotHoldingBranch) {
+                  workpiecePicked = false;
+                  currentXY = [pickX, pickY];
+                  continue;
+                }
                 result.code = 'NOT_HOLDING';
                 result.message = `Cup slipped from gripper during lift (cupZ=${cupZ.toFixed(3)}, tcpZ=${tcpZ.toFixed(3)}).`;
                 result.failedBlockId = block.id;
@@ -5097,6 +5262,11 @@ export class PhysicsEngineWorker {
               await this.simulateDwell(0.15, fastForward);
 
               if (!this.graspedByContacts().has('cube') || this.attachedObject !== null) {
+                if (hasDownstreamNotHoldingBranch) {
+                  workpiecePicked = false;
+                  currentXY = [pickX, pickY];
+                  continue;
+                }
                 result.code = 'NOT_HOLDING';
                 result.message = 'Contacts did not grasp cube.';
                 result.failureVisual = makeToolMismatch({
@@ -5113,6 +5283,11 @@ export class PhysicsEngineWorker {
               await this.simulateDwell(0.05, fastForward);
               const cubeZ = cubeObj && this.data ? this.data.xpos[cubeObj.bid * 3 + 2] : 0;
               if (!this.graspedByContacts().has('cube') || cubeZ <= 0.045) {
+                if (hasDownstreamNotHoldingBranch) {
+                  workpiecePicked = false;
+                  currentXY = [pickX, pickY];
+                  continue;
+                }
                 result.code = 'NOT_HOLDING';
                 result.message = `Cube slipped during lift (cubeZ=${cubeZ.toFixed(3)}).`;
                 result.failureVisual = makeToolMismatch({
@@ -5574,39 +5749,78 @@ export class PhysicsEngineWorker {
                 currentXY = [0.22, 0.01];
               }
             }
-          } else if (block.kind === 'place') {
-            const target = block.target ?? 'primary';
+          } else if (block.kind === 'place' || block.kind === 'branch_ng') {
             const partIsNg = Boolean(this.isNgSampled || this.io.board_ng);
+            const currentlyHolding =
+              templateId === 'template_pcb'
+                ? Boolean(this.attachedObject)
+                : templateId === 'template_coffee'
+                  ? this.graspedByContacts().has('cup')
+                  : templateId === 'template_so101_pick'
+                    ? this.graspedByContacts().has('cube')
+                    : Boolean(workpiecePicked);
 
-            // Conditional routing when both primary and ng_bin place blocks exist
-            if (alreadyPlaced) {
-              continue;
-            }
-            if (target !== 'ng_bin' && partIsNg && (hasNgPlaceBlock || (!hasExplicitBlocks && config.ngSorting))) {
-              // When dual place blocks exist (or legacy ngSorting), skip primary and route to ng_bin
-              if (hasNgPlaceBlock) continue;
-            }
-            if (target === 'ng_bin' && !partIsNg && hasPrimaryPlaceBlock) {
-              // Dual place blocks: good part goes to primary, skip ng_bin
-              continue;
-            }
+            let useNgBin = false;
+            let activeMoveCfg = config;
+            let branchPoseChosen: string | null = null;
+            let branchIsNg = false;
 
-            if (
-              !workpiecePicked &&
-              (templateId === 'template_pcb' ||
-                templateId === 'template_coffee' ||
-                templateId === 'template_so101_pick')
-            ) {
-              result.code = 'NOT_HOLDING';
-              result.message = 'Cannot place workpiece: no workpiece was picked (missing pick block).';
-              result.failedBlockId = block.id;
-              result.failedBlockIndex = idx;
-              return this.finalizeResult(result, startSimTime, startTimeMs, programId);
-            }
+            if (block.kind === 'place') {
+              const target = block.target ?? 'primary';
+              if (alreadyPlaced) {
+                continue;
+              }
+              if (target !== 'ng_bin' && partIsNg && (hasNgPlaceBlock || (!hasExplicitBlocks && config.ngSorting))) {
+                if (hasNgPlaceBlock) continue;
+              }
+              if (target === 'ng_bin' && !partIsNg && hasPrimaryPlaceBlock) {
+                continue;
+              }
+              if (
+                !workpiecePicked &&
+                (templateId === 'template_pcb' ||
+                  templateId === 'template_coffee' ||
+                  templateId === 'template_so101_pick')
+              ) {
+                result.code = 'NOT_HOLDING';
+                result.message = 'Cannot place workpiece: no workpiece was picked (missing pick block).';
+                result.failedBlockId = block.id;
+                result.failedBlockIndex = idx;
+                return this.finalizeResult(result, startSimTime, startTimeMs, programId);
+              }
+              useNgBin =
+                target === 'ng_bin' ||
+                (!hasExplicitBlocks && Boolean(config.ngSorting) && partIsNg);
+            } else if (block.kind === 'branch_ng') {
+              const condition = block.condition ?? 'ng';
+              const ngPose = resolveSandboxPoseName(block.ng_pose ?? 'bin_ng', 'bin_ng');
+              const okPose = resolveSandboxPoseName(block.ok_pose ?? 'primary', 'primary');
+              const blkSpeed = clampFirstRunMoveSpeed(block.speed_scale, config.speedScale ?? 0.3);
+              activeMoveCfg = { ...config, speedScale: blkSpeed };
+              branchIsNg =
+                condition === 'not_holding'
+                  ? !currentlyHolding
+                  : condition === 'detect_fail'
+                    ? lastDetectFailed
+                    : partIsNg;
+              branchPoseChosen = branchIsNg ? ngPose : okPose;
+              result.stagesCompleted[branchIsNg ? 'branch_ng_taken' : 'branch_ok_taken'] = true;
+              result.stagesCompleted[`branch_${branchIsNg ? 'ng' : 'ok'}_${branchPoseChosen}`] = true;
+              this.io.branch_ng_taken = branchIsNg ? 1 : 0;
+              this.stepIo();
 
-            const useNgBin =
-              target === 'ng_bin' ||
-              (!hasExplicitBlocks && Boolean(config.ngSorting) && partIsNg);
+              if (!currentlyHolding || alreadyPlaced) {
+                await performMoveToNamedPose(branchPoseChosen, blkSpeed);
+                if (branchIsNg) {
+                  this.io.routed_ng_quarantine = 1;
+                  this.stepIo();
+                  result.stagesCompleted.ng_bin = true;
+                  result.stagesCompleted.quarantined = true;
+                }
+                continue;
+              }
+              useNgBin = branchIsNg || branchPoseChosen === 'bin_ng';
+            }
 
             const destXY: [number, number] = useNgBin
               ? [0.16, 0.14]
@@ -5631,7 +5845,7 @@ export class PhysicsEngineWorker {
               await this.executeDividerCrossingWithLag(
                 currentXY,
                 lowViaZ,
-                config,
+                activeMoveCfg,
                 moveRpy,
                 destXY,
                 onProgress,
@@ -5659,7 +5873,7 @@ export class PhysicsEngineWorker {
                 layout.shuttleCorridorY,
                 Math.max(lastViaZ, 0.09),
                 shuttleRpy,
-                config,
+                activeMoveCfg,
                 onProgress,
                 fastForward
               );
@@ -5673,14 +5887,14 @@ export class PhysicsEngineWorker {
             const placeViaZ = Math.max(lastViaZ, 0.08);
             if (templateId === 'template_pcb') {
               if (useNgBin && currentXY[1] < 0.06 && currentXY[0] > 0.21) {
-                await this.executeCartesianMove([0.26, 0.08, placeViaZ], config, onProgress, fastForward, topRpy);
+                await this.executeCartesianMove([0.26, 0.08, placeViaZ], activeMoveCfg, onProgress, fastForward, topRpy);
               }
-              await this.executeCartesianMove([destXY[0], destXY[1], placeViaZ], config, onProgress, fastForward, topRpy);
-              await this.executeCartesianMove([destXY[0], destXY[1], 0.03], config, onProgress, fastForward, topRpy);
+              await this.executeCartesianMove([destXY[0], destXY[1], placeViaZ], activeMoveCfg, onProgress, fastForward, topRpy);
+              await this.executeCartesianMove([destXY[0], destXY[1], 0.03], activeMoveCfg, onProgress, fastForward, topRpy);
               this.io.vacuum = false;
               if (useNgBin) this.io.routed_ng_quarantine = 1;
               this.stepIo();
-              await this.executeCartesianMove([destXY[0], destXY[1], placeViaZ], config, onProgress, fastForward, topRpy);
+              await this.executeCartesianMove([destXY[0], destXY[1], placeViaZ], activeMoveCfg, onProgress, fastForward, topRpy);
 
               const pcbObj = this.objects.find((o) => o.name === 'pcb');
               if (pcbObj && this.data) {
@@ -5706,13 +5920,13 @@ export class PhysicsEngineWorker {
                   const wp1Rpy: [number, number, number] = [0, 0.16, 0.75];
                   const wp0Rpy: [number, number, number] = [0, 0.16, 0.55];
                   const corridorY = layout.shuttleCorridorY?.[0] ?? 0.02;
-                  await this.executeCartesianMove([wp1[0], wp1[1], returnZ], config, onProgress, fastForward, wp1Rpy);
-                  await this.executeCartesianMove([0.205, corridorY, returnZ], config, onProgress, fastForward, wp0Rpy);
+                  await this.executeCartesianMove([wp1[0], wp1[1], returnZ], activeMoveCfg, onProgress, fastForward, wp1Rpy);
+                  await this.executeCartesianMove([0.205, corridorY, returnZ], activeMoveCfg, onProgress, fastForward, wp0Rpy);
                 } else if (scene.dividerHeightMm > 0 || scene.aoiColumnEnabled) {
                   await this.executeDividerCrossingWithLag(
                     currentXY,
                     0.045,
-                    config,
+                    activeMoveCfg,
                     midRpy,
                     destXY,
                     onProgress,
@@ -5729,14 +5943,14 @@ export class PhysicsEngineWorker {
               }
               if (!useNgBin && currentXY[1] < wallY && currentXY[1] > -0.12) {
                 const hoverY = wallTopM > 0 ? Math.min(wallY - 0.02, -0.04) : -0.04;
-                await this.executeCartesianMove([0.25, hoverY, 0.118], config, onProgress, fastForward, midRpy);
+                await this.executeCartesianMove([0.25, hoverY, 0.118], activeMoveCfg, onProgress, fastForward, midRpy);
               }
-              await this.executeCartesianMove([destXY[0], destXY[1], Math.max(placeViaZ, 0.105)], config, onProgress, fastForward, destRpy);
-              await this.executeCartesianMove([destXY[0], destXY[1], destZ], config, onProgress, fastForward, destRpy);
+              await this.executeCartesianMove([destXY[0], destXY[1], Math.max(placeViaZ, 0.105)], activeMoveCfg, onProgress, fastForward, destRpy);
+              await this.executeCartesianMove([destXY[0], destXY[1], destZ], activeMoveCfg, onProgress, fastForward, destRpy);
               await this.executeGripperAction(0.85, 0.25, onProgress, fastForward);
               if (useNgBin) this.io.routed_ng_quarantine = 1;
               this.stepIo();
-              await this.executeCartesianMove([destXY[0], destXY[1], 0.105], config, onProgress, fastForward, midRpy);
+              await this.executeCartesianMove([destXY[0], destXY[1], 0.105], activeMoveCfg, onProgress, fastForward, midRpy);
 
               if (cupBid >= 0 && this.data) {
                 const cx = this.data.xpos[cupBid * 3];
@@ -5759,11 +5973,11 @@ export class PhysicsEngineWorker {
                 this.stepIo();
               }
               if (useNgBin) {
-                await this.executeCartesianMove([0.16, 0.14, 0.09], config, onProgress, fastForward, topRpy);
-                await this.executeCartesianMove([0.16, 0.14, 0.03], config, onProgress, fastForward, topRpy);
+                await this.executeCartesianMove([0.16, 0.14, 0.09], activeMoveCfg, onProgress, fastForward, topRpy);
+                await this.executeCartesianMove([0.16, 0.14, 0.03], activeMoveCfg, onProgress, fastForward, topRpy);
                 this.io.routed_ng_quarantine = 1;
                 this.stepIo();
-                await this.executeCartesianMove([0.16, 0.14, 0.09], config, onProgress, fastForward, topRpy);
+                await this.executeCartesianMove([0.16, 0.14, 0.09], activeMoveCfg, onProgress, fastForward, topRpy);
               }
               result.stagesCompleted.fastened = true;
             } else {
@@ -5772,25 +5986,25 @@ export class PhysicsEngineWorker {
               const panQ = this.positions.slice(0, this.idx.dof);
               panQ[0] = useNgBin ? -0.68 : -0.415;
               panQ[this.idx.dof - 1] = -0.17;
-              await this.executeMoveJoints(panQ, config.speedScale, onProgress, fastForward);
+              await this.executeMoveJoints(panQ, activeMoveCfg.speedScale, onProgress, fastForward);
               try {
-                await this.executeCartesianMove([destXY[0], destXY[1], 0.045], config, onProgress, fastForward);
+                await this.executeCartesianMove([destXY[0], destXY[1], 0.045], activeMoveCfg, onProgress, fastForward);
               } catch (_) {
                 const lowerQ = this.positions.slice(0, this.idx.dof);
                 lowerQ[1] += 0.05;
                 lowerQ[this.idx.dof - 1] = -0.17;
-                await this.executeMoveJoints(lowerQ, config.speedScale, onProgress, fastForward);
+                await this.executeMoveJoints(lowerQ, activeMoveCfg.speedScale, onProgress, fastForward);
               }
               await this.executeGripperAction(0.75, 0.35, onProgress, fastForward);
               if (useNgBin) this.io.routed_ng_quarantine = 1;
               this.stepIo();
               await this.simulateDwell(0.25, fastForward);
               try {
-                await this.executeCartesianMove([destXY[0], destXY[1], 0.09], config, onProgress, fastForward);
+                await this.executeCartesianMove([destXY[0], destXY[1], 0.09], activeMoveCfg, onProgress, fastForward);
               } catch (_) {
                 const liftQ = this.positions.slice(0, this.idx.dof);
                 liftQ[1] -= 0.05;
-                await this.executeMoveJoints(liftQ, config.speedScale, onProgress, fastForward);
+                await this.executeMoveJoints(liftQ, activeMoveCfg.speedScale, onProgress, fastForward);
               }
               await this.simulateDwell(0.2, fastForward);
 
@@ -5848,6 +6062,8 @@ export class PhysicsEngineWorker {
             } else if (templateId === 'template_pcb') {
               result.stagesCompleted.pass_bin = true;
             }
+          } else if (block.kind === 'move_pose') {
+            await performMoveToNamedPose(block.pose, block.speed_scale);
           }
         } catch (blockErr: any) {
           result.failedBlockId = block.id;
@@ -6445,7 +6661,9 @@ export class PhysicsEngineWorker {
       const dMax = customDivider ? (customDivider.max_m ?? customDivider.max) : null;
       const effWallTopM = customDivider && dMax ? dMax[2] : scene.dividerHeightMm / 1000;
       const dyn = computeDynamicClearance(
-        blocks.find((b) => b.kind === 'via')?.viaZ ?? config.viaPointZ ?? 0.11,
+        blocks.find((b): b is BaseSandboxBlock => b.kind === 'via')?.viaZ ??
+          config.viaPointZ ??
+          0.11,
         config.speedScale ?? 0.3,
         config.linearSpeedMps ?? 0.05,
         effWallTopM
