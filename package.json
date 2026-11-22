@@ -8,7 +8,8 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:fast": "vitest run --exclude tests/physics_levels.test.ts"
   },
   "dependencies": {
     "fflate": "^0.8.2",
