@@ -1833,10 +1833,12 @@ export class PhysicsEngineWorker {
   private resolveToolPresetForCompose(
     cleanToolId: string,
     toolXml?: string | null,
-    packPreset?: string | null
+    packPreset?: string | null,
+    hasPackEntry = false
   ): string | undefined {
     if (toolXml) return undefined;
     if (packPreset) return packPreset;
+    if (hasPackEntry) return undefined;
     if (cleanToolId === 'default' || cleanToolId === 'suction' || cleanToolId === 'screwdriver') {
       return cleanToolId;
     }
@@ -1863,7 +1865,7 @@ export class PhysicsEngineWorker {
           ...(tm!.id ? {} : { id: params.cleanToolId }),
           tcp_offset: tcpOffset,
         }
-      : tm ?? undefined;
+      : undefined;
 
     const composeRes = this.armdCore!.composeMjcfSync({
       base_xml: params.baseXml,
@@ -1948,7 +1950,8 @@ export class PhysicsEngineWorker {
     const toolPreset = this.resolveToolPresetForCompose(
       cleanToolId,
       toolXml,
-      activePack?.tool_preset
+      activePack?.tool_preset,
+      Boolean(activePack)
     );
 
     if (cleanToolId === 'default') {
@@ -2169,6 +2172,15 @@ export class PhysicsEngineWorker {
         const rawM = b[`${boundKey}_m`];
         if (raw !== undefined) assertVec3(raw, name, boundKey);
         if (rawM !== undefined) assertVec3(rawM, name, `${boundKey}_m`);
+      }
+      const min = b.min_m ?? b.min;
+      const max = b.max_m ?? b.max;
+      if (min === undefined || max === undefined) {
+        throw new Error(`Keep-out box '${name}' must specify 3-element min and max bounds.`);
+      }
+      for (const boundKey of ['min', 'max'] as const) {
+        const raw = b[boundKey];
+        const rawM = b[`${boundKey}_m`];
         if (raw !== undefined && rawM !== undefined) {
           for (let ax = 0; ax < 3; ax++) {
             if (raw[ax] !== rawM[ax]) {
@@ -2176,11 +2188,6 @@ export class PhysicsEngineWorker {
             }
           }
         }
-      }
-      const min = b.min_m ?? b.min;
-      const max = b.max_m ?? b.max;
-      if (min === undefined || max === undefined) {
-        throw new Error(`Keep-out box '${name}' must specify 3-element min and max bounds.`);
       }
       for (let ax = 0; ax < 3; ax++) {
         const lo = min[ax];
@@ -3144,13 +3151,13 @@ export class PhysicsEngineWorker {
 
   public async setConfig(config: JobRunConfig): Promise<void> {
     const nextTemplateId = this.resolveActiveTemplateId(this.currentBundle, config);
-    const customKeepouts = config.customKeepoutBoxes ?? [];
     if (config.toolId && config.toolId !== this.activeToolId && this.currentBundle?.base_xml) {
       validatePackId(config.toolId, 'tool_id');
     }
     if (config.customKeepoutBoxes !== undefined) {
-      this.validateKeepoutBoxesPure(customKeepouts);
+      this.validateKeepoutBoxesPure(config.customKeepoutBoxes);
     }
+    const customKeepouts = config.customKeepoutBoxes ?? [];
     const normScene = nextTemplateId
       ? normalizeSandboxSceneForTemplate(
           nextTemplateId,

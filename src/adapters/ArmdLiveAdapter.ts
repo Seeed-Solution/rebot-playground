@@ -1670,7 +1670,7 @@ export class ArmdLiveAdapter implements SimAdapter {
 
   private async activateRemoteSimSandbox(
     bundle: BundleFile,
-    seed: number | undefined,
+    body: Record<string, unknown>,
     actSeq: number,
     queueGen: number,
     gen: number
@@ -1692,12 +1692,6 @@ export class ArmdLiveAdapter implements SimAdapter {
     this.latestSnapshot = null;
     this.latestSnapshotBundleGen = -1;
 
-    const body: Record<string, unknown> = {
-      mode: 'sim',
-      scene: bundle.scene_id,
-      tool: bundle.tool_id,
-      ...(typeof seed === 'number' && Number.isFinite(seed) ? { seed } : {}),
-    };
     const url = this.toFetchUrl(this.resolveApiUrl('api/v1/sandbox/activate'));
     const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     if (ctl) {
@@ -1800,7 +1794,13 @@ export class ArmdLiveAdapter implements SimAdapter {
       return;
     }
 
-    const runQueuedActivate = () => this.activateRemoteSimSandbox(bundle, seed, actSeq, queueGen, gen);
+    const body: Record<string, unknown> = {
+      mode: 'sim',
+      scene: bundle.scene_id,
+      tool: bundle.tool_id,
+      ...(typeof seed === 'number' && Number.isFinite(seed) ? { seed } : {}),
+    };
+    const runQueuedActivate = () => this.activateRemoteSimSandbox(bundle, body, actSeq, queueGen, gen);
     if (queueGen === this.remoteActivationGen) {
       this.pendingRemoteActivationCount += 1;
     }
@@ -1900,14 +1900,14 @@ export class ArmdLiveAdapter implements SimAdapter {
     guard: DispatchGuard,
     phase = 'operation'
   ): { code: 'CANCELLED' | 'ENDPOINT_CHANGED' | 'PLAN_STALE'; message: string } | null {
+    if (guard.endpointGen !== undefined && guard.endpointGen !== this.endpointGeneration) {
+      return { code: 'ENDPOINT_CHANGED', message: `Endpoint changed during ${phase}.` };
+    }
     if (guard.signal?.aborted) {
       return {
         code: 'CANCELLED',
         message: guard.abortMessage ?? `Execution aborted by user during ${phase}.`,
       };
-    }
-    if (guard.endpointGen !== undefined && guard.endpointGen !== this.endpointGeneration) {
-      return { code: 'ENDPOINT_CHANGED', message: `Endpoint changed during ${phase}.` };
     }
     if (guard.bundleGen !== undefined && guard.bundleGen !== this.bundleGeneration) {
       return { code: 'PLAN_STALE', message: `Loaded bundle changed during ${phase}.` };
@@ -3004,12 +3004,12 @@ export class ArmdLiveAdapter implements SimAdapter {
     runCfg: JobRunConfig | null;
     guard: DispatchGuard;
     stagesCompleted: Record<string, boolean>;
-  }): Promise<Record<string, any>> {
-    const { sceneOrProg, speedScale, runCfg, guard, stagesCompleted } = params;
+    setFinalIo: (io: Record<string, any>) => void;
+  }): Promise<void> {
+    const { sceneOrProg, speedScale, runCfg, guard, stagesCompleted, setFinalIo } = params;
     const epGen = guard.endpointGen!;
     const bundleGen = guard.bundleGen!;
     const myRunId = guard.runOwnerId!;
-    let finalIo: Record<string, any> = {};
 
     const movePose = (name: string) =>
       this.sendCommand('/api/v1/action/move_to_pose', { name, speed_scale: speedScale }, epGen, bundleGen, myRunId);
@@ -3054,7 +3054,7 @@ export class ArmdLiveAdapter implements SimAdapter {
       await closeAndRequireHolding('cup_regrasp');
       await placePose('pickup_counter');
       stagesCompleted.cup_served = true;
-      return finalIo;
+      return;
     }
 
     if (sceneOrProg.includes('so101')) {
@@ -3070,7 +3070,7 @@ export class ArmdLiveAdapter implements SimAdapter {
       stagesCompleted.cube_placed = true;
       stagesCompleted.cube_sorted = true;
       await movePose('ready');
-      return finalIo;
+      return;
     }
 
     if (sceneOrProg.includes('screwdriver')) {
@@ -3089,7 +3089,7 @@ export class ArmdLiveAdapter implements SimAdapter {
       stagesCompleted.screw2_fastened = true;
       stagesCompleted.fastened = true;
       await movePose('ready');
-      return finalIo;
+      return;
     }
 
     if (
@@ -3128,7 +3128,7 @@ export class ArmdLiveAdapter implements SimAdapter {
       await placePose('fixture_place');
       await this.setIo('vacuum', false, epGen, bundleGen, myRunId);
       stagesCompleted.pcb_placed = true;
-      return finalIo;
+      return;
     }
 
     await movePose('fixture_approach');
@@ -3142,7 +3142,7 @@ export class ArmdLiveAdapter implements SimAdapter {
     const snap = await this.getSnapshot(epGen, bundleGen, myRunId);
     this.assertDispatchGuard(guard, 'runCycle');
     if (snap?.io) {
-      finalIo = { ...snap.io };
+      setFinalIo({ ...snap.io });
     }
     if (typeof snap?.io?.fixture_test_pass !== 'boolean') {
       const err: any = new Error(
@@ -3171,7 +3171,6 @@ export class ArmdLiveAdapter implements SimAdapter {
       await this.setIo('vacuum', false, epGen, bundleGen, myRunId);
       stagesCompleted.pass_bin = true;
     }
-    return finalIo;
   }
 
   public async runCycle(onProgress?: (snapshot: SimSnapshot) => void): Promise<EpisodeRunResult> {
@@ -3239,12 +3238,15 @@ export class ArmdLiveAdapter implements SimAdapter {
         ''
       ).toLowerCase();
 
-      finalIo = await this.executeCycleProgram({
+      await this.executeCycleProgram({
         sceneOrProg,
         speedScale,
         runCfg,
         guard,
         stagesCompleted,
+        setFinalIo: (io) => {
+          finalIo = io;
+        },
       });
 
       const finalSnap = await this.getSnapshot(epGen, bundleGen, myRunId);

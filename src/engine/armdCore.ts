@@ -208,7 +208,8 @@ export class ArmdCoreWasm {
 
   public static async loadFromUrl(url: string): Promise<ArmdCoreWasm> {
     const globalAny = globalThis as any;
-    let fetchErr: unknown = null;
+    let hasFetchError = false;
+    let fetchErr: unknown;
     if (typeof fetch === 'function') {
       try {
         const res = await fetch(url);
@@ -217,6 +218,7 @@ export class ArmdCoreWasm {
         }
         return ArmdCoreWasm.loadFromBytes(await res.arrayBuffer());
       } catch (err) {
+        hasFetchError = true;
         fetchErr = err;
       }
     }
@@ -225,7 +227,7 @@ export class ArmdCoreWasm {
       const cleanPath = url.startsWith('file://') ? new URL(url).pathname : url;
       return ArmdCoreWasm.loadFromBytes(fs.readFileSync(cleanPath));
     }
-    if (fetchErr) throw fetchErr;
+    if (hasFetchError) throw fetchErr;
     throw new Error(`Neither fetch nor fs is available to load ${url}`);
   }
 

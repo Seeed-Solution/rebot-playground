@@ -44,13 +44,15 @@ export interface ImmutableRobotToolBaseline {
   };
 }
 
-const SO10X_BASE_CHECK_POINTS_END_M: ReadonlyArray<[number, number, number]> = [
-  [0.0, 0.0, 0.0],
-  [-0.1, -0.045, -0.035],
-  [-0.1, -0.045, 0.035],
-  [-0.1, 0.045, -0.035],
-  [-0.1, 0.045, 0.035],
-];
+function makeSo10xBaseCheckPoints(): Array<[number, number, number]> {
+  return [
+    [0.0, 0.0, 0.0],
+    [-0.1, -0.045, -0.035],
+    [-0.1, -0.045, 0.035],
+    [-0.1, 0.045, -0.035],
+    [-0.1, 0.045, 0.035],
+  ];
+}
 
 export const ROBOT_BASE_CHECK_POINTS_END_M: Readonly<Record<string, ReadonlyArray<[number, number, number]>>> = {
   b601dm: [
@@ -73,37 +75,41 @@ export const ROBOT_BASE_CHECK_POINTS_END_M: Readonly<Record<string, ReadonlyArra
     [0.0, 0.09, -0.035],
     [0.0, 0.09, 0.035],
   ],
-  so101: SO10X_BASE_CHECK_POINTS_END_M,
-  so100: SO10X_BASE_CHECK_POINTS_END_M,
+  so101: makeSo10xBaseCheckPoints(),
+  so100: makeSo10xBaseCheckPoints(),
 };
 
-const SO10X_TOOL_BASELINE: ImmutableRobotToolBaseline = {
-  gripper_limits: [-0.174533, 1.745329],
-  base_check_points_end_m: SO10X_BASE_CHECK_POINTS_END_M,
-  gripper_policy: {
-    closed_rad: 0.0,
-    open_rad: 1.5,
-    holding_gap_rad: 0.08,
-    holding_load_fraction: 0.18,
-    holding_mode: 'load_and_gap',
-    holding_torque_nm: 0.0,
-    contact_torque_nm: null,
-    settle_ms: 300,
-    squeeze_rad: 0.05,
-    max_close_torque_nm: null,
-    max_lead_rad: null,
-    stream_contact_speed_rad_s: null,
-    stock_jaw_opening_nominal: [
-      [0.0, 0.0],
-      [1.5, 0.065],
-    ],
-  },
-  grasp: {
-    max_grasp_width_m: 0.065,
-    grasp_height_m: 0.015,
-    stock_edge_to_low_m: null,
-  },
-};
+function makeSo10xToolBaseline(
+  baseCheckPoints: ReadonlyArray<[number, number, number]>
+): ImmutableRobotToolBaseline {
+  return {
+    gripper_limits: [-0.174533, 1.745329],
+    base_check_points_end_m: baseCheckPoints,
+    gripper_policy: {
+      closed_rad: 0.0,
+      open_rad: 1.5,
+      holding_gap_rad: 0.08,
+      holding_load_fraction: 0.18,
+      holding_mode: 'load_and_gap',
+      holding_torque_nm: 0.0,
+      contact_torque_nm: null,
+      settle_ms: 300,
+      squeeze_rad: 0.05,
+      max_close_torque_nm: null,
+      max_lead_rad: null,
+      stream_contact_speed_rad_s: null,
+      stock_jaw_opening_nominal: [
+        [0.0, 0.0],
+        [1.5, 0.065],
+      ],
+    },
+    grasp: {
+      max_grasp_width_m: 0.065,
+      grasp_height_m: 0.015,
+      stock_edge_to_low_m: null,
+    },
+  };
+}
 
 /**
  * Immutable per-robot baseline policy and grasp defaults used for canonical hashing.
@@ -134,8 +140,8 @@ export const IMMUTABLE_ROBOT_TOOL_BASELINES: Readonly<Record<string, ImmutableRo
       stock_edge_to_low_m: 0.0023,
     },
   },
-  so101: SO10X_TOOL_BASELINE,
-  so100: SO10X_TOOL_BASELINE,
+  so101: makeSo10xToolBaseline(ROBOT_BASE_CHECK_POINTS_END_M.so101),
+  so100: makeSo10xToolBaseline(ROBOT_BASE_CHECK_POINTS_END_M.so100),
 };
 
 export function getImmutableRobotToolBaseline(robotId: unknown): ImmutableRobotToolBaseline | null {
