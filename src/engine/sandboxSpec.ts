@@ -1502,6 +1502,28 @@ export function validateSandboxPatch(
   return { ok: true, patch: out };
 }
 
+function validateOptionalBlockSpeedScale(
+  rawSpeed: unknown,
+  idx: number
+): { ok: true; value: number | undefined } | { ok: false; code: 'INVALID_PATCH'; error: string } {
+  if (rawSpeed === undefined) return { ok: true, value: undefined };
+  if (typeof rawSpeed !== 'number' || !Number.isFinite(rawSpeed) || rawSpeed <= 0 || rawSpeed > 1.0) {
+    return failInvalid(`blocks[${idx}].speed_scale must be a finite number in (0, 1.0].`);
+  }
+  return { ok: true, value: clampFirstRunMoveSpeed(rawSpeed) };
+}
+
+function validatePoseField(
+  rawPose: unknown,
+  idx: number,
+  field: string
+): { ok: true; value: string } | { ok: false; code: 'INVALID_PATCH'; error: string } {
+  if (typeof rawPose !== 'string' || !SAFE_ID_RE.test(rawPose.trim())) {
+    return failInvalid(`blocks[${idx}].${field} must match /^[A-Za-z0-9_-]{1,64}$/.`);
+  }
+  return { ok: true, value: rawPose.trim() };
+}
+
 /** Validate and normalize an untrusted array of modular sandbox blocks without mutating inputs. */
 export function validateSandboxBlocks(
   rawBlocks: unknown,
@@ -1549,25 +1571,16 @@ export function validateSandboxBlocks(
     }
 
     if (rawBlock.kind === 'move_pose') {
-      if (typeof rawBlock.pose !== 'string' || !SAFE_ID_RE.test(rawBlock.pose.trim())) {
-        return failInvalid(`blocks[${i}].pose must match /^[A-Za-z0-9_-]{1,64}$/.`);
-      }
+      const poseRes = validatePoseField(rawBlock.pose, i, 'pose');
+      if (!poseRes.ok) return poseRes;
+      const speedRes = validateOptionalBlockSpeedScale(rawBlock.speed_scale, i);
+      if (!speedRes.ok) return speedRes;
       const moveBlock: SandboxMovePoseBlock = {
         id: rawBlock.id,
         kind: 'move_pose',
-        pose: rawBlock.pose.trim(),
+        pose: poseRes.value,
+        ...(speedRes.value !== undefined ? { speed_scale: speedRes.value } : {}),
       };
-      if (rawBlock.speed_scale !== undefined) {
-        if (
-          typeof rawBlock.speed_scale !== 'number' ||
-          !Number.isFinite(rawBlock.speed_scale) ||
-          rawBlock.speed_scale <= 0 ||
-          rawBlock.speed_scale > 1.0
-        ) {
-          return failInvalid(`blocks[${i}].speed_scale must be a finite number in (0, 1.0].`);
-        }
-        moveBlock.speed_scale = clampFirstRunMoveSpeed(rawBlock.speed_scale);
-      }
       clonedBlocks.push(moveBlock);
       continue;
     }
@@ -1587,27 +1600,19 @@ export function validateSandboxBlocks(
         branchBlock.condition = rawBlock.condition as SandboxNgCondition;
       }
       if (rawBlock.ng_pose !== undefined) {
-        if (typeof rawBlock.ng_pose !== 'string' || !SAFE_ID_RE.test(rawBlock.ng_pose.trim())) {
-          return failInvalid(`blocks[${i}].ng_pose must match /^[A-Za-z0-9_-]{1,64}$/.`);
-        }
-        branchBlock.ng_pose = rawBlock.ng_pose.trim();
+        const ngRes = validatePoseField(rawBlock.ng_pose, i, 'ng_pose');
+        if (!ngRes.ok) return ngRes;
+        branchBlock.ng_pose = ngRes.value;
       }
       if (rawBlock.ok_pose !== undefined) {
-        if (typeof rawBlock.ok_pose !== 'string' || !SAFE_ID_RE.test(rawBlock.ok_pose.trim())) {
-          return failInvalid(`blocks[${i}].ok_pose must match /^[A-Za-z0-9_-]{1,64}$/.`);
-        }
-        branchBlock.ok_pose = rawBlock.ok_pose.trim();
+        const okRes = validatePoseField(rawBlock.ok_pose, i, 'ok_pose');
+        if (!okRes.ok) return okRes;
+        branchBlock.ok_pose = okRes.value;
       }
-      if (rawBlock.speed_scale !== undefined) {
-        if (
-          typeof rawBlock.speed_scale !== 'number' ||
-          !Number.isFinite(rawBlock.speed_scale) ||
-          rawBlock.speed_scale <= 0 ||
-          rawBlock.speed_scale > 1.0
-        ) {
-          return failInvalid(`blocks[${i}].speed_scale must be a finite number in (0, 1.0].`);
-        }
-        branchBlock.speed_scale = clampFirstRunMoveSpeed(rawBlock.speed_scale);
+      const speedRes = validateOptionalBlockSpeedScale(rawBlock.speed_scale, i);
+      if (!speedRes.ok) return speedRes;
+      if (speedRes.value !== undefined) {
+        branchBlock.speed_scale = speedRes.value;
       }
       clonedBlocks.push(branchBlock);
       continue;
@@ -2544,8 +2549,7 @@ export function validateBinaryStl(bytes: Uint8Array, pathLabel = 'mesh.stl'): Va
   };
 }
 
-/** Validate an ASCII STL buffer (`solid -> facet normal -> outer loop -> 3x vertex -> endloop -> endfacet -> endsolid`). */
-export function validateAsciiStl(bytes: Uint8Array, pathLabel = 'mesh.stl'): ValidatedMeshInfo {
+function decodeUtf8MeshText(bytes: Uint8Array, pathLabel: string, formatLabel: string): string {
   if (bytes.byteLength > MAX_SINGLE_MESH_BYTES) {
     throw new PackValidationError(
       'MESH_BUDGET_EXCEEDED',
@@ -2553,14 +2557,18 @@ export function validateAsciiStl(bytes: Uint8Array, pathLabel = 'mesh.stl'): Val
     );
   }
   if (bytes.includes(0)) {
-    throw new PackValidationError('INVALID_MESH', `${pathLabel}: ASCII STL contains NUL byte.`);
+    throw new PackValidationError('INVALID_MESH', `${pathLabel}: ${formatLabel} contains NUL byte.`);
   }
-  let text: string;
   try {
-    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   } catch {
-    throw new PackValidationError('INVALID_MESH', `${pathLabel}: ASCII STL is not valid UTF-8.`);
+    throw new PackValidationError('INVALID_MESH', `${pathLabel}: ${formatLabel} is not valid UTF-8.`);
   }
+}
+
+/** Validate an ASCII STL buffer (`solid -> facet normal -> outer loop -> 3x vertex -> endloop -> endfacet -> endsolid`). */
+export function validateAsciiStl(bytes: Uint8Array, pathLabel = 'mesh.stl'): ValidatedMeshInfo {
+  const text = decodeUtf8MeshText(bytes, pathLabel, 'ASCII STL');
 
   const lines = text.split(/\r?\n/);
   type State = 'EXPECT_SOLID' | 'IN_SOLID' | 'IN_FACET' | 'IN_LOOP' | 'AFTER_LOOP' | 'ENDED';
@@ -2625,9 +2633,6 @@ export function validateAsciiStl(bytes: Uint8Array, pathLabel = 'mesh.stl'): Val
           parseStrictFiniteFloat(m[2], `${pathLabel}:${lineIdx + 1} vertex`);
           parseStrictFiniteFloat(m[3], `${pathLabel}:${lineIdx + 1} vertex`);
           loopVerts += 1;
-          if (loopVerts * 3 > MAX_PACK_TOTAL_VERTICES * 3) {
-            throw new PackValidationError('VERTEX_BUDGET_EXCEEDED', `${pathLabel}: vertex budget exceeded.`);
-          }
         } else {
           if (!/^endloop$/i.test(line)) {
             throw new PackValidationError(
@@ -2684,21 +2689,7 @@ const ALLOWED_OBJ_DIRECTIVES = new Set(['v', 'vt', 'vn', 'f', 'o', 'g', 's', 'us
 
 /** Validate a Wavefront OBJ buffer (allowed directives, reject `mtllib`, finite coords, in-bounds non-zero indices). */
 export function validateObj(bytes: Uint8Array, pathLabel = 'mesh.obj'): ValidatedMeshInfo {
-  if (bytes.byteLength > MAX_SINGLE_MESH_BYTES) {
-    throw new PackValidationError(
-      'MESH_BUDGET_EXCEEDED',
-      `${pathLabel} size (${bytes.byteLength} bytes) exceeds 4 MiB limit (${MAX_SINGLE_MESH_BYTES}).`
-    );
-  }
-  if (bytes.includes(0)) {
-    throw new PackValidationError('INVALID_MESH', `${pathLabel}: OBJ contains NUL byte.`);
-  }
-  let text: string;
-  try {
-    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-  } catch {
-    throw new PackValidationError('INVALID_MESH', `${pathLabel}: OBJ is not valid UTF-8.`);
-  }
+  const text = decodeUtf8MeshText(bytes, pathLabel, 'OBJ');
 
   const lines = text.split(/\r?\n/);
   let vCount = 0;
@@ -3023,26 +3014,20 @@ export async function validateSandboxPack(params: {
 
   const checkClosure = params.requireRefClosure !== false;
   if (checkClosure) {
-    for (const { xmlPath, ref } of subXmlRefs) {
-      const inPack = fileMap.has(ref.resolvedPath);
-      const inAllowed = Boolean(params.allowedExternalRefs?.has(ref.resolvedPath));
-      if (!inPack && !inAllowed) {
+    const assertRefClosed = (ref: MjcfAssetReference, originLabel: string) => {
+      if (!fileMap.has(ref.resolvedPath) && !params.allowedExternalRefs?.has(ref.resolvedPath)) {
         throw new PackValidationError(
           'DANGLING_ASSET_REF',
-          `XML '${xmlPath}' <${ref.tag} ${ref.attr}="${ref.rawPath}"> resolves to '${ref.resolvedPath}', which is missing from the validated pack.`
+          `${originLabel} <${ref.tag} ${ref.attr}="${ref.rawPath}"> resolves to '${ref.resolvedPath}', which is missing from the validated pack.`
         );
       }
+    };
+    for (const { xmlPath, ref } of subXmlRefs) {
+      assertRefClosed(ref, `XML '${xmlPath}'`);
     }
     if (xmlInfo) {
       for (const ref of xmlInfo.assetRefs) {
-        const inPack = fileMap.has(ref.resolvedPath);
-        const inAllowed = Boolean(params.allowedExternalRefs?.has(ref.resolvedPath));
-        if (!inPack && !inAllowed) {
-          throw new PackValidationError(
-            'DANGLING_ASSET_REF',
-            `MJCF <${ref.tag} ${ref.attr}="${ref.rawPath}"> resolves to '${ref.resolvedPath}', which is missing from the validated pack.`
-          );
-        }
+        assertRefClosed(ref, 'MJCF');
       }
     }
   }

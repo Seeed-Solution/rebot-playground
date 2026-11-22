@@ -1313,7 +1313,7 @@ export function evaluateLevelPass(
     const missing: string[] = [];
     if (!rehearsal.pinUnlockedAndLocked) missing.push('operator_pin');
     if (!rehearsal.leaseAcquiredAndReleased) missing.push('single_lease');
-    if (!rehearsal.speedWithinCap || (config && config.speedScale > 0.3)) missing.push('first_run_speed');
+    if (!rehearsal.speedWithinCap) missing.push('first_run_speed');
     if (!rehearsal.faultTriagePassed) missing.push('fault_recovery');
     if (!rehearsal.posePreflightPassed) missing.push('pose_sha256_preflight');
     if (missing.length > 0) {

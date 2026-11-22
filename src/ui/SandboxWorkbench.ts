@@ -689,41 +689,30 @@ function buildBlockParams(
       ]);
     }
 
-    case 'move_pose': {
-      const currentPose = block.pose?.trim() || 'scan';
+    case 'move_pose':
+    case 'branch_ng': {
       const currentSpeed = clampFirstRunMoveSpeed(block.speed_scale, 0.3);
-      const poseInput = el('input', {
-        type: 'text',
-        class: 'wf-label-input mono',
-        'data-testid': `block-${index}-pose-input`,
-        placeholder: 'scan',
-        'aria-label': pick('目标点位名称', 'Target Pose Name'),
-      }) as HTMLInputElement;
-      poseInput.value = currentPose;
-      poseInput.disabled = opts.disabled;
-      poseInput.addEventListener('click', (e) => e.stopPropagation());
-      poseInput.addEventListener('change', () => {
-        const val = poseInput.value.trim();
-        if (val) updateBlock({ pose: val });
-      });
-
-      const rows: HTMLElement[] = [
-        el('div', { class: 'wf-param-row' }, [
-          el('span', { class: 'wf-param-label' }, [pick('目标点位', 'Pose')]),
-          el('div', { class: 'wf-chip-group' }, [
-            ...MOVE_POSE_QUICK_POSES.map((p) =>
-              makeChipButton(
-                p,
-                currentPose === p,
-                opts.disabled,
-                `block-${index}-pose-${p}`,
-                () => updateBlock({ pose: p }),
-                'mono'
-              )
-            ),
-            poseInput,
-          ]),
-        ]),
+      const makePoseInput = (
+        value: string,
+        placeholder: string,
+        testId: string,
+        ariaLabel: string,
+        onCommit: (val: string) => void
+      ): HTMLInputElement => {
+        const input = el('input', {
+          type: 'text',
+          class: 'wf-label-input mono',
+          'data-testid': testId,
+          placeholder,
+          'aria-label': ariaLabel,
+        }) as HTMLInputElement;
+        input.value = value;
+        input.disabled = opts.disabled;
+        input.addEventListener('click', (e) => e.stopPropagation());
+        input.addEventListener('change', () => onCommit(input.value.trim()));
+        return input;
+      };
+      const makeSpeedRow = (testIdPrefix: string): HTMLElement =>
         el('div', { class: 'wf-param-row' }, [
           el('span', { class: 'wf-param-label' }, [pick('速度比例', 'Speed')]),
           el(
@@ -734,46 +723,75 @@ function buildBlockParams(
                 `${s.toFixed(2)}×`,
                 Math.abs(currentSpeed - s) < 0.025,
                 opts.disabled,
-                `block-${index}-speed-${s.toFixed(2)}`,
+                `block-${index}-${testIdPrefix}-${s.toFixed(2)}`,
                 () => updateBlock({ speed_scale: s }),
                 'mono'
               )
             )
           ),
-        ]),
-      ];
+        ]);
 
-      if (expanded) {
-        const range = el('input', {
-          type: 'range',
-          class: 'wf-range',
-          min: '0.1',
-          max: '0.5',
-          step: '0.05',
-          value: currentSpeed.toFixed(2),
-          'data-testid': `block-${index}-speed-slider`,
-          'aria-label': pick('速度比例', 'Speed Scale'),
-        }) as HTMLInputElement;
-        range.disabled = opts.disabled;
-        const readout = el('span', { class: 'wf-range-val mono' }, [`${currentSpeed.toFixed(2)}×`]);
-        range.addEventListener('click', (e) => e.stopPropagation());
-        range.addEventListener('input', () => {
-          readout.textContent = `${Number(range.value).toFixed(2)}×`;
-        });
-        range.addEventListener('change', () => {
-          updateBlock({ speed_scale: clampFirstRunMoveSpeed(Number(range.value), 0.3) });
-        });
-        rows.push(el('div', { class: 'wf-range-row' }, [range, readout]));
+      if (block.kind === 'move_pose') {
+        const currentPose = block.pose?.trim() || 'scan';
+        const poseInput = makePoseInput(
+          currentPose,
+          'scan',
+          `block-${index}-pose-input`,
+          pick('目标点位名称', 'Target Pose Name'),
+          (val) => {
+            if (val) updateBlock({ pose: val });
+          }
+        );
+
+        const rows: HTMLElement[] = [
+          el('div', { class: 'wf-param-row' }, [
+            el('span', { class: 'wf-param-label' }, [pick('目标点位', 'Pose')]),
+            el('div', { class: 'wf-chip-group' }, [
+              ...MOVE_POSE_QUICK_POSES.map((p) =>
+                makeChipButton(
+                  p,
+                  currentPose === p,
+                  opts.disabled,
+                  `block-${index}-pose-${p}`,
+                  () => updateBlock({ pose: p }),
+                  'mono'
+                )
+              ),
+              poseInput,
+            ]),
+          ]),
+          makeSpeedRow('speed'),
+        ];
+
+        if (expanded) {
+          const range = el('input', {
+            type: 'range',
+            class: 'wf-range',
+            min: '0.1',
+            max: '0.5',
+            step: '0.05',
+            value: currentSpeed.toFixed(2),
+            'data-testid': `block-${index}-speed-slider`,
+            'aria-label': pick('速度比例', 'Speed Scale'),
+          }) as HTMLInputElement;
+          range.disabled = opts.disabled;
+          const readout = el('span', { class: 'wf-range-val mono' }, [`${currentSpeed.toFixed(2)}×`]);
+          range.addEventListener('click', (e) => e.stopPropagation());
+          range.addEventListener('input', () => {
+            readout.textContent = `${Number(range.value).toFixed(2)}×`;
+          });
+          range.addEventListener('change', () => {
+            updateBlock({ speed_scale: clampFirstRunMoveSpeed(Number(range.value), 0.3) });
+          });
+          rows.push(el('div', { class: 'wf-range-row' }, [range, readout]));
+        }
+
+        return el('div', { class: 'wf-block-params' }, rows);
       }
 
-      return el('div', { class: 'wf-block-params' }, rows);
-    }
-
-    case 'branch_ng': {
       const condition: SandboxNgCondition = block.condition ?? 'ng';
       const ngPose = block.ng_pose?.trim() || 'bin_ng';
       const okPose = block.ok_pose?.trim() || 'primary';
-      const currentSpeed = clampFirstRunMoveSpeed(block.speed_scale, 0.3);
 
       const condLabel = (c: SandboxNgCondition): string => {
         if (c === 'not_holding') return pick('未夹持', 'Not Holding');
@@ -781,35 +799,20 @@ function buildBlockParams(
         return pick('NG 不良', 'NG Part');
       };
 
-      const ngInput = el('input', {
-        type: 'text',
-        class: 'wf-label-input mono',
-        'data-testid': `block-${index}-ng-pose-input`,
-        placeholder: 'bin_ng',
-        'aria-label': pick('NG 跳转点位', 'NG Pose'),
-      }) as HTMLInputElement;
-      ngInput.value = ngPose;
-      ngInput.disabled = opts.disabled;
-      ngInput.addEventListener('click', (e) => e.stopPropagation());
-      ngInput.addEventListener('change', () => {
-        const val = ngInput.value.trim();
-        updateBlock({ ng_pose: val || 'bin_ng' });
-      });
-
-      const okInput = el('input', {
-        type: 'text',
-        class: 'wf-label-input mono',
-        'data-testid': `block-${index}-ok-pose-input`,
-        placeholder: 'primary',
-        'aria-label': pick('OK 跳转点位', 'OK Pose'),
-      }) as HTMLInputElement;
-      okInput.value = okPose;
-      okInput.disabled = opts.disabled;
-      okInput.addEventListener('click', (e) => e.stopPropagation());
-      okInput.addEventListener('change', () => {
-        const val = okInput.value.trim();
-        updateBlock({ ok_pose: val || 'primary' });
-      });
+      const ngInput = makePoseInput(
+        ngPose,
+        'bin_ng',
+        `block-${index}-ng-pose-input`,
+        pick('NG 跳转点位', 'NG Pose'),
+        (val) => updateBlock({ ng_pose: val || 'bin_ng' })
+      );
+      const okInput = makePoseInput(
+        okPose,
+        'primary',
+        `block-${index}-ok-pose-input`,
+        pick('OK 跳转点位', 'OK Pose'),
+        (val) => updateBlock({ ok_pose: val || 'primary' })
+      );
 
       return el('div', { class: 'wf-block-params' }, [
         el('div', { class: 'wf-param-row' }, [
@@ -846,23 +849,7 @@ function buildBlockParams(
             okInput,
           ]),
         ]),
-        el('div', { class: 'wf-param-row' }, [
-          el('span', { class: 'wf-param-label' }, [pick('速度比例', 'Speed')]),
-          el(
-            'div',
-            { class: 'wf-chip-group' },
-            MOVE_SPEED_CHIPS.map((s) =>
-              makeChipButton(
-                `${s.toFixed(2)}×`,
-                Math.abs(currentSpeed - s) < 0.025,
-                opts.disabled,
-                `block-${index}-branch-speed-${s.toFixed(2)}`,
-                () => updateBlock({ speed_scale: s }),
-                'mono'
-              )
-            )
-          ),
-        ]),
+        makeSpeedRow('branch-speed'),
       ]);
     }
   }

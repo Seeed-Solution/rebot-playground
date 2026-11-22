@@ -567,19 +567,20 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
     return norm.ok ? norm.url : armdUrl;
   };
 
-  const resetEndpointState = () => {
+  const resetEndpointState = (preserveBindings = false) => {
     visionSeq++;
     testingVision = false;
     busyPoseName = null;
     probe = null;
+    actionError = null;
+    leasePreemptHolder = null;
+    if (preserveBindings) return;
     probedUrl = null;
     visionTestResult = null;
     safetyAck = false;
     syncDone = false;
     syncedUrl = null;
     syncedRevision = null;
-    actionError = null;
-    leasePreemptHolder = null;
     poseBindings.clear();
     poseVerificationError = null;
     poseVerificationBlocked = false;
@@ -734,6 +735,29 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
     }
   };
 
+  const formatWizardCliCommands = (sceneId: string) => {
+    const norm = normalizeArmdHttpUrl(armdUrl);
+    const fullEndpoint = norm.ok ? norm.url.replace(/\/+$/, '') : 'http://192.168.42.1:8765';
+    const base = buildCliDeployCommands(sceneId, norm.ok ? norm.hostname : '192.168.42.1');
+    const quotedEndpoint = /[^A-Za-z0-9._:/-]/.test(fullEndpoint)
+      ? `'${fullEndpoint.replace(/'/g, "'\\''")}'`
+      : fullEndpoint;
+    return {
+      ...base,
+      applyProfile: `REBOT_HOST=${quotedEndpoint} rebot-scene apply-profile deploy_profile.json --yes`,
+      runPc: `REBOT_HOST=${quotedEndpoint} python3 main.py`,
+    };
+  };
+
+  const isExportBlocked = (req: ReturnType<typeof currentRequirements>): boolean =>
+    isStaleWorkspace() || runningFirstCycle || poseVerificationBlocked || !areAllWorkflowPosesVerified(req);
+
+  const handleExportZipClick = () => {
+    const reqNow = currentRequirements();
+    if (isExportBlocked(reqNow)) return;
+    opts.onExportZip(getExportPoseBindings(reqNow));
+  };
+
   const isStaleWorkspace = () =>
     opts.workspaceRevision !== undefined &&
     opts.getCurrentWorkspaceRevision !== undefined &&
@@ -867,20 +891,6 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
       render();
     });
 
-    const formatWizardCliCommands = (sceneId: string) => {
-      const norm = normalizeArmdHttpUrl(armdUrl);
-      const fullEndpoint = norm.ok ? norm.url.replace(/\/+$/, '') : 'http://192.168.42.1:8765';
-      const base = buildCliDeployCommands(sceneId, norm.ok ? norm.hostname : '192.168.42.1');
-      const quotedEndpoint = /[^A-Za-z0-9._:/-]/.test(fullEndpoint)
-        ? `'${fullEndpoint.replace(/'/g, "'\\''")}'`
-        : fullEndpoint;
-      return {
-        ...base,
-        applyProfile: `REBOT_HOST=${quotedEndpoint} rebot-scene apply-profile deploy_profile.json --yes`,
-        runPc: `REBOT_HOST=${quotedEndpoint} python3 main.py`,
-      };
-    };
-
     const probeBtn = el('button', {
       type: 'button',
       class: 'btn btn-primary btn-sm',
@@ -893,16 +903,7 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
       const isSameEndpoint = Boolean(norm.ok && prevProbedUrl && norm.url === prevProbedUrl);
       const myProbeSeq = ++probeSeq;
       syncSeq++;
-      if (!isSameEndpoint) {
-        resetEndpointState();
-      } else {
-        visionSeq++;
-        testingVision = false;
-        busyPoseName = null;
-        probe = null;
-        actionError = null;
-        leasePreemptHolder = null;
-      }
+      resetEndpointState(isSameEndpoint);
       probing = true;
       render();
       void (async () => {
@@ -972,15 +973,8 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
       class: 'btn btn-sm',
       'data-testid': 'wizard-cli-export-btn',
     }, [t('realArm.exportZipBtn')]);
-    cliExportBtn.disabled =
-      isStaleWorkspace() || runningFirstCycle || poseVerificationBlocked || !areAllWorkflowPosesVerified(req);
-    cliExportBtn.addEventListener('click', () => {
-      const reqNow = currentRequirements();
-      if (isStaleWorkspace() || runningFirstCycle || poseVerificationBlocked || !areAllWorkflowPosesVerified(reqNow)) {
-        return;
-      }
-      opts.onExportZip(getExportPoseBindings(reqNow));
-    });
+    cliExportBtn.disabled = isExportBlocked(req);
+    cliExportBtn.addEventListener('click', handleExportZipClick);
 
     const authState =
       typeof (adapter as any).getAuthState === 'function' ? (adapter as any).getAuthState() : null;
@@ -1265,49 +1259,43 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
             if (isStaleSaveContext()) return;
             if (probe) probe = { ...probe, poses };
 
+            const failPose = (code: string, message: string): never => {
+              const err: any = new Error(message);
+              err.code = code;
+              throw err;
+            };
             const readback = poses.find((p) => p.name === poseName);
             if (!readback) {
-              const err: any = new Error(`Pose '${poseName}' missing from GET /api/v1/poses readback.`);
-              err.code = 'POSE_NOT_FOUND';
-              throw err;
+              failPose('POSE_NOT_FOUND', `Pose '${poseName}' missing from GET /api/v1/poses readback.`);
             }
-            if (readback.stale !== undefined && readback.stale !== null && readback.stale !== false) {
-              const err: any = new Error(`Pose '${poseName}' is marked stale in readback.`);
-              err.code = 'DATA_STALE';
-              throw err;
+            if (readback!.stale !== undefined && readback!.stale !== null && readback!.stale !== false) {
+              failPose('DATA_STALE', `Pose '${poseName}' is marked stale in readback.`);
             }
-            const readbackSha = typeof readback.content_sha256 === 'string' ? readback.content_sha256.trim() : '';
+            const readbackSha = typeof readback!.content_sha256 === 'string' ? readback!.content_sha256.trim() : '';
             if (!ackSha || !SHA256_HEX_RE.test(ackSha)) {
-              const err: any = new Error(`Pose '${poseName}' save ack missing valid content_sha256.`);
-              err.code = 'POSE_HASH_MISSING';
-              throw err;
+              failPose('POSE_HASH_MISSING', `Pose '${poseName}' save ack missing valid content_sha256.`);
             }
             if (!readbackSha || !SHA256_HEX_RE.test(readbackSha)) {
-              const err: any = new Error(`Pose '${poseName}' readback missing valid content_sha256.`);
-              err.code = 'POSE_HASH_MISSING';
-              throw err;
+              failPose('POSE_HASH_MISSING', `Pose '${poseName}' readback missing valid content_sha256.`);
             }
             if (readbackSha !== ackSha) {
-              const err: any = new Error(
+              failPose(
+                'POSE_HASH_MISMATCH',
                 `Pose '${poseName}' content_sha256 mismatch (ack=${ackSha}, readback=${readbackSha}).`
               );
-              err.code = 'POSE_HASH_MISMATCH';
-              throw err;
             }
-            const readbackId = String(readback.pose_id ?? readback.id ?? '').trim();
+            const readbackId = String(readback!.pose_id ?? readback!.id ?? '').trim();
             if (!ackPoseId || !readbackId || readbackId !== ackPoseId) {
-              const err: any = new Error(
+              failPose(
+                'POSE_ID_MISMATCH',
                 `Pose '${poseName}' pose_id mismatch (ack=${ackPoseId || 'missing'}, readback=${readbackId || 'missing'}).`
               );
-              err.code = 'POSE_ID_MISMATCH';
-              throw err;
             }
-            if (!isValidJointNames(readback.joint_names)) {
-              const err: any = new Error(
+            if (!isValidJointNames(readback!.joint_names)) {
+              failPose(
+                'POSE_JOINTS_MISSING',
                 `Pose '${poseName}' GET /api/v1/poses readback missing valid string-array joint_names.`
               );
-              err.code = 'POSE_JOINTS_MISSING';
-              throw err;
             }
 
             poseBindings.set(poseName, {
@@ -1315,7 +1303,7 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
               role: poseName === 'home' ? 'home' : pose.role,
               pose_id: readbackId,
               content_sha256: readbackSha,
-              joint_names: [...readback.joint_names],
+              joint_names: [...readback!.joint_names!],
             });
             poseVerificationBlocked = false;
             poseVerificationError = null;
@@ -1580,15 +1568,8 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
       class: 'btn',
       'data-testid': 'wizard-export-zip-btn',
     }, [t('realArm.exportZipBtn')]);
-    exportBtn.disabled =
-      isStaleWorkspace() || runningFirstCycle || poseVerificationBlocked || !areAllWorkflowPosesVerified(req);
-    exportBtn.addEventListener('click', () => {
-      const reqNow = currentRequirements();
-      if (isStaleWorkspace() || runningFirstCycle || poseVerificationBlocked || !areAllWorkflowPosesVerified(reqNow)) {
-        return;
-      }
-      opts.onExportZip(getExportPoseBindings(reqNow));
-    });
+    exportBtn.disabled = isExportBlocked(req);
+    exportBtn.addEventListener('click', handleExportZipClick);
 
     const blockerHints =
       evalRes.blockers.length > 0
@@ -1604,17 +1585,7 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
           ])
         : null;
 
-    const normCli = normalizeArmdHttpUrl(armdUrl);
-    const fullEndpointCli = normCli.ok ? normCli.url.replace(/\/+$/, '') : 'http://192.168.42.1:8765';
-    const quotedEndpointCli = /[^A-Za-z0-9._:/-]/.test(fullEndpointCli)
-      ? `'${fullEndpointCli.replace(/'/g, "'\\''")}'`
-      : fullEndpointCli;
-    const baseCliCmds = buildCliDeployCommands(req.templateId, normCli.ok ? normCli.hostname : '192.168.42.1');
-    const cliCmds = {
-      ...baseCliCmds,
-      applyProfile: `REBOT_HOST=${quotedEndpointCli} rebot-scene apply-profile deploy_profile.json --yes`,
-      runPc: `REBOT_HOST=${quotedEndpointCli} python3 main.py`,
-    };
+    const cliCmds = formatWizardCliCommands(req.templateId);
 
     const items: Array<HTMLElement | null> = [
       ackRow,

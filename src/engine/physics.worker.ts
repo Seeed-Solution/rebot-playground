@@ -433,17 +433,13 @@ export function parsePreprocessConfig(raw: unknown): VideoEmbeddingPreprocessCon
     throw new PolicyContractError('INVALID_PREPROCESS_CONFIG', `Invalid preprocess scale: ${String(scaleRaw)}.`);
   }
 
-  const temporalRaw =
-    raw.temporal_frames !== undefined && raw.clip_len !== undefined
-      ? raw.temporal_frames === raw.clip_len
-        ? raw.temporal_frames
-        : (() => {
-            throw new PolicyContractError(
-              'INVALID_PREPROCESS_CONFIG',
-              `Conflicting temporal_frames (${String(raw.temporal_frames)}) and clip_len (${String(raw.clip_len)}).`
-            );
-          })()
-      : (raw.temporal_frames ?? raw.clip_len ?? 1);
+  if (raw.temporal_frames !== undefined && raw.clip_len !== undefined && raw.temporal_frames !== raw.clip_len) {
+    throw new PolicyContractError(
+      'INVALID_PREPROCESS_CONFIG',
+      `Conflicting temporal_frames (${String(raw.temporal_frames)}) and clip_len (${String(raw.clip_len)}).`
+    );
+  }
+  const temporalRaw = raw.temporal_frames ?? raw.clip_len ?? 1;
   if (typeof temporalRaw !== 'number' || !Number.isInteger(temporalRaw) || temporalRaw < 1) {
     throw new PolicyContractError(
       'INVALID_PREPROCESS_CONFIG',
@@ -2038,7 +2034,7 @@ export class PhysicsEngineWorker {
         typeof candidatePreprocessRaw === 'string'
           ? new TextEncoder().encode(candidatePreprocessRaw)
           : candidatePreprocessRaw;
-      const actualSha = await this.computeSha256Hex(rawBytes);
+      const actualSha = await computeSha256HexWithFallback(rawBytes);
       if (actualSha !== candidateVideoEmbedding.preprocessConfigSha256) {
         throw new PolicyContractError(
           'ARTIFACT_SHA256_MISMATCH',
@@ -6809,10 +6805,6 @@ export class PhysicsEngineWorker {
     return this.embeddingBuffer.snapshot();
   }
 
-  private async computeSha256Hex(bytes: Uint8Array): Promise<string> {
-    return computeSha256HexWithFallback(bytes);
-  }
-
   public getMountedPacks(): MountedPackRecord[] {
     return Array.from(this.mountedPacks.values()).map((m) => ({
       ...m,
@@ -7207,7 +7199,7 @@ export class PhysicsEngineWorker {
         }
         for (const rel of expectedFiles) {
           const diskBytes = mj.FS.readFile(`${mountDir}/${rel}`) as Uint8Array;
-          const diskSha = await this.computeSha256Hex(diskBytes);
+          const diskSha = await computeSha256HexWithFallback(diskBytes);
           if (diskSha !== validated.fileDigests.get(rel)) {
             throw new PackValidationError(
               'PACK_DIGEST_CONFLICT',
@@ -7550,27 +7542,34 @@ export class PhysicsEngineWorker {
       targetList.push(entry);
     };
 
+    const addRecordEntry = (path: string, defaultKind: 'scene' | 'tool', rec: Record<string, any>) => {
+      const k: 'scene' | 'tool' = rec.kind === 'tool' ? 'tool' : rec.kind === 'scene' ? 'scene' : defaultKind;
+      const b64 =
+        typeof rec.base64 === 'string'
+          ? rec.base64
+          : typeof rec.content_base64 === 'string'
+            ? rec.content_base64
+            : undefined;
+      addEntry({
+        path,
+        kind: k,
+        ...(typeof rec.sha256 === 'string' ? { sha256: rec.sha256 } : {}),
+        ...(rec.bytes instanceof Uint8Array ? { bytes: rec.bytes } : {}),
+        ...(b64 !== undefined ? { base64: b64 } : {}),
+        ...(typeof rec.text === 'string' ? { text: rec.text } : {}),
+        ...(typeof rec.url === 'string' ? { url: rec.url } : {}),
+      });
+    };
+
     const pushNormalized = (rawList: unknown, defaultKind: 'scene' | 'tool') => {
       if (!rawList) return;
       if (Array.isArray(rawList)) {
         for (const item of rawList) {
           if (!item || typeof item !== 'object') continue;
           const p = item.path ?? item.rel_path ?? item.name;
-          if (typeof p !== 'string' || !p) continue;
-          const k: 'scene' | 'tool' = item.kind === 'tool' ? 'tool' : item.kind === 'scene' ? 'scene' : defaultKind;
-          addEntry({
-            path: p,
-            kind: k,
-            ...(typeof item.sha256 === 'string' ? { sha256: item.sha256 } : {}),
-            ...(item.bytes instanceof Uint8Array ? { bytes: item.bytes } : {}),
-            ...(typeof item.base64 === 'string'
-              ? { base64: item.base64 }
-              : typeof item.content_base64 === 'string'
-                ? { base64: item.content_base64 }
-                : {}),
-            ...(typeof item.text === 'string' ? { text: item.text } : {}),
-            ...(typeof item.url === 'string' ? { url: item.url } : {}),
-          });
+          if (typeof p === 'string' && p) {
+            addRecordEntry(p, defaultKind, item as Record<string, any>);
+          }
         }
       } else if (isPlainRecord(rawList)) {
         for (const [p, val] of Object.entries(rawList)) {
@@ -7579,19 +7578,7 @@ export class PhysicsEngineWorker {
           } else if (val instanceof Uint8Array) {
             addEntry({ path: p, kind: defaultKind, bytes: val });
           } else if (isPlainRecord(val)) {
-            addEntry({
-              path: p,
-              kind: val.kind === 'tool' ? 'tool' : val.kind === 'scene' ? 'scene' : defaultKind,
-              ...(typeof val.sha256 === 'string' ? { sha256: val.sha256 } : {}),
-              ...(val.bytes instanceof Uint8Array ? { bytes: val.bytes } : {}),
-              ...(typeof val.base64 === 'string'
-                ? { base64: val.base64 }
-                : typeof val.content_base64 === 'string'
-                  ? { base64: val.content_base64 }
-                  : {}),
-              ...(typeof val.text === 'string' ? { text: val.text } : {}),
-              ...(typeof val.url === 'string' ? { url: val.url } : {}),
-            });
+            addRecordEntry(p, defaultKind, val);
           }
         }
       }
@@ -7673,7 +7660,7 @@ export class PhysicsEngineWorker {
     const bytes = await this.loadArtifactBytes(relPath, fallbackCandidates);
     const exactBytes = new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     if (expectedSha256) {
-      const actualSha = await this.computeSha256Hex(exactBytes);
+      const actualSha = await computeSha256HexWithFallback(exactBytes);
       if (actualSha !== expectedSha256.toLowerCase()) {
         throw new PolicyContractError(
           'ARTIFACT_SHA256_MISMATCH',
@@ -7713,7 +7700,7 @@ export class PhysicsEngineWorker {
       );
     }
 
-    const actualSha = await this.computeSha256Hex(rawBytes);
+    const actualSha = await computeSha256HexWithFallback(rawBytes);
     if (actualSha !== manifest.preprocessConfigSha256) {
       throw new PolicyContractError(
         'ARTIFACT_SHA256_MISMATCH',

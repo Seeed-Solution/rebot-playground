@@ -520,6 +520,21 @@ export function createSandboxStore(options: SandboxStoreOptions = {}): SandboxSt
     return valid;
   };
 
+  const loadFromMemory = (cleanId: string): SandboxProjectRecord | null => {
+    const rawJson = memProjects.get(cleanId);
+    if (!rawJson) return null;
+    try {
+      return migrateAndValidateProjectRecord(JSON.parse(rawJson), customMigrations);
+    } catch {
+      return null;
+    }
+  };
+
+  const getActiveFromMemory = (): string | null => {
+    const id = memMeta.get(ACTIVE_PROJECT_META_KEY);
+    return id && SAFE_PROJECT_ID_RE.test(id) ? id : null;
+  };
+
   return {
     schema: STORE_SCHEMA,
     schemaVersion: SCHEMA_VERSION,
@@ -575,13 +590,7 @@ export function createSandboxStore(options: SandboxStoreOptions = {}): SandboxSt
       if (!cleanId || !SAFE_PROJECT_ID_RE.test(cleanId)) return null;
       const db = await openDb();
       if (!db) {
-        const rawJson = memProjects.get(cleanId);
-        if (!rawJson) return null;
-        try {
-          return migrateAndValidateProjectRecord(JSON.parse(rawJson), customMigrations);
-        } catch {
-          return null;
-        }
+        return loadFromMemory(cleanId);
       }
       try {
         const tx = db.transaction(PROJECTS_STORE_NAME, 'readonly');
@@ -590,13 +599,7 @@ export function createSandboxStore(options: SandboxStoreOptions = {}): SandboxSt
         if (!raw) return null;
         return migrateAndValidateProjectRecord(raw, customMigrations);
       } catch {
-        const rawJson = memProjects.get(cleanId);
-        if (!rawJson) return null;
-        try {
-          return migrateAndValidateProjectRecord(JSON.parse(rawJson), customMigrations);
-        } catch {
-          return null;
-        }
+        return loadFromMemory(cleanId);
       }
     },
 
@@ -661,8 +664,7 @@ export function createSandboxStore(options: SandboxStoreOptions = {}): SandboxSt
     async getActiveProjectId(): Promise<string | null> {
       const db = await openDb();
       if (!db) {
-        const id = memMeta.get(ACTIVE_PROJECT_META_KEY);
-        return id && SAFE_PROJECT_ID_RE.test(id) ? id : null;
+        return getActiveFromMemory();
       }
       try {
         const tx = db.transaction(META_STORE_NAME, 'readonly');
@@ -673,8 +675,7 @@ export function createSandboxStore(options: SandboxStoreOptions = {}): SandboxSt
         }
         return null;
       } catch {
-        const id = memMeta.get(ACTIVE_PROJECT_META_KEY);
-        return id && SAFE_PROJECT_ID_RE.test(id) ? id : null;
+        return getActiveFromMemory();
       }
     },
 

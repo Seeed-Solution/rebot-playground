@@ -1399,16 +1399,14 @@ export function deriveRealArmRequirements(params: {
       }
     } else if ((extBlk.kind as string) === 'move_pose') {
       const poseName = resolveSandboxPoseName(extBlk.pose, 'scan');
+      const poseRoleMap: Record<string, 'ng_bin' | 'tray' | 'scan'> = {
+        bin_ng: 'ng_bin',
+        tray: 'tray',
+        scan: 'scan',
+      };
       pushUniquePose(requiredPoses, {
         name: poseName,
-        role:
-          poseName === 'bin_ng'
-            ? 'ng_bin'
-            : poseName === 'tray'
-              ? 'tray'
-              : poseName === 'scan'
-                ? 'scan'
-                : 'place',
+        role: poseRoleMap[poseName] ?? 'place',
         labelZh: `指定点位 (${poseName})`,
         labelEn: `Target Pose (${poseName})`,
       });

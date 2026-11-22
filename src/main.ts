@@ -154,6 +154,28 @@ function loadProgress(): Set<string> {
   }
 }
 
+function createInitialL7RehearsalState(): {
+  pinPhase: 'locked' | 'unlocked' | 'done';
+  leasePhase: 'free' | 'acquired' | 'done';
+  faultScenario: 'WATCHDOG_TIMEOUT' | 'COLLISION';
+  faultFeedback: string | null;
+  faultDone: boolean;
+  preflightCase: 'valid' | 'mismatch' | 'stale';
+  preflightFeedback: string | null;
+  preflightDone: boolean;
+} {
+  return {
+    pinPhase: 'locked',
+    leasePhase: 'free',
+    faultScenario: 'WATCHDOG_TIMEOUT',
+    faultFeedback: null,
+    faultDone: false,
+    preflightCase: 'valid',
+    preflightFeedback: null,
+    preflightDone: false,
+  };
+}
+
 class App {
   private readonly isArmd = new URLSearchParams(window.location.search).get('mode') === 'armd';
   private readonly explicitUrlTemplate: SandboxTemplateId | null = (() => {
@@ -271,25 +293,7 @@ class App {
   private lastAttemptedBridgeTarget: string | null = null;
   private bridgeStatusUnsub: (() => void) | null = null;
   private workspaceRevision = 0;
-  private l7RehearsalState: {
-    pinPhase: 'locked' | 'unlocked' | 'done';
-    leasePhase: 'free' | 'acquired' | 'done';
-    faultScenario: 'WATCHDOG_TIMEOUT' | 'COLLISION';
-    faultFeedback: string | null;
-    faultDone: boolean;
-    preflightCase: 'valid' | 'mismatch' | 'stale';
-    preflightFeedback: string | null;
-    preflightDone: boolean;
-  } = {
-    pinPhase: 'locked',
-    leasePhase: 'free',
-    faultScenario: 'WATCHDOG_TIMEOUT',
-    faultFeedback: null,
-    faultDone: false,
-    preflightCase: 'valid',
-    preflightFeedback: null,
-    preflightDone: false,
-  };
+  private l7RehearsalState = createInitialL7RehearsalState();
   private mutationToken = 0;
   private applyingAsset = false;
   private wizardRevisionListeners = new Set<() => void>();
@@ -1286,6 +1290,21 @@ class App {
     }
   }
 
+  private async finalizeSandboxProjectSwitch(
+    tid: SandboxTemplateId,
+    syncKeys: Array<keyof JobRunConfig>
+  ): Promise<void> {
+    this.recomputeSandboxKeepouts();
+    this.pushViewportContext();
+    this.pushParamPreview();
+    this.refreshKeepouts();
+    this.updateGhostPreview(SCENE_PREVIEWS[tid]?.sceneId ?? tid);
+    await this.syncConfig(syncKeys, this.config);
+    this.bumpWorkspaceRevision();
+    this.renderDock();
+    this.bridgeHandle?.emitEvent('stateChanged', this.getSandboxStateSnapshot());
+  }
+
   private async restoreSandboxProject(projectId: string): Promise<void> {
     if (this.running || this.loading || this.applyingAsset) return;
     this.cancelPendingSandboxAutoSave();
@@ -1343,35 +1362,24 @@ class App {
       this.activeSandboxProjectId = proj.id;
       await this.sandboxStore.setActiveProjectId(proj.id);
       this.sandboxProjects = await this.sandboxStore.listProjects();
-      this.recomputeSandboxKeepouts();
-      this.pushViewportContext();
-      this.pushParamPreview();
-      this.refreshKeepouts();
-      this.updateGhostPreview(SCENE_PREVIEWS[tid]?.sceneId ?? tid);
-      await this.syncConfig(
-        [
-          'toolId',
-          'robot',
-          'speedScale',
-          'linearSpeedMps',
-          'keepoutActive',
-          'collisionGuard',
-          'sandboxBlocks',
-          'sandboxScene',
-          'sandboxWorkflow',
-          'visionPreset',
-          'visionPipeline',
-          'policyEnabled',
-          'viaPointZ',
-          'pathMode',
-          'dwellS',
-          'ngSorting',
-        ],
-        this.config
-      );
-      this.bumpWorkspaceRevision();
-      this.renderDock();
-      this.bridgeHandle?.emitEvent('stateChanged', this.getSandboxStateSnapshot());
+      await this.finalizeSandboxProjectSwitch(tid, [
+        'toolId',
+        'robot',
+        'speedScale',
+        'linearSpeedMps',
+        'keepoutActive',
+        'collisionGuard',
+        'sandboxBlocks',
+        'sandboxScene',
+        'sandboxWorkflow',
+        'visionPreset',
+        'visionPipeline',
+        'policyEnabled',
+        'viaPointZ',
+        'pathMode',
+        'dwellS',
+        'ngSorting',
+      ]);
     } catch {
       // Never crash on corrupt/stale project restore
     } finally {
@@ -1433,32 +1441,21 @@ class App {
     } catch (err) {
       this.loadError = err instanceof Error ? err.message : String(err);
     }
-    this.recomputeSandboxKeepouts();
-    this.pushViewportContext();
-    this.pushParamPreview();
-    this.refreshKeepouts();
-    this.updateGhostPreview(SCENE_PREVIEWS[tid]?.sceneId ?? tid);
-    await this.syncConfig(
-      [
-        'toolId',
-        'robot',
-        'sandboxBlocks',
-        'sandboxScene',
-        'sandboxWorkflow',
-        'visionPreset',
-        'visionPipeline',
-        'policyEnabled',
-        'viaPointZ',
-        'pathMode',
-        'dwellS',
-        'ngSorting',
-        'keepoutActive',
-      ],
-      this.config
-    );
-    this.bumpWorkspaceRevision();
-    this.renderDock();
-    this.bridgeHandle?.emitEvent('stateChanged', this.getSandboxStateSnapshot());
+    await this.finalizeSandboxProjectSwitch(tid, [
+      'toolId',
+      'robot',
+      'sandboxBlocks',
+      'sandboxScene',
+      'sandboxWorkflow',
+      'visionPreset',
+      'visionPipeline',
+      'policyEnabled',
+      'viaPointZ',
+      'pathMode',
+      'dwellS',
+      'ngSorting',
+      'keepoutActive',
+    ]);
   }
 
   private async deleteSandboxProject(projectId: string): Promise<void> {
@@ -3151,40 +3148,27 @@ class App {
       extras.push(note);
     }
 
-    const objectives = pick(
-      ext.objectivesZh?.join('\n') ?? '',
-      ext.objectivesEn?.join('\n') ?? ''
-    )
-      .split('\n')
-      .filter(Boolean);
-    if (objectives.length > 0) {
-      extras.push(el('div', { class: 'mission-label' }, [t('level.objectives')]));
-      const list = el('ul', {
-        class: 'mission-objectives',
-        'data-testid': 'level-objectives',
-      }, objectives.map((item) => el('li', {}, [item])));
+    const appendBulletList = (
+      zhItems: string[] | undefined,
+      enItems: string[] | undefined,
+      labelKey: 'level.objectives' | 'level.hints',
+      className: string,
+      testId: string,
+      muted = false
+    ) => {
+      const items = pick(zhItems?.join('\n') ?? '', enItems?.join('\n') ?? '').split('\n').filter(Boolean);
+      if (items.length === 0) return;
+      extras.push(el('div', { class: 'mission-label' }, [t(labelKey)]));
+      const list = el('ul', { class: className, 'data-testid': testId }, items.map((item) => el('li', {}, [item])));
       list.style.margin = '4px 0 0';
       list.style.paddingLeft = '18px';
       list.style.fontSize = '12px';
-      list.style.lineHeight = '1.45';
+      if (muted) list.style.color = 'var(--muted, #cbd5e1)';
+      else list.style.lineHeight = '1.45';
       extras.push(list);
-    }
-
-    const hints = pick(ext.hintsZh?.join('\n') ?? '', ext.hintsEn?.join('\n') ?? '')
-      .split('\n')
-      .filter(Boolean);
-    if (hints.length > 0) {
-      extras.push(el('div', { class: 'mission-label' }, [t('level.hints')]));
-      const list = el('ul', {
-        class: 'mission-hints',
-        'data-testid': 'level-hints',
-      }, hints.map((item) => el('li', {}, [item])));
-      list.style.margin = '4px 0 0';
-      list.style.paddingLeft = '18px';
-      list.style.fontSize = '12px';
-      list.style.color = 'var(--muted, #cbd5e1)';
-      extras.push(list);
-    }
+    };
+    appendBulletList(ext.objectivesZh, ext.objectivesEn, 'level.objectives', 'mission-objectives', 'level-objectives');
+    appendBulletList(ext.hintsZh, ext.hintsEn, 'level.hints', 'mission-hints', 'level-hints', true);
 
     if (s.id === 'level7_safety' && ext.rehearsalSteps && ext.rehearsalSteps.length > 0) {
       const checklist = this.getL7ChecklistState();
@@ -3215,16 +3199,7 @@ class App {
       resetBtn.style.padding = '0 8px';
       resetBtn.style.fontSize = '11px';
       resetBtn.addEventListener('click', () => {
-        this.l7RehearsalState = {
-          pinPhase: 'locked',
-          leasePhase: 'free',
-          faultScenario: 'WATCHDOG_TIMEOUT',
-          faultFeedback: null,
-          faultDone: false,
-          preflightCase: 'valid',
-          preflightFeedback: null,
-          preflightDone: false,
-        };
+        this.l7RehearsalState = createInitialL7RehearsalState();
         this.renderMission();
       });
 
@@ -3340,28 +3315,23 @@ class App {
           box.append(row);
           continue;
         } else if (step.id === 'pose_sha256_preflight') {
-          const caseLabel =
-            this.l7RehearsalState.preflightCase === 'valid'
-              ? pick('样例: 64位摘要匹配 + stale=false', 'Sample: matching SHA-256 + stale=false')
-              : this.l7RehearsalState.preflightCase === 'mismatch'
-                ? pick('样例: 摘要不匹配 (POSE_HASH_MISMATCH)', 'Sample: POSE_HASH_MISMATCH')
-                : pick('样例: 点位过期 (DATA_STALE)', 'Sample: DATA_STALE');
+          const sampleMeta: Record<'valid' | 'mismatch' | 'stale', { zh: string; en: string; next: 'valid' | 'mismatch' | 'stale' }> = {
+            valid: { zh: '样例: 64位摘要匹配 + stale=false', en: 'Sample: matching SHA-256 + stale=false', next: 'mismatch' },
+            mismatch: { zh: '样例: 摘要不匹配 (POSE_HASH_MISMATCH)', en: 'Sample: POSE_HASH_MISMATCH', next: 'stale' },
+            stale: { zh: '样例: 点位过期 (DATA_STALE)', en: 'Sample: DATA_STALE', next: 'valid' },
+          };
+          const curSample = sampleMeta[this.l7RehearsalState.preflightCase];
           const cycleBtn = el('button', {
             type: 'button',
             class: 'glass-btn',
             'data-testid': 'l7-preflight-sample-toggle',
-          }, [caseLabel]);
+          }, [pick(curSample.zh, curSample.en)]);
           cycleBtn.style.minHeight = '24px';
           cycleBtn.style.padding = '0 8px';
           cycleBtn.style.fontSize = '11px';
           cycleBtn.style.marginBottom = '4px';
           cycleBtn.addEventListener('click', () => {
-            this.l7RehearsalState.preflightCase =
-              this.l7RehearsalState.preflightCase === 'valid'
-                ? 'mismatch'
-                : this.l7RehearsalState.preflightCase === 'mismatch'
-                  ? 'stale'
-                  : 'valid';
+            this.l7RehearsalState.preflightCase = curSample.next;
             this.l7RehearsalState.preflightFeedback = null;
             this.renderMission();
           });

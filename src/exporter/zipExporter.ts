@@ -789,6 +789,93 @@ def get_sim_io() -> dict:
     except (urllib.error.URLError, OSError) as err:
         raise RuntimeError(f"Failed to connect to IO proxy at {target}: {err}") from err`;
 
+function renderVideoEmbeddingAndMainSections(params: {
+  ve: VideoEmbeddingDeployMeta | null;
+  runSingleCycleFn: string;
+  runnerStartMsg: string;
+  runnerDoneMsg: string;
+}): { veConfigBlock: string; veBannerNote: string; bodyFn: string } {
+  const { ve, runSingleCycleFn, runnerStartMsg, runnerDoneMsg } = params;
+  const veFpsLine =
+    ve && typeof ve.fps_staleness_budget_ms === 'number'
+      ? `\n        "fps_staleness_budget_ms": ${ve.fps_staleness_budget_ms},`
+      : '';
+  const veConfigBlock = ve
+    ? `\n    "video_embedding": {\n        "source": ${pyStr(ve.source)},\n        "layout": ${pyStr(ve.layout)},\n        "action_space": ${pyStr(ve.action_space)},\n        "state_dim": ${ve.state_dim},\n        "embedding_dim": ${ve.embedding_dim},\n        "history_len": ${ve.history_len},\n        "max_staleness_ms": ${ve.max_staleness_ms},${veFpsLine}\n        "max_window_span_ms": ${ve.max_window_span_ms},\n        "encoder_artifact_sha256": ${pyStr(ve.encoder_artifact_sha256)},\n        "preprocess_config_sha256": ${pyStr(ve.preprocess_config_sha256)},\n        "live_execution_mode": "live_gated",\n    },`
+    : '';
+  const veBannerNote = ve
+    ? `\n# NOTE: Real-arm live inference for video_embedding runs on armd onboard live_gated, never from browser WASM.\n# PC rebot-policy is strictly mock/sim/shadow only.`
+    : '';
+  const bodyFn = ve
+    ? `def main() -> int:
+    print(f"=== reBot Video-Embedding Live-Gated Handoff [{SCENE_ID}] ===")
+    armd_base_url = _resolve_armd_base_url()
+    try:
+        verify_poses_preflight(REQUIRED_POSES, base_url=armd_base_url)
+    except Exception as exc:
+        print(f"[PREFLIGHT_PHASE1_FAILED] {exc}", file=sys.stderr)
+        return 3
+
+    ve_cfg = CONFIG["video_embedding"]
+    print("[LIVE_GATED] Read-only preflight passed. No torque enabled and no motion executed from PC.")
+    print(f"[LIVE_GATED] encoder_artifact_sha256={ve_cfg['encoder_artifact_sha256']}")
+    print(f"[LIVE_GATED] preprocess_config_sha256={ve_cfg['preprocess_config_sha256']}")
+    print(
+        "[LIVE_GATED] Activate and run this video_embedding policy onboard armd (live_gated). "
+        "Browser WASM never drives real-arm servos, and PC rebot-policy is mock/sim/shadow only."
+    )
+    return 0`
+    : `${runSingleCycleFn}
+
+
+def main() -> int:
+    print(f"${runnerStartMsg}")
+    armd_base_url = _resolve_armd_base_url()
+    try:
+        phase1_poses = verify_poses_preflight(REQUIRED_POSES, base_url=armd_base_url)
+    except Exception as exc:
+        print(f"[PREFLIGHT_PHASE1_FAILED] {exc}", file=sys.stderr)
+        return 3
+
+    print(f"Connecting to arm ({armd_base_url})...")
+    with Arm(host=armd_base_url, enable=False, park_on_exit=False, force=False) as arm:
+        try:
+            verify_poses_preflight(REQUIRED_POSES, expected_snapshot=phase1_poses, base_url=armd_base_url)
+        except Exception as exc:
+            print(f"[PREFLIGHT_PHASE2_FAILED] {exc}", file=sys.stderr)
+            return 4
+
+        try:
+            arm.enable()
+            safety = arm.safety()
+            hardware = safety.get("hardware", {})
+            if not hardware.get("physical_estop", True):
+                print("WARNING: Arm has no physical E-stop. Software stops only; operator must be ready to cut power.")
+
+            arm.home()
+            arm.guard(CONFIG["guard_timeout_s"])
+
+            for cycle in range(1, CONFIG["max_cycles"] + 1):
+                print(f"\\n--- Cycle {cycle}/{CONFIG['max_cycles']} ---")
+                arm.feed()
+                try:
+                    run_single_cycle(arm)
+                except ActionFailed as exc:
+                    print(f"Action failed with code {exc.code}: {exc.message}")
+                    return 1
+                except ArmFaultError as exc:
+                    print(f"Fatal arm fault {exc.code}: {exc.message}. Please check arm cockpit.")
+                    return 2
+
+                time.sleep(0.5)
+        finally:
+            arm.park()
+
+    print("${runnerDoneMsg}")
+    return 0`;
+  return { veConfigBlock, veBannerNote, bodyFn };
+}
+
 export function renderSandboxPython38Script(params: {
   templateId: string;
   robot: RobotId;
@@ -882,14 +969,14 @@ export function renderSandboxPython38Script(params: {
       : []),
   ];
 
+  const hasDownstreamBranch = (idx: number, condition: 'ng' | 'not_holding' | 'detect_fail'): boolean =>
+    blocks.slice(idx + 1).some((b) => b.kind === 'branch_ng' && (b.condition ?? 'ng') === condition);
+
   const pushGuarded = (idx: number, blockKind: string, innerLines: string[]): void => {
     const hasPriorVisionDetect = blocks
       .slice(0, idx)
       .some((b) => b.kind === 'detect' && (b.vision ?? 'fixed') !== 'fixed');
-    const hasDownstreamDetectFail = blocks
-      .slice(idx + 1)
-      .some((b) => b.kind === 'branch_ng' && (b.condition ?? 'ng') === 'detect_fail');
-    if (hasPriorVisionDetect && hasDownstreamDetectFail) {
+    if (hasPriorVisionDetect && hasDownstreamBranch(idx, 'detect_fail')) {
       stepLines.push(
         `    if not detect_failed:`,
         ...innerLines.map((l) => (l ? `    ${l}` : '')),
@@ -910,9 +997,7 @@ export function renderSandboxPython38Script(params: {
     switch (block.kind) {
       case 'detect': {
         const vision = block.vision ?? 'fixed';
-        const hasDetectFailBranch = blocks
-          .slice(idx + 1)
-          .some((b) => b.kind === 'branch_ng' && (b.condition ?? 'ng') === 'detect_fail');
+        const hasDetectFailBranch = hasDownstreamBranch(idx, 'detect_fail');
         if (vision === 'fixed') {
           stepLines.push(
             `    # Fixed nominal pick pose (no camera detection)`,
@@ -958,12 +1043,8 @@ export function renderSandboxPython38Script(params: {
       }
 
       case 'pick': {
-        const hasNotHoldingBranch = blocks
-          .slice(idx + 1)
-          .some((b) => b.kind === 'branch_ng' && b.condition === 'not_holding');
-        const hasDetectFailBranch = blocks
-          .slice(idx + 1)
-          .some((b) => b.kind === 'branch_ng' && b.condition === 'detect_fail');
+        const hasNotHoldingBranch = hasDownstreamBranch(idx, 'not_holding');
+        const hasDetectFailBranch = hasDownstreamBranch(idx, 'detect_fail');
         const detectFailLines = hasDetectFailBranch
           ? [
               `    if detect_failed:`,
@@ -1199,24 +1280,21 @@ export function renderSandboxPython38Script(params: {
             : condition === 'detect_fail'
               ? 'detect_failed'
               : 'is_ng';
+        const renderBranchArm = (label: 'NG' | 'OK', pose: string): string[] => [
+          `        print(${pyStr(`-> Branch (${condition}) -> ${label} pose '${pose}'`)})`,
+          `        if is_holding and not placed:`,
+          `            run_step(arm, ${pyStr(`Place ${label} workpiece at ${pose}`)}, lambda: arm.place(pose=${pyStr(pose)}, speed_scale=${blkSpeed.toFixed(2)}, tag=${pyStr(`${tagPrefix} (${label} -> ${pose})`)}))`,
+          `            is_holding = False`,
+          `            placed = True`,
+          `        else:`,
+          `            run_step(arm, ${pyStr(`Move to ${label} pose ${pose}`)}, lambda: arm.move_to_pose(${pyStr(pose)}, speed_scale=${blkSpeed.toFixed(2)}, tag=${pyStr(`${tagPrefix} (${label} -> ${pose})`)}))`,
+        ];
         const branchLines = [
           `    # Conditional NG branch (${commentSafe(condition)}): NG -> ${commentSafe(ngPose)}, OK -> ${commentSafe(okPose)}`,
           `    if ${condExpr}:`,
-          `        print(${pyStr(`-> Branch (${condition}) -> NG pose '${ngPose}'`)})`,
-          `        if is_holding and not placed:`,
-          `            run_step(arm, ${pyStr(`Place NG workpiece at ${ngPose}`)}, lambda: arm.place(pose=${pyStr(ngPose)}, speed_scale=${blkSpeed.toFixed(2)}, tag=${pyStr(`${tagPrefix} (NG -> ${ngPose})`)}))`,
-          `            is_holding = False`,
-          `            placed = True`,
-          `        else:`,
-          `            run_step(arm, ${pyStr(`Move to NG pose ${ngPose}`)}, lambda: arm.move_to_pose(${pyStr(ngPose)}, speed_scale=${blkSpeed.toFixed(2)}, tag=${pyStr(`${tagPrefix} (NG -> ${ngPose})`)}))`,
+          ...renderBranchArm('NG', ngPose),
           `    else:`,
-          `        print(${pyStr(`-> Branch (${condition}) -> OK pose '${okPose}'`)})`,
-          `        if is_holding and not placed:`,
-          `            run_step(arm, ${pyStr(`Place OK workpiece at ${okPose}`)}, lambda: arm.place(pose=${pyStr(okPose)}, speed_scale=${blkSpeed.toFixed(2)}, tag=${pyStr(`${tagPrefix} (OK -> ${okPose})`)}))`,
-          `            is_holding = False`,
-          `            placed = True`,
-          `        else:`,
-          `            run_step(arm, ${pyStr(`Move to OK pose ${okPose}`)}, lambda: arm.move_to_pose(${pyStr(okPose)}, speed_scale=${blkSpeed.toFixed(2)}, tag=${pyStr(`${tagPrefix} (OK -> ${okPose})`)}))`,
+          ...renderBranchArm('OK', okPose),
         ];
         if (condition === 'detect_fail') {
           stepLines.push(...branchLines, `    detect_failed = False`);
@@ -1274,91 +1352,19 @@ export function renderSandboxPython38Script(params: {
   scriptPoseNames.push(resolveCanonicalPoseName('home'));
   const normalizedBindings = normalizePoseBindingsMap(params.poseBindings);
   const requiredPoseEntries = buildRequiredPosesList(scriptPoseNames, normalizedBindings);
-  const ve = params.videoEmbedding ?? null;
-  const veFpsLine =
-    ve && typeof ve.fps_staleness_budget_ms === 'number'
-      ? `\n        "fps_staleness_budget_ms": ${ve.fps_staleness_budget_ms},`
-      : '';
-  const veConfigBlock = ve
-    ? `\n    "video_embedding": {\n        "source": ${pyStr(ve.source)},\n        "layout": ${pyStr(ve.layout)},\n        "action_space": ${pyStr(ve.action_space)},\n        "state_dim": ${ve.state_dim},\n        "embedding_dim": ${ve.embedding_dim},\n        "history_len": ${ve.history_len},\n        "max_staleness_ms": ${ve.max_staleness_ms},${veFpsLine}\n        "max_window_span_ms": ${ve.max_window_span_ms},\n        "encoder_artifact_sha256": ${pyStr(ve.encoder_artifact_sha256)},\n        "preprocess_config_sha256": ${pyStr(ve.preprocess_config_sha256)},\n        "live_execution_mode": "live_gated",\n    },`
-    : '';
-  const veBannerNote = ve
-    ? `\n# NOTE: Real-arm live inference for video_embedding runs on armd onboard live_gated, never from browser WASM.\n# PC rebot-policy is strictly mock/sim/shadow only.`
-    : '';
-  const sandboxMainFn = ve
-    ? `def main() -> int:
-    print(f"=== reBot Video-Embedding Live-Gated Handoff [{SCENE_ID}] ===")
-    armd_base_url = _resolve_armd_base_url()
-    try:
-        verify_poses_preflight(REQUIRED_POSES, base_url=armd_base_url)
-    except Exception as exc:
-        print(f"[PREFLIGHT_PHASE1_FAILED] {exc}", file=sys.stderr)
-        return 3
-
-    ve_cfg = CONFIG["video_embedding"]
-    print("[LIVE_GATED] Read-only preflight passed. No torque enabled and no motion executed from PC.")
-    print(f"[LIVE_GATED] encoder_artifact_sha256={ve_cfg['encoder_artifact_sha256']}")
-    print(f"[LIVE_GATED] preprocess_config_sha256={ve_cfg['preprocess_config_sha256']}")
-    print(
-        "[LIVE_GATED] Activate and run this video_embedding policy onboard armd (live_gated). "
-        "Browser WASM never drives real-arm servos, and PC rebot-policy is mock/sim/shadow only."
-    )
-    return 0`
-    : `def run_single_cycle(arm: Arm) -> bool:
+  const { veConfigBlock, veBannerNote, bodyFn: sandboxMainFn } = renderVideoEmbeddingAndMainSections({
+    ve: params.videoEmbedding ?? null,
+    runSingleCycleFn: `def run_single_cycle(arm: Arm) -> bool:
     """Execute one complete sandbox block cycle for ${safeTemplateComment}."""
     speed_scale = CONFIG["speed_scale"]
     linear_speed = CONFIG["linear_speed_mps"]
 
 ${stepLines.join('\n')}
     print("Sandbox cycle completed successfully.")
-    return True
-
-
-def main() -> int:
-    print(f"=== Starting reBot Sandbox Runner [{SCENE_ID}, speed_scale={CONFIG['speed_scale']}] ===")
-    armd_base_url = _resolve_armd_base_url()
-    try:
-        phase1_poses = verify_poses_preflight(REQUIRED_POSES, base_url=armd_base_url)
-    except Exception as exc:
-        print(f"[PREFLIGHT_PHASE1_FAILED] {exc}", file=sys.stderr)
-        return 3
-
-    print(f"Connecting to arm ({armd_base_url})...")
-    with Arm(host=armd_base_url, enable=False, park_on_exit=False, force=False) as arm:
-        try:
-            verify_poses_preflight(REQUIRED_POSES, expected_snapshot=phase1_poses, base_url=armd_base_url)
-        except Exception as exc:
-            print(f"[PREFLIGHT_PHASE2_FAILED] {exc}", file=sys.stderr)
-            return 4
-
-        try:
-            arm.enable()
-            safety = arm.safety()
-            hardware = safety.get("hardware", {})
-            if not hardware.get("physical_estop", True):
-                print("WARNING: Arm has no physical E-stop. Software stops only; operator must be ready to cut power.")
-
-            arm.home()
-            arm.guard(CONFIG["guard_timeout_s"])
-
-            for cycle in range(1, CONFIG["max_cycles"] + 1):
-                print(f"\\n--- Cycle {cycle}/{CONFIG['max_cycles']} ---")
-                arm.feed()
-                try:
-                    run_single_cycle(arm)
-                except ActionFailed as exc:
-                    print(f"Action failed with code {exc.code}: {exc.message}")
-                    return 1
-                except ArmFaultError as exc:
-                    print(f"Fatal arm fault {exc.code}: {exc.message}. Please check arm cockpit.")
-                    return 2
-
-                time.sleep(0.5)
-        finally:
-            arm.park()
-
-    print("\\n=== All planned sandbox cycles completed safely. Arm parked. ===")
-    return 0`;
+    return True`,
+    runnerStartMsg: "=== Starting reBot Sandbox Runner [{SCENE_ID}, speed_scale={CONFIG['speed_scale']}] ===",
+    runnerDoneMsg: '\\n=== All planned sandbox cycles completed safely. Arm parked. ===',
+  });
 
   return `#!/usr/bin/env python3
 """Auto-generated sandbox deployment script for reBot companion arm.
@@ -1796,36 +1802,9 @@ ${skipStation ? `    # Station bypassed (stationMode='skip_station')` : `    run
     resolveCanonicalPoseName('home'),
   ];
   const requiredPoseEntries = buildRequiredPosesList(defaultNonSandboxPoses, normalizedBindings);
-  const veFpsLine =
-    profileVideoEmbedding && typeof profileVideoEmbedding.fps_staleness_budget_ms === 'number'
-      ? `\n        "fps_staleness_budget_ms": ${profileVideoEmbedding.fps_staleness_budget_ms},`
-      : '';
-  const veConfigBlock = profileVideoEmbedding
-    ? `\n    "video_embedding": {\n        "source": ${pyStr(profileVideoEmbedding.source)},\n        "layout": ${pyStr(profileVideoEmbedding.layout)},\n        "action_space": ${pyStr(profileVideoEmbedding.action_space)},\n        "state_dim": ${profileVideoEmbedding.state_dim},\n        "embedding_dim": ${profileVideoEmbedding.embedding_dim},\n        "history_len": ${profileVideoEmbedding.history_len},\n        "max_staleness_ms": ${profileVideoEmbedding.max_staleness_ms},${veFpsLine}\n        "max_window_span_ms": ${profileVideoEmbedding.max_window_span_ms},\n        "encoder_artifact_sha256": ${pyStr(profileVideoEmbedding.encoder_artifact_sha256)},\n        "preprocess_config_sha256": ${pyStr(profileVideoEmbedding.preprocess_config_sha256)},\n        "live_execution_mode": "live_gated",\n    },`
-    : '';
-  const veBannerNote = profileVideoEmbedding
-    ? `\n# NOTE: Real-arm live inference for video_embedding runs on armd onboard live_gated, never from browser WASM.\n# PC rebot-policy is strictly mock/sim/shadow only.`
-    : '';
-  const companionBodyFn = profileVideoEmbedding
-    ? `def main() -> int:
-    print(f"=== reBot Video-Embedding Live-Gated Handoff [{SCENE_ID}] ===")
-    armd_base_url = _resolve_armd_base_url()
-    try:
-        verify_poses_preflight(REQUIRED_POSES, base_url=armd_base_url)
-    except Exception as exc:
-        print(f"[PREFLIGHT_PHASE1_FAILED] {exc}", file=sys.stderr)
-        return 3
-
-    ve_cfg = CONFIG["video_embedding"]
-    print("[LIVE_GATED] Read-only preflight passed. No torque enabled and no motion executed from PC.")
-    print(f"[LIVE_GATED] encoder_artifact_sha256={ve_cfg['encoder_artifact_sha256']}")
-    print(f"[LIVE_GATED] preprocess_config_sha256={ve_cfg['preprocess_config_sha256']}")
-    print(
-        "[LIVE_GATED] Activate and run this video_embedding policy onboard armd (live_gated). "
-        "Browser WASM never drives real-arm servos, and PC rebot-policy is mock/sim/shadow only."
-    )
-    return 0`
-    : `def run_single_cycle(arm: Arm) -> bool:
+  const { veConfigBlock, veBannerNote, bodyFn: companionBodyFn } = renderVideoEmbeddingAndMainSections({
+    ve: profileVideoEmbedding,
+    runSingleCycleFn: `def run_single_cycle(arm: Arm) -> bool:
     """Execute one complete cycle for scene ${commentSafe(sceneId).replace(/"""/g, '\\"\\"\\"')}."""
     speed_scale = CONFIG["speed_scale"]
     linear_speed = CONFIG["linear_speed_mps"]
@@ -1835,54 +1814,10 @@ ${skipStation ? `    # Station bypassed (stationMode='skip_station')` : `    run
 
 ${cycleBody}
     print("Cycle completed successfully.")
-    return True
-
-
-def main() -> int:
-    print(f"=== Starting reBot Companion Runner [speed_scale={CONFIG['speed_scale']}] ===")
-    armd_base_url = _resolve_armd_base_url()
-    try:
-        phase1_poses = verify_poses_preflight(REQUIRED_POSES, base_url=armd_base_url)
-    except Exception as exc:
-        print(f"[PREFLIGHT_PHASE1_FAILED] {exc}", file=sys.stderr)
-        return 3
-
-    print(f"Connecting to arm ({armd_base_url})...")
-    with Arm(host=armd_base_url, enable=False, park_on_exit=False, force=False) as arm:
-        try:
-            verify_poses_preflight(REQUIRED_POSES, expected_snapshot=phase1_poses, base_url=armd_base_url)
-        except Exception as exc:
-            print(f"[PREFLIGHT_PHASE2_FAILED] {exc}", file=sys.stderr)
-            return 4
-
-        try:
-            arm.enable()
-            safety = arm.safety()
-            hardware = safety.get("hardware", {})
-            if not hardware.get("physical_estop", True):
-                print("WARNING: Arm has no physical E-stop. Software stops only; operator must be ready to cut power.")
-
-            arm.home()
-            arm.guard(CONFIG["guard_timeout_s"])
-
-            for cycle in range(1, CONFIG["max_cycles"] + 1):
-                print(f"\\n--- Cycle {cycle}/{CONFIG['max_cycles']} ---")
-                arm.feed()
-                try:
-                    run_single_cycle(arm)
-                except ActionFailed as exc:
-                    print(f"Action failed with code {exc.code}: {exc.message}")
-                    return 1
-                except ArmFaultError as exc:
-                    print(f"Fatal arm fault {exc.code}: {exc.message}. Please check arm cockpit.")
-                    return 2
-
-                time.sleep(0.5)
-        finally:
-            arm.park()
-
-    print("\\n=== All planned cycles completed safely. Arm parked. ===")
-    return 0`;
+    return True`,
+    runnerStartMsg: "=== Starting reBot Companion Runner [speed_scale={CONFIG['speed_scale']}] ===",
+    runnerDoneMsg: '\\n=== All planned cycles completed safely. Arm parked. ===',
+  });
 
   return `#!/usr/bin/env python3
 """Auto-generated deployment script for reBot companion arm.

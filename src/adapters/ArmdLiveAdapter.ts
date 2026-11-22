@@ -27,6 +27,7 @@ import {
   inferRequiredHardwareIo,
 } from '../engine/realArmDeploy.ts';
 import {
+  FULL_SHA256_HEX_RE,
   clampFirstRunMoveSpeed,
   computeFramedPackDigest,
   computeSha256HexWithFallback,
@@ -71,7 +72,6 @@ export interface ArmdSandboxBundleDetailedResult extends ArmdSandboxBundleResult
 
 const POSE_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const SANDBOX_PACK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
-const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
 
 /**
  * Single canonical pose role -> armd pose name mapping shared across adapter, wizard, and exporter.
@@ -275,6 +275,20 @@ export class ArmdLiveAdapter implements SimAdapter {
     );
   }
 
+  private rejectPendingMap(
+    map: Map<any, { reject: (err: any) => void; timer?: any }>,
+    code: string,
+    message = code
+  ): void {
+    for (const pending of map.values()) {
+      if (pending.timer !== undefined) clearTimeout(pending.timer);
+      const err: any = new Error(message);
+      err.code = code;
+      pending.reject(err);
+    }
+    map.clear();
+  }
+
   private clearLocalAuthState(): void {
     this.authGeneration += 1;
     this.operatorToken = null;
@@ -284,13 +298,7 @@ export class ArmdLiveAdapter implements SimAdapter {
     this.wsAuthEndpoint = null;
     this.wsAuthGeneration = null;
     this.wsAuthSeq = null;
-    for (const pending of this.pendingAuth.values()) {
-      clearTimeout(pending.timer);
-      const err: any = new Error('Auth state reset');
-      err.code = 'ENDPOINT_CHANGED';
-      pending.reject(err);
-    }
-    this.pendingAuth.clear();
+    this.rejectPendingMap(this.pendingAuth, 'ENDPOINT_CHANGED', 'Auth state reset');
   }
 
   private fetchNoCookies(url: string, init?: RequestInit): Promise<Response> {
@@ -298,31 +306,29 @@ export class ArmdLiveAdapter implements SimAdapter {
   }
 
   private rejectPendingWsRequests(code: string): void {
-    for (const pending of this.pendingAuth.values()) {
-      clearTimeout(pending.timer);
-      const err: any = new Error(code);
-      err.code = code;
-      pending.reject(err);
+    this.rejectPendingMap(this.pendingAuth, code);
+    this.rejectPendingMap(this.pendingLease, code);
+    this.rejectPendingMap(this.pendingCommands, code);
+    this.rejectPendingMap(this.pendingActions, code);
+  }
+
+  private resetTransportAndAuthState(reason: string): void {
+    this.stopHeartbeat();
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch (_) {}
+      this.ws = null;
     }
-    this.pendingAuth.clear();
-    for (const p of this.pendingLease.values()) {
-      const err: any = new Error(code);
-      err.code = code;
-      p.reject(err);
-    }
-    this.pendingLease.clear();
-    for (const p of this.pendingCommands.values()) {
-      const err: any = new Error(code);
-      err.code = code;
-      p.reject(err);
-    }
-    this.pendingCommands.clear();
-    for (const p of this.pendingActions.values()) {
-      const err: any = new Error(code);
-      err.code = code;
-      p.reject(err);
-    }
-    this.pendingActions.clear();
+    this.clearLocalAuthState();
+    this.authEnforced = null;
+    this.rejectPendingWsRequests(reason);
+    this.socketGeneration += 1;
+    this.generation = 0;
+    this.epochId = 0;
+    this.epochSeen = false;
+    this.leaseHolder = null;
+    this.leaseBusy = false;
   }
 
   private isMixedContentBlockedUrl(baseUrl: string): boolean {
@@ -406,22 +412,7 @@ export class ArmdLiveAdapter implements SimAdapter {
     const oldEndpoint = this.apiBaseUrl;
     const oldToken = this.operatorToken;
 
-    this.stopHeartbeat();
-    if (this.ws) {
-      try {
-        this.ws.close();
-      } catch (_) {}
-      this.ws = null;
-    }
-    this.clearLocalAuthState();
-    this.authEnforced = null;
-    this.rejectPendingWsRequests('ENDPOINT_CHANGED');
-    this.socketGeneration += 1;
-    this.generation = 0;
-    this.epochId = 0;
-    this.epochSeen = false;
-    this.leaseHolder = null;
-    this.leaseBusy = false;
+    this.resetTransportAndAuthState('ENDPOINT_CHANGED');
     this.connected = false;
     this.currentBundle = null;
     this.confirmedBundle = null;
@@ -499,22 +490,7 @@ export class ArmdLiveAdapter implements SimAdapter {
     this.setupUrls(baseUrl, options);
     const endpointChanged = oldEndpoint !== this.apiBaseUrl;
     if (endpointChanged || oldToken || this.ws) {
-      this.stopHeartbeat();
-      if (this.ws) {
-        try {
-          this.ws.close();
-        } catch (_) {}
-        this.ws = null;
-      }
-      this.clearLocalAuthState();
-      this.authEnforced = null;
-      this.rejectPendingWsRequests('ENDPOINT_CHANGED');
-      this.socketGeneration += 1;
-      this.generation = 0;
-      this.epochId = 0;
-      this.epochSeen = false;
-      this.leaseHolder = null;
-      this.leaseBusy = false;
+      this.resetTransportAndAuthState('ENDPOINT_CHANGED');
     }
     if (oldToken) {
       await this.postLockOnEndpoint(oldEndpoint, oldToken);
@@ -2260,6 +2236,26 @@ export class ArmdLiveAdapter implements SimAdapter {
       out.push(entry);
     };
 
+    const buildEntry = (path: string, rec: Record<string, any>) => {
+      const k = rec.kind === 'tool' ? 'tool' : rec.kind === 'scene' ? 'scene' : defaultKind;
+      const b64 =
+        typeof rec.base64 === 'string'
+          ? rec.base64
+          : typeof rec.content_base64 === 'string'
+            ? rec.content_base64
+            : undefined;
+      pushItem({
+        path,
+        ...(k ? { kind: k } : {}),
+        ...(typeof rec.sha256 === 'string' ? { sha256: rec.sha256.trim().toLowerCase() } : {}),
+        ...(b64 !== undefined ? { base64: b64 } : {}),
+        ...(rec.bytes instanceof Uint8Array ? { bytes: rec.bytes } : {}),
+        ...(typeof rec.text === 'string' ? { text: rec.text } : {}),
+        ...(typeof rec.url === 'string' ? { url: rec.url } : {}),
+        ...(typeof rec.size_bytes === 'number' ? { sizeBytes: rec.size_bytes } : {}),
+      });
+    };
+
     if (Array.isArray(raw)) {
       for (const item of raw) {
         if (typeof item === 'string' && item.trim()) {
@@ -2270,24 +2266,7 @@ export class ArmdLiveAdapter implements SimAdapter {
         } else if (item && typeof item === 'object') {
           const rec = item as Record<string, any>;
           const p = typeof rec.path === 'string' ? rec.path : typeof rec.rel_path === 'string' ? rec.rel_path : typeof rec.name === 'string' ? rec.name : '';
-          if (!p.trim()) continue;
-          const k = rec.kind === 'tool' ? 'tool' : rec.kind === 'scene' ? 'scene' : defaultKind;
-          const b64 =
-            typeof rec.base64 === 'string'
-              ? rec.base64
-              : typeof rec.content_base64 === 'string'
-                ? rec.content_base64
-                : undefined;
-          pushItem({
-            path: p.trim(),
-            ...(k ? { kind: k } : {}),
-            ...(typeof rec.sha256 === 'string' ? { sha256: rec.sha256.trim().toLowerCase() } : {}),
-            ...(b64 !== undefined ? { base64: b64 } : {}),
-            ...(rec.bytes instanceof Uint8Array ? { bytes: rec.bytes } : {}),
-            ...(typeof rec.text === 'string' ? { text: rec.text } : {}),
-            ...(typeof rec.url === 'string' ? { url: rec.url } : {}),
-            ...(typeof rec.size_bytes === 'number' ? { sizeBytes: rec.size_bytes } : {}),
-          });
+          if (p.trim()) buildEntry(p.trim(), rec);
         }
       }
     } else if (raw && typeof raw === 'object') {
@@ -2300,23 +2279,7 @@ export class ArmdLiveAdapter implements SimAdapter {
             ...(defaultKind ? { kind: defaultKind } : {}),
           });
         } else if (val && typeof val === 'object') {
-          const k = val.kind === 'tool' ? 'tool' : val.kind === 'scene' ? 'scene' : defaultKind;
-          const b64 =
-            typeof val.base64 === 'string'
-              ? val.base64
-              : typeof val.content_base64 === 'string'
-                ? val.content_base64
-                : undefined;
-          pushItem({
-            path: p.trim(),
-            ...(k ? { kind: k } : {}),
-            ...(typeof val.sha256 === 'string' ? { sha256: val.sha256.trim().toLowerCase() } : {}),
-            ...(b64 !== undefined ? { base64: b64 } : {}),
-            ...(val.bytes instanceof Uint8Array ? { bytes: val.bytes } : {}),
-            ...(typeof val.text === 'string' ? { text: val.text } : {}),
-            ...(typeof val.url === 'string' ? { url: val.url } : {}),
-            ...(typeof val.size_bytes === 'number' ? { sizeBytes: val.size_bytes } : {}),
-          });
+          buildEntry(p.trim(), val);
         }
       }
     }
@@ -2449,27 +2412,17 @@ export class ArmdLiveAdapter implements SimAdapter {
     const toolManifest = d.tool_manifest && typeof d.tool_manifest === 'object' ? d.tool_manifest : null;
     const policyManifest = d.policy_manifest && typeof d.policy_manifest === 'object' ? d.policy_manifest : null;
 
-    const rawSceneDigest =
-      d.scene_pack_digest ??
-      d.scene_digest ??
-      sceneManifest?.pack_digest ??
-      sceneManifest?.digest ??
-      sceneManifest?.sha256;
-    const rawToolDigest =
-      d.tool_pack_digest ??
-      d.tool_digest ??
-      toolManifest?.pack_digest ??
-      toolManifest?.digest ??
-      toolManifest?.sha256;
-    const rawPolicyDigest =
-      d.policy_pack_digest ??
-      d.policy_digest ??
-      policyManifest?.pack_digest ??
-      policyManifest?.digest ??
-      policyManifest?.sha256;
-    const sceneDigest = typeof rawSceneDigest === 'string' && rawSceneDigest.trim() ? rawSceneDigest.trim().toLowerCase() : undefined;
-    const toolDigest = typeof rawToolDigest === 'string' && rawToolDigest.trim() ? rawToolDigest.trim().toLowerCase() : undefined;
-    const policyDigest = typeof rawPolicyDigest === 'string' && rawPolicyDigest.trim() ? rawPolicyDigest.trim().toLowerCase() : undefined;
+    const pickDigest = (raw: unknown): string | undefined =>
+      typeof raw === 'string' && raw.trim() ? raw.trim().toLowerCase() : undefined;
+    const sceneDigest = pickDigest(
+      d.scene_pack_digest ?? d.scene_digest ?? sceneManifest?.pack_digest ?? sceneManifest?.digest ?? sceneManifest?.sha256
+    );
+    const toolDigest = pickDigest(
+      d.tool_pack_digest ?? d.tool_digest ?? toolManifest?.pack_digest ?? toolManifest?.digest ?? toolManifest?.sha256
+    );
+    const policyDigest = pickDigest(
+      d.policy_pack_digest ?? d.policy_digest ?? policyManifest?.pack_digest ?? policyManifest?.digest ?? policyManifest?.sha256
+    );
 
     const assetDigests = {
       ...(this.normalizeAssetDigestMap(sceneManifest?.asset_digests) ?? {}),
@@ -2858,75 +2811,62 @@ export class ArmdLiveAdapter implements SimAdapter {
 
   public async saveAndBindPose(name: string, positions?: number[]): Promise<ArmdPoseBinding> {
     const clean = String(name ?? '').trim();
+    const poseError = (code: string, message: string): Error => {
+      const err: any = new Error(message);
+      err.code = code;
+      return err;
+    };
     const gen = this.endpointGeneration;
     const endpoint = this.apiBaseUrl;
     const ack = await this.savePose(clean, positions);
     if (gen !== this.endpointGeneration || endpoint !== this.apiBaseUrl) {
-      const err: any = new Error(`Endpoint changed while saving pose '${clean}'.`);
-      err.code = 'ENDPOINT_CHANGED';
-      throw err;
+      throw poseError('ENDPOINT_CHANGED', `Endpoint changed while saving pose '${clean}'.`);
     }
     const ackPose = ack?.pose && typeof ack.pose === 'object' ? ack.pose : null;
     const ackPoseId = String(ack?.pose_id ?? ackPose?.pose_id ?? ackPose?.id ?? '').trim();
     const ackSha = String(ack?.content_sha256 ?? ackPose?.content_sha256 ?? '').trim();
 
-    if (!ackSha || !SHA256_HEX_RE.test(ackSha)) {
-      const err: any = new Error(`Pose '${clean}' save ack missing valid 64-char content_sha256.`);
-      err.code = 'POSE_HASH_MISSING';
-      throw err;
+    if (!ackSha || !FULL_SHA256_HEX_RE.test(ackSha)) {
+      throw poseError('POSE_HASH_MISSING', `Pose '${clean}' save ack missing valid 64-char content_sha256.`);
     }
     if (!ackPoseId) {
-      const err: any = new Error(`Pose '${clean}' save ack missing pose_id.`);
-      err.code = 'POSE_ID_MISSING';
-      throw err;
+      throw poseError('POSE_ID_MISSING', `Pose '${clean}' save ack missing pose_id.`);
     }
 
     const readbackList = await this.listPoses();
     if (gen !== this.endpointGeneration || endpoint !== this.apiBaseUrl) {
-      const err: any = new Error(`Endpoint changed while reading back pose '${clean}'.`);
-      err.code = 'ENDPOINT_CHANGED';
-      throw err;
+      throw poseError('ENDPOINT_CHANGED', `Endpoint changed while reading back pose '${clean}'.`);
     }
     const readback = readbackList.find((p) => p.name === clean);
     if (!readback) {
-      const err: any = new Error(`Pose '${clean}' not found in GET /api/v1/poses readback.`);
-      err.code = 'POSE_NOT_FOUND';
-      throw err;
+      throw poseError('POSE_NOT_FOUND', `Pose '${clean}' not found in GET /api/v1/poses readback.`);
     }
     if (readback.stale !== undefined && readback.stale !== null && readback.stale !== false) {
-      const err: any = new Error(`Pose '${clean}' is marked stale in GET /api/v1/poses readback.`);
-      err.code = 'DATA_STALE';
-      throw err;
+      throw poseError('DATA_STALE', `Pose '${clean}' is marked stale in GET /api/v1/poses readback.`);
     }
     const readbackSha = typeof readback.content_sha256 === 'string' ? readback.content_sha256.trim() : '';
-    if (!readbackSha || !SHA256_HEX_RE.test(readbackSha)) {
-      const err: any = new Error(`Pose '${clean}' readback missing valid 64-char content_sha256.`);
-      err.code = 'POSE_HASH_MISSING';
-      throw err;
+    if (!readbackSha || !FULL_SHA256_HEX_RE.test(readbackSha)) {
+      throw poseError('POSE_HASH_MISSING', `Pose '${clean}' readback missing valid 64-char content_sha256.`);
     }
     if (readbackSha !== ackSha) {
-      const err: any = new Error(
+      throw poseError(
+        'POSE_HASH_MISMATCH',
         `Pose '${clean}' content_sha256 mismatch between save ack (${ackSha}) and readback (${readbackSha}).`
       );
-      err.code = 'POSE_HASH_MISMATCH';
-      throw err;
     }
     const readbackId = String(readback.pose_id ?? readback.id ?? '').trim();
     if (!readbackId || readbackId !== ackPoseId) {
-      const err: any = new Error(
+      throw poseError(
+        'POSE_ID_MISMATCH',
         `Pose '${clean}' pose_id mismatch between save ack (${ackPoseId}) and readback (${readbackId || 'missing'}).`
       );
-      err.code = 'POSE_ID_MISMATCH';
-      throw err;
     }
     if (
       !Array.isArray(readback.joint_names) ||
       readback.joint_names.length === 0 ||
       !readback.joint_names.every((j) => typeof j === 'string' && j.trim().length > 0)
     ) {
-      const err: any = new Error(`Pose '${clean}' GET /api/v1/poses readback missing valid string-array joint_names.`);
-      err.code = 'POSE_JOINTS_MISSING';
-      throw err;
+      throw poseError('POSE_JOINTS_MISSING', `Pose '${clean}' GET /api/v1/poses readback missing valid string-array joint_names.`);
     }
 
     return {
