@@ -3786,10 +3786,35 @@ export class ArmdLiveAdapter implements SimAdapter {
     const estopUrl = this.toFetchUrl(new URL('api/v1/safety/e_stop', base).href);
     // Fire-and-forget best-effort WS stop fenced with estopOwnerId & interruptedGen so a stalled /observation
     // never blocks HTTP e_stop and a delayed /motion/stop never fires under a newer run's generation.
+    // Immediately emit compensating release_lease(interruptedGen) once (synchronously after /motion/stop if WS
+    // is open and epoch_id is known, otherwise immediately alongside background stop()) so even simultaneously
+    // stalled /observation and 403 res.json() cannot delay releasing the interrupted lease.
     if (interruptedGen > 0) {
-      void this.stop(epGen, estopOwnerId, interruptedGen)
-        .catch(() => {})
-        .finally(releaseInterruptedOnce);
+      const wsReady = Boolean(this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === 1));
+      if (wsReady && this.epochSeen) {
+        try {
+          const reqId = this.nextRequestId++;
+          this.ws!.send(
+            JSON.stringify({
+              type: 'command',
+              request_id: reqId,
+              path: '/api/v1/motion/stop',
+              body: {},
+              generation: interruptedGen,
+              epoch_id: this.epochId,
+              client_id: this.clientId,
+            })
+          );
+        } catch (_) {}
+        releaseInterruptedOnce();
+      } else {
+        void this.stop(epGen, estopOwnerId, interruptedGen)
+          .catch(() => {})
+          .finally(releaseInterruptedOnce);
+        if (wsReady) {
+          releaseInterruptedOnce();
+        }
+      }
     }
     try {
       const res = await this.fetchNoCookies(

@@ -6024,6 +6024,8 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
     let holdObs = false;
     let releaseObs: (() => void) | null = null;
     let estopStatus = 200;
+    let holdEstopJson = false;
+    let releaseEstopJson: (() => void) | null = null;
     let obsOmitIoAndFailState = false;
 
     class MockWsR8 {
@@ -6063,6 +6065,19 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
         return new Response(JSON.stringify({ device: { follower: 'sim' } }), { status: 200 });
       }
       if (urlStr.includes('api/v1/safety/e_stop')) {
+        if (holdEstopJson) {
+          return {
+            ok: false,
+            status: estopStatus,
+            statusText: 'Forbidden',
+            json: async () => {
+              await new Promise<void>((res) => {
+                releaseEstopJson = res;
+              });
+              return { code: 'OPERATOR_REQUIRED', error: 'Operator PIN required' };
+            },
+          } as unknown as Response;
+        }
         return new Response(JSON.stringify({ code: estopStatus === 403 ? 'OPERATOR_REQUIRED' : 'OK' }), { status: estopStatus });
       }
       if (urlStr.includes('api/v1/sandbox/activate')) {
@@ -6151,18 +6166,31 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
       expect((adapter as any).heartbeatTimer).not.toBeNull();
       await adapter.releaseLease();
 
-      // M1 + M2: emergencyStop() stops heartbeat & emits release_lease(18) even on 403 + hung /observation;
+      // M1 + M2: emergencyStop() stops heartbeat & emits release_lease(18) immediately even when BOTH
+      // /observation AND 403 e_stop res.json() are simultaneously stalled;
       // and if new lease 19 is acquired before delayed /observation returns, estopOwnerId aborts delayed /motion/stop!
       await adapter.acquireLease(false);
       expect(adapter.getGeneration()).toBe(18);
       (adapter as any).epochSeen = false;
       holdObs = true;
       estopStatus = 403;
+      holdEstopJson = true;
       const wsBeforeEstop = wsSent.length;
-      await expect(adapter.emergencyStop()).rejects.toMatchObject({ code: 'OPERATOR_REQUIRED' });
+      const estopStalledP = adapter.emergencyStop();
+      await Promise.resolve();
       expect((adapter as any).heartbeatTimer).toBeNull();
       expect(adapter.getGeneration()).toBe(0);
-      expect(wsSent.slice(wsBeforeEstop).some((m) => m.type === 'release_lease' && m.generation === 18)).toBe(true);
+      expect(
+        wsSent.slice(wsBeforeEstop).filter((m) => m.type === 'release_lease' && m.generation === 18)
+      ).toHaveLength(1);
+
+      // Now let stalled 403 res.json() finish -> rejects OPERATOR_REQUIRED without double-sending release_lease(18)
+      holdEstopJson = false;
+      releaseEstopJson?.();
+      await expect(estopStalledP).rejects.toMatchObject({ code: 'OPERATOR_REQUIRED' });
+      expect(
+        wsSent.slice(wsBeforeEstop).filter((m) => m.type === 'release_lease' && m.generation === 18)
+      ).toHaveLength(1);
 
       // Acquire lease 19 (newer run) BEFORE delayed /observation resolves for E-stop's best-effort stop()
       await adapter.acquireLease(false);
