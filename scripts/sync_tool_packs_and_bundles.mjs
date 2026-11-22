@@ -106,8 +106,8 @@ for (const name of bundleNames) {
   if (!fs.existsSync(p)) continue;
   const bundle = JSON.parse(fs.readFileSync(p, 'utf8'));
 
-  if (bundle.tool_packs !== undefined && bundle.tool_packs !== null) {
-    if (typeof bundle.tool_packs !== 'object' || Array.isArray(bundle.tool_packs)) {
+  if (Object.prototype.hasOwnProperty.call(bundle, 'tool_packs')) {
+    if (!bundle.tool_packs || typeof bundle.tool_packs !== 'object' || Array.isArray(bundle.tool_packs)) {
       throw new Error(`Invalid bundle.tool_packs in ${p}: expected plain object`);
     }
   }
@@ -166,6 +166,36 @@ for (const name of bundleNames) {
     }
   }
 
+  if (bundle.tool_packs) {
+    if (
+      typeof bundle.tool_id === 'string' &&
+      bundle.tool_id !== 'default' &&
+      !Object.prototype.hasOwnProperty.call(bundle.tool_packs, bundle.tool_id)
+    ) {
+      throw new Error(
+        `Bundle ${name} active tool_id '${bundle.tool_id}' is not supported or missing in tool_packs for robot '${bundle.robot}'`
+      );
+    }
+    if (bundle.tool_manifest && typeof bundle.tool_manifest === 'object' && !Array.isArray(bundle.tool_manifest)) {
+      const topId = typeof bundle.tool_manifest.id === 'string' ? bundle.tool_manifest.id.trim() : '';
+      if (topId && topId !== 'default' && !Object.prototype.hasOwnProperty.call(bundle.tool_packs, topId)) {
+        throw new Error(
+          `Bundle ${name} top-level tool_manifest.id '${topId}' is dangling after pruning for robot '${bundle.robot}'`
+        );
+      }
+      if (
+        typeof bundle.tool_id === 'string' &&
+        bundle.tool_id.trim().length > 0 &&
+        topId &&
+        topId !== bundle.tool_id.trim()
+      ) {
+        throw new Error(
+          `Bundle ${name} top-level tool_manifest.id '${topId}' conflicts with active tool_id '${bundle.tool_id}'`
+        );
+      }
+    }
+  }
+
   if (name === 'level1_coffee' || name === 'level2_speed' || name === 'template_coffee') {
     for (const k of ['scene_world_xml', 'mjcf_xml']) {
       if (bundle[k]) {
@@ -182,6 +212,15 @@ for (const name of bundleNames) {
 }
 
 for (const w of pendingWrites) {
-  fs.writeFileSync(w.path, w.content);
+  const tmpPath = `${w.path}.tmp-${process.pid}`;
+  try {
+    fs.writeFileSync(tmpPath, w.content);
+    fs.renameSync(tmpPath, w.path);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch (_) {}
+    throw err;
+  }
   console.log(`Updated bundle ${w.name} (tools from ${TOOLS_DIR})`);
 }

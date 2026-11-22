@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { ArmdLiveAdapter } from '../src/adapters/ArmdLiveAdapter.ts';
 import {
   canonicalToolConfigJson,
+  checkVec3,
   computeToolConfigDigest,
   computeToolConfigDigestSync,
   resolveEffectiveToolTcpOffset,
@@ -1327,7 +1328,7 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
       mj_forward: () => {},
     };
 
-    await expect(worker.hotSwapTool('bad_env_tool')).rejects.toThrow(/exceed.*16|exceed limit 32|TOOL_ENVELOPE_REJECTED/);
+    await expect(worker.hotSwapTool('bad_env_tool')).rejects.toThrow(/exceed.*16|exceeds? limit 32|TOOL_ENVELOPE_REJECTED/);
     armdCore.setToolEnvelopeSync = prevSetEnv;
     expect((worker as any).model).toBe(sentinelModel);
     expect((worker as any).data).toBe(sentinelData);
@@ -2925,6 +2926,722 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
           fs.readFileSync(path.join(bDir, 'c_so101', 'bundle.json'), 'utf8')
         );
         expect(updatedSo101.tool_packs.soft_finray_gripper).toBeUndefined();
+      } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('enforces Codex R2 B-01..B-03, M-01..M-09, and m-01..m-06 across ArmdLiveAdapter, PhysicsEngineWorker, toolDigest, Controls, armdCore, and bundle sync', async () => {
+    const finrayManifest = SOFT_FINRAY_TOOL_FIXTURE;
+    const coffeeBundle = readBundle('level1_coffee');
+    const bundleWithFinray: BundleFile = {
+      ...coffeeBundle,
+      tool_id: 'soft_finray_gripper',
+      tool_manifest: finrayManifest,
+      tool_packs: {
+        ...(coffeeBundle.tool_packs ?? {}),
+        soft_finray_gripper: {
+          config_digest: FINRAY_EXPECTED_DIGEST,
+          tool_manifest: finrayManifest,
+          tool_xml:
+            coffeeBundle.tool_packs?.soft_finray_gripper?.tool_xml ?? '<mujoco><worldbody/></mujoco>',
+        },
+      },
+    };
+
+    // --- 1. M-06, M-07, M-08, M-09, m-05: Strict Rust parity in toolDigest.ts & Controls.ts ---
+    // M-06: default stock manifest rejects tool_xml, replace_*, driven_joint, coupled_joint, actuator, finger_geoms, assets
+    for (const forbiddenPatch of [
+      { tool_xml: 'other.xml' },
+      { replace_bodies: ['hand'] },
+      { replace_geoms: ['jaw'] },
+      { replace_equalities: ['eq1'] },
+      { replace_actuators: ['act1'] },
+      { driven_joint: 'j_tool' },
+      { coupled_joint: 'j_coupled' },
+      { actuator: 'act_tool' },
+      { finger_geoms: ['f1'] },
+      { assets: [{ path: 'a.stl' }] },
+      { tcp_site: '' },
+    ]) {
+      expect(() =>
+        validateReservedDefaultTool({ manifest: { id: 'default', kind: 'gripper', ...forbiddenPatch } })
+      ).toThrow();
+    }
+
+    // M-07: grasp_height_m [0.005, 0.2], contact_torque_nm f32 parity, gripper limits & J7 curve limits
+    expect(() =>
+      validateArmdOverlay({ grasp: { grasp_height_m: 0.002 } }, { kind: 'gripper' })
+    ).toThrow(/0\.005/);
+    expect(() =>
+      validateArmdOverlay({ grasp: { grasp_height_m: 0.25 } }, { kind: 'gripper' })
+    ).toThrow(/0\.2/);
+    expect(() =>
+      canonicalToolConfigJson(
+        {
+          id: 'f32_eq_torque',
+          kind: 'gripper',
+          tcp_offset: [0.01, 0, 0],
+          armd: { gripper_policy: { contact_torque_nm: 0.999999999, max_close_torque_nm: 1.0 } },
+        },
+        'b601dm'
+      )
+    ).toThrow(/contact_torque_nm/);
+    expect(() =>
+      canonicalToolConfigJson(
+        {
+          id: 'out_of_limit_open',
+          kind: 'gripper',
+          tcp_offset: [0.01, 0, 0],
+          armd: { gripper_policy: { open_rad: -6.0 } },
+        },
+        'b601dm'
+      )
+    ).toThrow(/limits/);
+    expect(() =>
+      canonicalToolConfigJson(
+        {
+          id: 'out_of_limit_jaw',
+          kind: 'gripper',
+          tcp_offset: [0.01, 0, 0],
+          armd: {
+            gripper_policy: {
+              open_rad: 1.5,
+              jaw_opening_nominal: [
+                [0.0, 0.0],
+                [2.0, 0.065],
+              ],
+            },
+          },
+        },
+        'so101'
+      )
+    ).toThrow(/limits/);
+    expect(() =>
+      canonicalToolConfigJson(
+        { id: 'non_stock_rs_gripper', kind: 'gripper', tcp_offset: [0.01, 0, 0] },
+        'b601rs'
+      )
+    ).toThrow(/no gripper/);
+
+    // M-08: reject leading/trailing whitespace on kind/attach_body and invalid robots in toolDigest & Controls
+    expect(() =>
+      canonicalToolConfigJson({ id: 'ws_kind', kind: ' gripper ', tcp_offset: [0.01, 0, 0] }, 'b601dm')
+    ).toThrow(/kind/);
+    expect(() =>
+      canonicalToolConfigJson(
+        { id: 'ws_attach', kind: 'gripper', attach_body: ' end_link ', tcp_offset: [0.01, 0, 0] },
+        'b601dm'
+      )
+    ).toThrow(/attach_body/);
+    for (const badRobots of ['so101', null, ['unknown_arm'], ['so101']] as any[]) {
+      expect(() =>
+        canonicalToolConfigJson(
+          { id: 'bad_robots', kind: 'gripper', robots: badRobots, tcp_offset: [0.01, 0, 0] },
+          'b601dm'
+        )
+      ).toThrow(/robot/);
+    }
+    const filteredPacks = resolveCompatibleBundleTools(
+      {
+        ...coffeeBundle,
+        robot: 'b601dm',
+        tool_packs: {
+          default: { tool_preset: 'default', tool_manifest: { id: 'default', kind: 'gripper' } },
+          bad_str_robots: {
+            tool_xml: '<mujoco><worldbody/></mujoco>',
+            tool_manifest: { id: 'bad_str_robots', kind: 'gripper', robots: 'so101' as any, tcp_offset: [0.01, 0, 0] },
+          },
+          bad_unknown_robot: {
+            tool_xml: '<mujoco><worldbody/></mujoco>',
+            tool_manifest: { id: 'bad_unknown_robot', kind: 'gripper', robots: ['mars_arm'], tcp_offset: [0.01, 0, 0] },
+          },
+          mismatch_so101: {
+            tool_xml: '<mujoco><worldbody/></mujoco>',
+            tool_manifest: { id: 'mismatch_so101', kind: 'gripper', robots: ['so101'], tcp_offset: [0.01, 0, 0] },
+          },
+        },
+      },
+      'b601dm'
+    );
+    expect(filteredPacks.map((p) => p.id)).toEqual(['default']);
+
+    // M-09: 4-layer union count (8 base + 1 tcp_offset + 24 extra = 33 > 32 rejected; 23 extra = 32 accepted)
+    const pts23 = Array.from({ length: 23 }, (_, i) => [0.02 + i * 0.002, 0.01, 0.01]);
+    const pts24 = Array.from({ length: 24 }, (_, i) => [0.02 + i * 0.002, 0.01, 0.01]);
+    expect(() =>
+      canonicalToolConfigJson(
+        {
+          id: 'ok_32_pts',
+          kind: 'gripper',
+          tcp_offset: [0.01, 0, 0],
+          armd: { extra_check_points_end_m: pts23 as any },
+        },
+        'b601dm'
+      )
+    ).not.toThrow();
+    expect(() =>
+      canonicalToolConfigJson(
+        {
+          id: 'over_32_pts',
+          kind: 'gripper',
+          tcp_offset: [0.01, 0, 0],
+          armd: { extra_check_points_end_m: pts24 as any },
+        },
+        'b601dm'
+      )
+    ).toThrow(/32/);
+
+    // m-05: exact norm boundary without 1e-12 grace
+    expect(() => checkVec3([0.3 + 1e-13, 0, 0], 'tcp_offset', 0.3)).toThrow(/exceeds maximum 0\.30/);
+    expect(() =>
+      checkVec3([0.5 + 1e-13, 0, 0], 'extra_check_points_end_m[0]', 0.5)
+    ).toThrow(/exceeds maximum 0\.50/);
+
+    // --- 2. M-01, M-02, M-03, M-04, m-04, m-06: Real WASM + MuJoCo PhysicsEngineWorker ---
+    const publicWasmPath = path.resolve(process.cwd(), 'public/wasm/armd_core.wasm');
+    const wasmBytes = fs.readFileSync(publicWasmPath);
+    const armdCore = await ArmdCoreWasm.loadFromBytes(wasmBytes);
+    armdCore.versionSync();
+
+    // Real initialized worker (load real bundle, plan path, step simulation)
+    const realWorker = new PhysicsEngineWorker();
+    await realWorker.init('./');
+    const customIoBundle: BundleFile = {
+      ...bundleWithFinray,
+      tool_packs: {
+        ...bundleWithFinray.tool_packs,
+        suction: {
+          tool_xml: '<mujoco><worldbody/></mujoco>',
+          tool_manifest: {
+            id: 'suction',
+            kind: 'suction',
+            tcp_offset: [0, 0, 0.03],
+            io: [
+              { name: 'vacuum_engaged', direction: 'input', default: false },
+              { name: 'vacuum', direction: 'output', default: false },
+            ],
+          },
+        },
+        custom_io: {
+          tool_xml: '<mujoco><worldbody/></mujoco>',
+          tool_manifest: {
+            id: 'custom_io',
+            kind: 'screwdriver',
+            tcp_offset: [0, 0, 0.04],
+            io: [
+              { name: 'custom_sensor', direction: 'input', default: false },
+              { name: 'vacuum_engaged', direction: 'output', default: false },
+            ],
+          },
+        },
+      },
+    };
+    await realWorker.loadBundle(customIoBundle, 42);
+    const realCore = (realWorker as any).armdCore as ArmdCoreWasm;
+    const q0 = [0.0, -1.167, -1.565, 1.435, 0.0, Math.PI / 2];
+    const fk = realCore.fkPoseSync(q0, false);
+    const safeGoal = { xyz: [fk.xyz![0] - 0.02, fk.xyz![1], fk.xyz![2]] as [number, number, number] };
+    const acceptedPlan = realCore.planCartesianSync({ q0_motor: q0, j7: 0, goal: safeGoal, speed_mps: 0.05 });
+    expect(acceptedPlan.ok).toBe(true);
+    const acceptedPathId = acceptedPlan.path_id!;
+
+    // m-04: raw callJson({ op: 'sample_path' }) blocks rejected path IDs
+    const overflowPts: [number, number, number][] = [
+      [0.032, 0.082, 0.022],
+      [0.032, 0.082, -0.022],
+      [0.032, -0.082, 0.022],
+      [0.032, -0.082, -0.022],
+      [0.0, 0.082, 0.022],
+      [0.0, 0.082, -0.022],
+      [0.0, -0.082, 0.022],
+      [0.0, -0.082, -0.022],
+      [0.032, 0.0, 0.022],
+    ];
+    armdCore.initProfileSync('b601dm');
+    expect(armdCore.setToolEnvelopeSync([0.0288, 0, 0], overflowPts, []).ok).toBe(true);
+    armdCore.setKeepoutSync([
+      { name: 'narrow_center_post', min_m: [0.302, -0.01, 0.25], max_m: [0.35, 0.01, 0.32] },
+    ]);
+    const pGood = armdCore.planCartesianSync({ q0_motor: q0, j7: 0, goal: safeGoal, speed_mps: 0.05 });
+    expect(pGood.ok).toBe(true);
+    const pBad = armdCore.planCartesianSync({
+      q0_motor: q0,
+      j7: 0,
+      goal: { xyz: [fk.xyz![0] + 0.02, fk.xyz![1], fk.xyz![2]] },
+      speed_mps: 0.05,
+    });
+    expect(pBad.ok).toBe(false);
+    const rawCallRes = armdCore.callJson<any>({ op: 'sample_path', path_id: pGood.path_id! + 1, t_s: 0.01 });
+    expect(rawCallRes.ok).toBe(false);
+    expect(rawCallRes.code).toBe('WORKSPACE_VIOLATION');
+
+    // M-01 & m-06: failing loadBundle (overflow AABB > 0.50 m AND template recomposition failure)
+    // leaves real model/data steppable AND previously accepted path_id sampleable
+    const badAabbBundle: BundleFile = {
+      ...coffeeBundle,
+      tool_id: 'bad_aabb_tool',
+      tool_manifest: {
+        id: 'bad_aabb_tool',
+        kind: 'gripper',
+        tcp_offset: [0.02, 0, 0],
+        armd: {
+          extra_check_points_end_m: [
+            [0.35, 0.0, 0.0],
+            [0.0, 0.35, 0.0],
+            [0.0, 0.0, 0.2],
+            [-0.01, 0.0, 0.0],
+            [0.0, -0.01, 0.0],
+            [0.0, 0.0, -0.01],
+            [0.05, 0.05, 0.0],
+            [0.05, -0.05, 0.0],
+            [0.1, 0.0, 0.05],
+          ],
+        },
+      },
+      tool_packs: {
+        bad_aabb_tool: {
+          tool_manifest: {
+            id: 'bad_aabb_tool',
+            kind: 'gripper',
+            tcp_offset: [0.02, 0, 0],
+            armd: {
+              extra_check_points_end_m: [
+                [0.35, 0.0, 0.0],
+                [0.0, 0.35, 0.0],
+                [0.0, 0.0, 0.2],
+                [-0.01, 0.0, 0.0],
+                [0.0, -0.01, 0.0],
+                [0.0, 0.0, -0.01],
+                [0.05, 0.05, 0.0],
+                [0.05, -0.05, 0.0],
+                [0.1, 0.0, 0.05],
+              ],
+            },
+          },
+          tool_xml: '<mujoco><worldbody/></mujoco>',
+        },
+      },
+    };
+    await expect(realWorker.loadBundle(badAabbBundle, 42)).rejects.toThrow(/0\.50 m|AABB/);
+    // Actually sample previously accepted path AND step the retained MuJoCo model (m-06)
+    expect(realCore.samplePathSync(acceptedPathId, 0.01).ok).toBe(true);
+    const snapBeforeStep = (realWorker as any).getSnapshot();
+    (realWorker as any).stepSimulation(snapBeforeStep.positions, 0.02);
+    const snapAfterAabbFail = (realWorker as any).getSnapshot();
+    expect(Array.isArray(snapAfterAabbFail.positions)).toBe(true);
+
+    // M-01: template recomposition failure inside loadBundle happens BEFORE initProfileSync/disposeSceneHandles
+    // so prior accepted path AND MuJoCo model/data remain usable
+    const tplBundle: BundleFile = {
+      ...readBundle('template_coffee'),
+      bundle_url: 'bundles/template_coffee/bundle.json',
+    };
+    (realWorker as any).currentConfig = {
+      programId: 'template_coffee',
+      toolId: 'default',
+      speedScale: 0.3,
+      keepoutActive: true,
+      sandboxScene: { dividerHeightMm: 100 },
+    };
+    const origComposeTpl = realCore.composeMjcfSync.bind(realCore);
+    realCore.composeMjcfSync = (() => ({ ok: false, message: 'TPL_COMPOSE_FAIL' })) as any;
+    try {
+      await expect(realWorker.loadBundle(tplBundle, 42)).rejects.toThrow(/TPL_COMPOSE_FAIL|Failed to recompile/);
+    } finally {
+      realCore.composeMjcfSync = origComposeTpl;
+      (realWorker as any).currentConfig = null;
+    }
+    expect(realCore.samplePathSync(acceptedPathId, 0.01).ok).toBe(true);
+    (realWorker as any).stepSimulation((realWorker as any).getSnapshot().positions, 0.02);
+    expect(Array.isArray((realWorker as any).getSnapshot().positions)).toBe(true);
+
+    // M-02: unknown robot profile (e.g. 'b601rs' on pinned WASM) aborts loadBundle without silently keeping old profile
+    await expect(
+      realWorker.loadBundle({ ...coffeeBundle, robot: 'b601rs' as any }, 42)
+    ).rejects.toThrow(/unknown robot profile/i);
+    expect(realCore.samplePathSync(acceptedPathId, 0.01).ok).toBe(true);
+    (realWorker as any).stepSimulation((realWorker as any).getSnapshot().positions, 0.02);
+    expect(Array.isArray((realWorker as any).getSnapshot().positions)).toBe(true);
+
+    // M-03: hotSwapTool updates readOnly inputChannels for setIo
+    await realWorker.hotSwapTool('suction');
+    expect(() => realWorker.setIo('vacuum_engaged', true)).toThrow('IO_READONLY');
+    expect(() => realWorker.setIo('vacuum', true)).not.toThrow();
+    await realWorker.hotSwapTool('custom_io');
+    expect(() => realWorker.setIo('custom_sensor', true)).toThrow('IO_READONLY');
+    expect(() => realWorker.setIo('vacuum_engaged', true)).not.toThrow();
+    await realWorker.hotSwapTool('default');
+    expect(() => realWorker.setIo('custom_sensor', true)).not.toThrow();
+
+    // M-04: hotSwapTool propagates compose failure and setConfig rolls back currentConfig & activeToolId
+    const baseCfg = (realWorker as any).currentConfig ?? {
+      programId: 'level1_coffee',
+      toolId: 'default',
+      speedScale: 0.3,
+      keepoutActive: true,
+    };
+    await realWorker.setConfig(baseCfg);
+    const origCompose = realCore.composeMjcfSync.bind(realCore);
+    realCore.composeMjcfSync = (() => ({ ok: false, message: 'SIMULATED_COMPOSE_FAIL' })) as any;
+    try {
+      await expect(realWorker.hotSwapTool('suction')).rejects.toThrow(/hot-swap|SIMULATED_COMPOSE_FAIL/i);
+      await expect(
+        realWorker.setConfig({ ...baseCfg, programId: 'template_coffee', toolId: 'suction' })
+      ).rejects.toThrow();
+      expect((realWorker as any).activeToolId).toBe('default');
+      expect((realWorker as any).currentConfig).toEqual(baseCfg);
+    } finally {
+      realCore.composeMjcfSync = origCompose;
+    }
+
+    // --- 3. B-01, B-02, B-03, M-05: ArmdLiveAdapter concurrency, snapshot, init/destroy, and cache preservation ---
+    const origFetch = globalThis.fetch;
+    const origWs = (globalThis as any).WebSocket;
+    try {
+      const wsSentByUrl: Array<{ url: string; msg: any }> = [];
+      const httpReqs: Array<{ url: string; method: string; body: string | null }> = [];
+      class MockWs {
+        public static OPEN = 1;
+        public static CLOSED = 3;
+        public readyState = 1;
+        public onopen: any = null;
+        public onmessage: any = null;
+        public onclose: any = null;
+        public onerror: any = null;
+        public url: string;
+        constructor(url: string) {
+          this.url = url;
+          setTimeout(() => {
+            this.onopen?.({});
+            this.onmessage?.({ data: JSON.stringify({ type: 'epoch_sync', epoch_id: 1 }) });
+          }, 0);
+        }
+        send(raw: string) {
+          const msg = JSON.parse(raw);
+          wsSentByUrl.push({ url: this.url, msg });
+          if (msg.type === 'acquire_lease') {
+            setTimeout(() => {
+              this.onmessage?.({
+                data: JSON.stringify({
+                  type: 'lease_granted',
+                  seq: msg.seq,
+                  generation: 1,
+                  client_id: msg.client_id,
+                }),
+              });
+            }, 0);
+          } else if (msg.type === 'command') {
+            setTimeout(() => {
+              this.onmessage?.({
+                data: JSON.stringify({
+                  type: 'command_ack',
+                  request_id: msg.request_id,
+                  ok: true,
+                  holding: true,
+                }),
+              });
+            }, 0);
+          }
+        }
+        close() {
+          this.readyState = 3;
+        }
+      }
+      (globalThis as any).WebSocket = MockWs;
+
+      // B-01 & B-03: runCycle snapshot + switch before first getSnapshot returns
+      let switchOnSnapshot = false;
+      let resolveDelayedSnap!: (r: Response) => void;
+      let adapterB1!: ArmdLiveAdapter;
+      let hideRemoteManifest = false;
+      let failNextActivate = false;
+      let delayedLockResolve: (() => void) | null = null;
+
+      globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(url);
+        const method = init?.method ?? 'GET';
+        httpReqs.push({ url: u, method, body: typeof init?.body === 'string' ? init.body : null });
+        if (u.includes('/api/v1/auth/lock')) {
+          if (delayedLockResolve) {
+            await new Promise<void>((r) => {
+              const prev = delayedLockResolve!;
+              delayedLockResolve = () => {
+                prev();
+                r();
+              };
+            });
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+        }
+        if (u.includes('/api/v1/safety/describe')) {
+          return { ok: true, status: 200, json: async () => ({ device: { follower: 'sim', dof: 7 } }) } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/activate')) {
+          if (failNextActivate) {
+            return { ok: false, status: 503, statusText: 'Busy', json: async () => ({ code: 'SIM_BUSY' }) } as Response;
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/bundle')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              mode: 'sim',
+              robot: 'b601dm',
+              active_scene: bundleWithFinray.scene_id,
+              active_tool: 'soft_finray_gripper',
+              ...(hideRemoteManifest ? {} : { tool_manifest: finrayManifest }),
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/state')) {
+          if (switchOnSnapshot) {
+            return await new Promise<Response>((r) => {
+              resolveDelayedSnap = r;
+            });
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              mode: 'sim',
+              active_scene: bundleWithFinray.scene_id,
+              active_tool: 'soft_finray_gripper',
+              seq: 1,
+              sim_time_s: 0.1,
+              positions: [0, 0, 0, 0, 0, 1.57, 0],
+              tcp: [0.2, 0, 0.2],
+              io: {},
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/observation')) {
+          return { ok: true, status: 200, json: async () => ({ epoch_id: 1, io: {} }) } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+      }) as typeof fetch;
+
+      // M-05: failed loadBundle preserves confirmedSimIdentity so later remote manifest disappearance is caught
+      adapterB1 = new ArmdLiveAdapter();
+      await adapterB1.init('./', { apiBaseUrl: 'http://192.168.42.10:8765' });
+      await adapterB1.loadBundle(bundleWithFinray, 42);
+      await adapterB1.setConfig({ programId: 'template_coffee', toolId: 'soft_finray_gripper', speedScale: 0.3, keepoutActive: false });
+      const firstSimRun = await adapterB1.runSandboxBlocksLive(
+        [{ id: 'b1', kind: 'detect', vision: 'fixed' }],
+        { programId: 'template_coffee', toolId: 'soft_finray_gripper', speedScale: 0.3, keepoutActive: false }
+      );
+      expect(firstSimRun.success).toBe(true);
+      failNextActivate = true;
+      await expect(adapterB1.loadBundle(coffeeBundle, 99)).rejects.toThrow();
+      failNextActivate = false;
+      hideRemoteManifest = true;
+      const afterFailedSwap = await adapterB1.runSandboxBlocksLive(
+        [{ id: 'b1', kind: 'detect', vision: 'fixed' }],
+        { programId: 'template_coffee', toolId: 'soft_finray_gripper', speedScale: 0.3, keepoutActive: false }
+      );
+      expect(afterFailedSwap.success).toBe(false);
+      expect(afterFailedSwap.code).toBe('PLAN_STALE');
+      expect(afterFailedSwap.message).toMatch(/disappeared|missing/);
+      hideRemoteManifest = false;
+
+      // B-03: runCycle snapshots currentConfig at entry so mutating programId mid-flight does not jump to screwdriver/spindle
+      await adapterB1.setConfig({
+        programId: 'template_coffee',
+        toolId: 'soft_finray_gripper',
+        speedScale: 0.3,
+        keepoutActive: false,
+      });
+      wsSentByUrl.length = 0;
+      httpReqs.length = 0;
+      let mutatedCfg = false;
+      const origGetSnap = adapterB1.getSnapshot.bind(adapterB1);
+      adapterB1.getSnapshot = (async (ep?: number) => {
+        if (!mutatedCfg) {
+          mutatedCfg = true;
+          await adapterB1.setConfig({
+            programId: 'screwdriver',
+            toolId: 'soft_finray_gripper',
+            speedScale: 0.3,
+            keepoutActive: false,
+          });
+        }
+        return await origGetSnap(ep);
+      }) as any;
+      const snapCycleRes = await adapterB1.runCycle();
+      expect(snapCycleRes.success).toBe(true);
+      expect(snapCycleRes.stagesCompleted.cup_served).toBe(true);
+      expect(snapCycleRes.stagesCompleted.screw1_fastened).toBeUndefined();
+      expect(httpReqs.some((r) => r.body?.includes('spindle_rpm'))).toBe(false);
+      adapterB1.getSnapshot = origGetSnap;
+
+      // B-01: switching endpoint inside runCycle before snap0 returns sends 0 commands (0 gripper open, 0 stop) to replacement
+      wsSentByUrl.length = 0;
+      httpReqs.length = 0;
+      await adapterB1.setConfig({
+        programId: 'template_coffee',
+        toolId: 'soft_finray_gripper',
+        speedScale: 0.3,
+        keepoutActive: false,
+      });
+      switchOnSnapshot = true;
+      const runCycleRace = adapterB1.runCycle();
+      await new Promise((r) => setTimeout(r, 25));
+      adapterB1.configureEndpoint('http://192.168.42.77:8765');
+      resolveDelayedSnap({
+        ok: true,
+        status: 200,
+        json: async () => ({ mode: 'sim', active_scene: bundleWithFinray.scene_id, active_tool: 'soft_finray_gripper', io: {} }),
+      } as Response);
+      const raceRes = await runCycleRace;
+      expect(raceRes.success).toBe(false);
+      expect(raceRes.code).toBe('ENDPOINT_CHANGED');
+      expect(wsSentByUrl.filter((s) => s.url.includes('192.168.42.77'))).toHaveLength(0);
+      expect(httpReqs.filter((r) => r.url.includes('192.168.42.77'))).toHaveLength(0);
+      switchOnSnapshot = false;
+
+      // B-01 (runSandboxBlocksLive): switching endpoint before snap0 returns sends 0 commands / 0 stop to replacement
+      await adapterB1.init('./', { apiBaseUrl: 'http://192.168.42.10:8765' });
+      await adapterB1.loadBundle(bundleWithFinray, 42);
+      wsSentByUrl.length = 0;
+      httpReqs.length = 0;
+      switchOnSnapshot = true;
+      const blocksRace = adapterB1.runSandboxBlocksLive(
+        [{ id: 'p1', kind: 'move_pose', pose: 'scan' }],
+        { programId: 'template_coffee', toolId: 'soft_finray_gripper', speedScale: 0.3, keepoutActive: false }
+      );
+      await new Promise((r) => setTimeout(r, 25));
+      adapterB1.configureEndpoint('http://192.168.42.78:8765');
+      resolveDelayedSnap({
+        ok: true,
+        status: 200,
+        json: async () => ({ mode: 'sim', active_scene: bundleWithFinray.scene_id, active_tool: 'soft_finray_gripper', io: {} }),
+      } as Response);
+      const blocksRaceRes = await blocksRace;
+      expect(blocksRaceRes.success).toBe(false);
+      expect(blocksRaceRes.code).toBe('ENDPOINT_CHANGED');
+      expect(wsSentByUrl.filter((s) => s.url.includes('192.168.42.78'))).toHaveLength(0);
+      expect(httpReqs.filter((r) => r.url.includes('192.168.42.78'))).toHaveLength(0);
+      switchOnSnapshot = false;
+
+      // B-02: init() increments endpointGeneration synchronously BEFORE awaiting old token lock & before exposing new URL; destroy() increments too
+      (adapterB1 as any).operatorToken = 'tok-old';
+      const genBeforeInit = adapterB1.getEndpointGeneration();
+      let lockPromiseRelease!: () => void;
+      delayedLockResolve = () => {};
+      const lockGate = new Promise<void>((r) => {
+        lockPromiseRelease = r;
+      });
+      const prevFetch = globalThis.fetch;
+      globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(url);
+        if (u.includes('/api/v1/auth/lock')) {
+          await lockGate;
+          return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+        }
+        return await prevFetch(url, init);
+      }) as typeof fetch;
+      const initPromise = adapterB1.init('./', { apiBaseUrl: 'http://192.168.42.88:8765' });
+      expect(adapterB1.getEndpointGeneration()).toBeGreaterThan(genBeforeInit);
+      expect(() => (adapterB1 as any).assertEndpointGeneration(genBeforeInit, 'race')).toThrow(
+        /Endpoint changed during race/
+      );
+      lockPromiseRelease();
+      await initPromise;
+      const genBeforeDestroy = adapterB1.getEndpointGeneration();
+      let releaseDescOnDestroy!: () => void;
+      const descOnDestroyGate = new Promise<void>((r) => {
+        releaseDescOnDestroy = r;
+      });
+      globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(url);
+        if (u.includes('/api/v1/sandbox/bundle')) {
+          await descOnDestroyGate;
+        }
+        return await prevFetch(url, init);
+      }) as typeof fetch;
+      await adapterB1.loadBundle(bundleWithFinray, 42, { skipRemoteActivate: true });
+      const destroyPreflight = adapterB1.runSandboxBlocksLive(
+        [{ id: 'b1', kind: 'detect', vision: 'fixed' }],
+        { programId: 'template_coffee', toolId: 'soft_finray_gripper', speedScale: 0.3, keepoutActive: false }
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      await adapterB1.destroy();
+      expect(adapterB1.getEndpointGeneration()).toBeGreaterThan(genBeforeDestroy);
+      releaseDescOnDestroy();
+      const destroyRaceRes = await destroyPreflight;
+      expect(destroyRaceRes.success).toBe(false);
+      expect(destroyRaceRes.code).toBe('ENDPOINT_CHANGED');
+    } finally {
+      globalThis.fetch = origFetch;
+      (globalThis as any).WebSocket = origWs;
+    }
+
+    // --- 4. m-01, m-02, m-03: sync_tool_packs_and_bundles.mjs ---
+    const armdBinPath = path.resolve(process.cwd(), '../rebot-armd-public/target/debug/armd');
+    const toolsDirPath = path.resolve(process.cwd(), '../rebot-companion/rebot_companion/scenes/builtin/tools');
+    if (fs.existsSync(armdBinPath) && fs.existsSync(toolsDirPath)) {
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-bundles-r2-'));
+      try {
+        const scriptPath = path.resolve(process.cwd(), 'scripts/sync_tool_packs_and_bundles.mjs');
+        const bDir = path.join(tmpRoot, 'public', 'bundles');
+        fs.mkdirSync(path.join(bDir, 'null_packs'), { recursive: true });
+        fs.writeFileSync(
+          path.join(bDir, 'null_packs', 'bundle.json'),
+          JSON.stringify({ bundle_id: 'null_packs', robot: 'b601dm', tool_id: 'default', tool_packs: null })
+        );
+        // m-01: explicit tool_packs: null must fail
+        expect(() =>
+          execFileSync('node', [scriptPath], {
+            cwd: tmpRoot,
+            env: { ...process.env, ARMD_BIN: armdBinPath, REBOT_TOOLS_DIR: toolsDirPath },
+            stdio: 'pipe',
+          })
+        ).toThrow();
+
+        // m-02: SO-101 dangling active tool_id after pruning unsupported packs must fail
+        fs.rmSync(path.join(bDir, 'null_packs'), { recursive: true, force: true });
+        fs.mkdirSync(path.join(bDir, 'so101_dangling'), { recursive: true });
+        fs.writeFileSync(
+          path.join(bDir, 'so101_dangling', 'bundle.json'),
+          JSON.stringify({
+            bundle_id: 'so101_dangling',
+            robot: 'so-arm101',
+            tool_id: 'soft_finray_gripper',
+            tool_packs: { default: { tool_preset: 'default' }, soft_finray_gripper: { stale: true } },
+          })
+        );
+        expect(() =>
+          execFileSync('node', [scriptPath], {
+            cwd: tmpRoot,
+            env: { ...process.env, ARMD_BIN: armdBinPath, REBOT_TOOLS_DIR: toolsDirPath },
+            stdio: 'pipe',
+          })
+        ).toThrow();
+
+        // m-03: atomic rename leaves no .tmp-* leftovers on success
+        fs.rmSync(path.join(bDir, 'so101_dangling'), { recursive: true, force: true });
+        fs.mkdirSync(path.join(bDir, 'clean_so101'), { recursive: true });
+        fs.writeFileSync(
+          path.join(bDir, 'clean_so101', 'bundle.json'),
+          JSON.stringify({
+            bundle_id: 'clean_so101',
+            robot: 'so-arm101',
+            tool_id: 'default',
+            tool_packs: { default: { tool_preset: 'default' } },
+          })
+        );
+        execFileSync('node', [scriptPath], {
+          cwd: tmpRoot,
+          env: { ...process.env, ARMD_BIN: armdBinPath, REBOT_TOOLS_DIR: toolsDirPath },
+          stdio: 'pipe',
+        });
+        const leftovers = fs
+          .readdirSync(path.join(bDir, 'clean_so101'))
+          .filter((f) => f.includes('.tmp-'));
+        expect(leftovers).toHaveLength(0);
       } finally {
         fs.rmSync(tmpRoot, { recursive: true, force: true });
       }

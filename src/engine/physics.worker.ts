@@ -1743,6 +1743,46 @@ export class PhysicsEngineWorker {
     }
   }
 
+  private validateCandidateToolEnvelope(
+    toolManifest?: any,
+    transientPayloadPoints: ReadonlyArray<[number, number, number]> = [],
+    toolXml?: string | null,
+    toolId?: string | null,
+    targetRobot?: string | null
+  ): void {
+    const effectiveToolId = String(toolId ?? this.activeToolId ?? 'default').trim() || 'default';
+    const tmObj =
+      toolManifest && typeof toolManifest === 'object' && !Array.isArray(toolManifest)
+        ? toolManifest
+        : {};
+    const tcpOffset = resolveEffectiveToolTcpOffset(tmObj, toolXml ?? null, effectiveToolId);
+    const permanentPoints = this.getPermanentToolEnvelopePoints(tmObj);
+    const payloadPoints = this.validateEnvelopePoints(
+      transientPayloadPoints,
+      'transient_payload_check_points_end_m'
+    );
+    const unionKeys = new Set<string>();
+    for (const pt of [...permanentPoints, ...payloadPoints]) {
+      unionKeys.add(`${pt[0]},${pt[1]},${pt[2]}`);
+    }
+    if (unionKeys.size > MAX_EXTRA_CHECK_POINTS) {
+      throw new Error(
+        `Combined tool envelope check points (${unionKeys.size}) exceed max ${MAX_EXTRA_CHECK_POINTS}`
+      );
+    }
+    if (this.armdCore) {
+      const checkRes = this.armdCore.validateToolEnvelopeSync(
+        tcpOffset,
+        permanentPoints,
+        payloadPoints,
+        targetRobot
+      );
+      if (!checkRes?.ok) {
+        throw new Error(checkRes?.message || checkRes?.code || 'TOOL_ENVELOPE_REJECTED');
+      }
+    }
+  }
+
   private async recompileBundleScene(
     toolId: string,
     sceneWorldXml: string | null | undefined,
@@ -1789,7 +1829,11 @@ export class PhysicsEngineWorker {
       validateToolAttachBody(toolPack.attach_body);
       resolvedToolTcpOffset = resolveEffectiveToolTcpOffset(toolPack, toolXml, cleanToolId);
       if (toolPack.armd !== undefined && toolPack.armd !== null) {
-        validateArmdOverlay(toolPack.armd, { tcpOffset: resolvedToolTcpOffset, kind });
+        validateArmdOverlay(toolPack.armd, {
+          tcpOffset: resolvedToolTcpOffset,
+          kind,
+          robotId: this.idx?.robot ?? this.currentBundle.robot ?? null,
+        });
       }
       this.getPermanentToolEnvelopePoints(toolPack);
       composeToolManifest = {
@@ -1944,11 +1988,23 @@ export class PhysicsEngineWorker {
       this.removeVfsDirRecursive(mj, `/working/staging/${prevTxId}`);
     }
 
+    const smIo = Array.isArray(this.currentBundle.scene_manifest?.io)
+      ? this.currentBundle.scene_manifest!.io
+      : [];
+    const tmIo = Array.isArray(effectiveTm?.io) ? effectiveTm.io : [];
+    const candidateInputChannels = new Set<string>();
+    for (const ioItem of [...smIo, ...tmIo]) {
+      if (ioItem?.direction === 'input') {
+        candidateInputChannels.add(String(ioItem.name));
+      }
+    }
+
     this.disposeSceneHandles();
     this.model = newModel;
     this.data = newData;
 
-    this.activeToolId = toolId;
+    this.activeToolId = cleanToolId;
+    this.inputChannels = candidateInputChannels;
     if (composeToolManifest) {
       this.currentBundle.tool_manifest = composeToolManifest;
     } else {
@@ -2111,8 +2167,8 @@ export class PhysicsEngineWorker {
         `Keep-out box count (${rawKeepoutBoxes.length}) exceeds max limit of ${MAX_KEEPOUT_BOXES}.`
       );
     }
-    const candidateBaseKeepouts = this.cloneKeepoutBoxes(rawKeepoutBoxes);
-    const candidateTemplatePatchedKeepouts = this.cloneKeepoutBoxes(rawKeepoutBoxes);
+    let candidateBaseKeepouts = this.cloneKeepoutBoxes(rawKeepoutBoxes);
+    let candidateTemplatePatchedKeepouts = this.cloneKeepoutBoxes(rawKeepoutBoxes);
     const candidateTemplateId = this.resolveActiveTemplateId(bundle, null);
     const newPolicyKey = `${bundle.bundle_id}:${bundle.model_onnx_rel ?? ''}:${candidateVideoEmbedding?.encoderOnnxRel ?? ''}:${bundle.mjcf_xml?.length ?? 0}:${JSON.stringify(bundle.policy_manifest ?? null)}`;
 
@@ -2126,6 +2182,20 @@ export class PhysicsEngineWorker {
     for (const ioItem of [...(sm.io || []), ...(tm.io || [])]) {
       candidateIo[String(ioItem.name)] = 'default' in ioItem ? ioItem.default : false;
     }
+
+    const rawRobotHint =
+      bundle.robot ||
+      (typeof bundle.mjcf_xml === 'string' && bundle.mjcf_xml.includes('shoulder_pan')
+        ? 'so-arm101'
+        : 'b601dm');
+    const candidateRobotHint =
+      rawRobotHint.includes('so101') || rawRobotHint.includes('so-arm101')
+        ? 'so-arm101'
+        : rawRobotHint;
+
+    let candidateEffectiveMjcfXml = bundle.mjcf_xml;
+    let candidateWorldXml: string | null = bundle.scene_world_xml ?? null;
+    let candidateAppliedSceneKey: string | null = null;
 
     const cfgTplId = this.currentConfig?.programId;
     const isMatchingCfg = Boolean(
@@ -2144,16 +2214,69 @@ export class PhysicsEngineWorker {
       (matchingCfgScene || matchingCustomKeepouts.length > 0)
     ) {
       const normCfgScene = normalizeSandboxSceneForTemplate(candidateTemplateId, matchingCfgScene);
-      patchSceneWorldXmlAndKeepouts(
+      const patched = patchSceneWorldXmlAndKeepouts(
         bundle.scene_world_xml,
         candidateBaseKeepouts,
         candidateTemplateId,
         normCfgScene,
         matchingCustomKeepouts
       );
+      if (patched.keepouts.length > MAX_KEEPOUT_BOXES) {
+        throw new Error(
+          `Keep-out box count (${patched.keepouts.length}) exceeds max limit of ${MAX_KEEPOUT_BOXES}.`
+        );
+      }
+      validateMjcfXml(patched.xml);
+      const activePackEntry = bundle.tool_packs?.[cleanBundleToolId];
+      const activePreset =
+        !candidateToolXml && activePackEntry?.tool_preset
+          ? activePackEntry.tool_preset
+          : !candidateToolXml &&
+              (cleanBundleToolId === 'default' ||
+                cleanBundleToolId === 'suction' ||
+                cleanBundleToolId === 'screwdriver')
+            ? cleanBundleToolId
+            : undefined;
+      const composeToolManifest =
+        tm && Object.keys(tm).length > 0
+          ? {
+              ...tm,
+              ...(tm.id ? {} : { id: cleanBundleToolId }),
+              tcp_offset: resolveEffectiveToolTcpOffset(tm, candidateToolXml, cleanBundleToolId),
+            }
+          : undefined;
+      const composeRes = this.armdCore.composeMjcfSync({
+        base_xml: bundle.base_xml,
+        scene_world_xml: this.ensureObjectCollisions(patched.xml),
+        tool_preset: activePreset,
+        tool_xml: candidateToolXml ?? undefined,
+        tool_manifest: composeToolManifest,
+      });
+      let recomposedXml = composeRes?.mjcf_xml || composeRes?.xml;
+      if (!composeRes?.ok || !recomposedXml) {
+        throw new Error(composeRes?.message || 'Failed to recompile candidate sandbox scene MJCF.');
+      }
+      if (tm && tm.tcp_offset !== undefined && tm.tcp_offset !== null) {
+        recomposedXml = this.enforceExplicitTcpSitePos(
+          recomposedXml,
+          resolveEffectiveToolTcpOffset(tm, candidateToolXml, cleanBundleToolId)
+        );
+      }
+      candidateEffectiveMjcfXml = recomposedXml;
+      candidateWorldXml = patched.xml;
+      candidateBaseKeepouts = patched.keepouts;
+      candidateTemplatePatchedKeepouts = patched.keepouts;
+      candidateAppliedSceneKey = this.makeSandboxSceneKey(
+        candidateTemplateId,
+        normCfgScene,
+        matchingCustomKeepouts
+      );
+    } else if (candidateTemplateId) {
+      const defaultScene = defaultSandboxSceneForTemplate(candidateTemplateId);
+      candidateAppliedSceneKey = this.makeSandboxSceneKey(candidateTemplateId, defaultScene, []);
     }
 
-    const mjcfInfo = validateMjcfXml(bundle.mjcf_xml);
+    const mjcfInfo = validateMjcfXml(candidateEffectiveMjcfXml);
     if (typeof bundle.base_xml === 'string' && bundle.base_xml.trim().length > 0) {
       validateMjcfXml(bundle.base_xml);
     }
@@ -2201,10 +2324,10 @@ export class PhysicsEngineWorker {
       if (hasSceneMountTarget) {
         if (sceneFiles.length === 0) {
           const fallbackSceneXml =
-            typeof bundle.scene_world_xml === 'string' && bundle.scene_world_xml.trim().length > 0
-              ? bundle.scene_world_xml
+            typeof candidateWorldXml === 'string' && candidateWorldXml.trim().length > 0
+              ? candidateWorldXml
               : !hasToolMountTarget
-                ? bundle.mjcf_xml
+                ? candidateEffectiveMjcfXml
                 : null;
           if (fallbackSceneXml) {
             const fallbackBytes = new TextEncoder().encode(fallbackSceneXml);
@@ -2265,7 +2388,7 @@ export class PhysicsEngineWorker {
         sceneMount: previewSceneMount,
         toolMount: previewToolMount,
         sceneXmlText:
-          (typeof bundle.scene_world_xml === 'string' && bundle.scene_world_xml) ||
+          (typeof candidateWorldXml === 'string' && candidateWorldXml) ||
           (sceneXmlBytes ? dec.decode(sceneXmlBytes) : null),
         toolXmlText:
           bundle.tool_packs?.[bundle.tool_id]?.tool_xml ||
@@ -2276,7 +2399,7 @@ export class PhysicsEngineWorker {
       // Validate combined budgets (including primary XML) & full composed XML reference closure IN MEMORY
       // before any VFS writes or mountedPacks cache mutations
       this.assertCombinedPackBudgetsAndClosure({
-        mjcfXml: bundle.mjcf_xml,
+        mjcfXml: candidateEffectiveMjcfXml,
         mjcfInfo,
         scenePack: preparedScene,
         toolPack: preparedTool,
@@ -2288,15 +2411,31 @@ export class PhysicsEngineWorker {
     } else {
       await validateSandboxPack({
         packId: bundle.scene_id,
-        xml: bundle.mjcf_xml,
+        xml: candidateEffectiveMjcfXml,
         files: [],
         allowedExternalRefs: allowBuiltinSo101 ? BUILTIN_SO101_REL_PATHS : undefined,
         requireRefClosure: true,
       });
     }
 
+    // Pure candidate tool & envelope validation (including overflow AABB limits) AFTER pack/STL checks
+    // and BEFORE any VFS commit, armdCore.initProfileSync, or MuJoCo model/data load/dispose.
+    if (tm && Object.keys(tm).length > 0) {
+      const tmKind = validateToolKind(tm.kind);
+      validateToolAttachBody(tm.attach_body);
+      const tmTcp = resolveEffectiveToolTcpOffset(tm, candidateToolXml, cleanBundleToolId);
+      if (tm.armd !== undefined && tm.armd !== null) {
+        validateArmdOverlay(tm.armd, {
+          tcpOffset: tmTcp,
+          kind: tmKind,
+          robotId: candidateRobotHint,
+        });
+      }
+    }
+    this.validateCandidateToolEnvelope(tm, [], candidateToolXml, cleanBundleToolId, candidateRobotHint);
+
     // Ensure STL meshes, VFS mounts, XML staging, and compiled MJCF succeed atomically BEFORE touching live handles
-    const xmlToLoad = this.ensureObjectCollisions(bundle.mjcf_xml);
+    const xmlToLoad = this.ensureObjectCollisions(candidateEffectiveMjcfXml);
     const mj = this.mujoco;
     let staged: { txId: string; stagingDir: string; stagedXmlPath: string; stagedXml: string } | null = null;
     let newModel: any = null;
@@ -2374,15 +2513,34 @@ export class PhysicsEngineWorker {
           ? 'so-arm101'
           : candidateRobotRaw;
 
+      let profileSwitched = false;
       try {
-        this.armdCore.initProfileSync(candidateRobot);
-        if (rawKeepoutBoxes.length > 0) {
+        const initRes = this.armdCore.initProfileSync(candidateRobot);
+        if (!initRes?.ok) {
+          throw new Error(
+            initRes?.message ||
+              initRes?.code ||
+              `Failed to initialize armdCore profile '${candidateRobot}'`
+          );
+        }
+        profileSwitched = true;
+        if (candidateBaseKeepouts.length > 0 && (matchingCfgScene || matchingCustomKeepouts.length > 0 || rawKeepoutBoxes.length > 0)) {
+          this.installKeepoutsOrThrow(
+            this.currentConfig?.keepoutActive === false ? [] : candidateBaseKeepouts
+          );
+        } else if (rawKeepoutBoxes.length > 0) {
           this.installKeepoutsOrThrow(rawKeepoutBoxes);
         } else {
-          this.armdCore.setKeepoutSync([]);
+          const koRes = this.armdCore.setKeepoutSync([]);
+          if (!koRes?.ok) {
+            throw new Error(koRes?.message || koRes?.code || 'KEEPOUT_REJECTED');
+          }
         }
         this.syncToolEnvelope(tm, [], candidateToolXml, cleanBundleToolId);
-        this.armdCore.resetGuardsSync();
+        const guardRes = this.armdCore.resetGuardsSync();
+        if (!guardRes?.ok) {
+          throw new Error(guardRes?.message || guardRes?.code || 'GUARD_RESET_FAILED');
+        }
       } catch (armdErr) {
         this.removeVfsDirRecursive(mj, staged.stagingDir);
         try {
@@ -2392,7 +2550,7 @@ export class PhysicsEngineWorker {
           newModel.delete();
         } catch (_) {}
         rollbackNewMounts();
-        if (hadPrevBundle) {
+        if (hadPrevBundle && profileSwitched) {
           try {
             this.armdCore.initProfileSync(prevRobot);
             this.armdCore.setKeepoutSync(prevKeepouts);
@@ -2446,13 +2604,20 @@ export class PhysicsEngineWorker {
     this.lastResetSeed = seed;
     this.simGeneration++;
     this.currentBundle = bundle;
+    if (candidateWorldXml !== null && candidateWorldXml !== bundle.scene_world_xml) {
+      this.currentBundle.scene_world_xml = candidateWorldXml;
+      if (!this.currentBundle.scene_manifest) {
+        this.currentBundle.scene_manifest = {};
+      }
+      this.currentBundle.scene_manifest.keepout_boxes = candidateBaseKeepouts;
+    }
     this.activeToolId = cleanBundleToolId;
     this.attachedObject = null;
     this.latched = {};
     this.lastPolicyDebug = null;
     this.activeBlockProgress = null;
     this.rawSceneWorldXml = bundle.scene_world_xml ?? null;
-    this.lastAppliedSceneKey = null;
+    this.lastAppliedSceneKey = candidateAppliedSceneKey;
     this.lastAppliedChaosKey = null;
     this.isNgSampled = false;
     this.activeJitterOffset = [0, 0];
@@ -2477,25 +2642,21 @@ export class PhysicsEngineWorker {
     this.recordBaseBodyPositions();
     this.extractGeomMetas();
 
-    if (this.activeTemplateId) {
-      const defaultScene = defaultSandboxSceneForTemplate(this.activeTemplateId);
-      this.lastAppliedSceneKey = this.makeSandboxSceneKey(this.activeTemplateId, defaultScene, []);
-      if (matchingCfgScene || matchingCustomKeepouts.length > 0) {
-        await this.ensureSandboxSceneComposed(
-          this.activeTemplateId,
-          matchingCfgScene,
-          matchingCustomKeepouts
-        );
-      }
-    }
-
     this.resetScene(seed);
   }
 
   public async hotSwapTool(toolId: string): Promise<void> {
     if (!this.currentBundle || !this.currentBundle.base_xml || !this.armdCore) return;
-    if (this.activeToolId === toolId) return;
-    await this.recompileBundleScene(toolId, this.currentBundle.scene_world_xml, this.lastSeed);
+    const cleanToolId = validatePackId(toolId || 'default', 'tool_id');
+    if (this.activeToolId === cleanToolId) return;
+    const ok = await this.recompileBundleScene(
+      cleanToolId,
+      this.currentBundle.scene_world_xml,
+      this.lastSeed
+    );
+    if (!ok) {
+      throw new Error(`Failed to hot-swap tool to '${cleanToolId}'`);
+    }
   }
 
   public resetScene(seed = 42): void {
@@ -2698,40 +2859,59 @@ export class PhysicsEngineWorker {
     this.targetPositions = this.positions.slice();
 
     if (this.armdCore) {
-      this.armdCore.resetGuardsSync();
+      const guardRes = this.armdCore.resetGuardsSync();
+      if (!guardRes?.ok) {
+        throw new Error(guardRes?.message || guardRes?.code || 'GUARD_RESET_FAILED');
+      }
     }
   }
 
   public async setConfig(config: JobRunConfig): Promise<void> {
+    const prevConfig = this.currentConfig;
+    const prevTemplateId = this.activeTemplateId;
+    const prevToolId = this.activeToolId;
     this.currentConfig = config;
     this.activeTemplateId = this.resolveActiveTemplateId(this.currentBundle, config);
 
-    if (config.toolId && config.toolId !== this.activeToolId && this.currentBundle?.base_xml) {
-      await this.hotSwapTool(config.toolId);
-    }
-
-    if (this.activeTemplateId) {
-      const normScene = normalizeSandboxSceneForTemplate(
-        this.activeTemplateId,
-        config.sandboxScene ?? defaultSandboxSceneForTemplate(this.activeTemplateId)
-      );
-      await this.ensureSandboxSceneComposed(
-        this.activeTemplateId,
-        normScene,
-        config.customKeepoutBoxes ?? []
-      );
-      const expectedChaosKey = `${this.lastResetSeed}|${normScene.jitterMm}|${normScene.ngRatePct}`;
-      if (this.lastAppliedChaosKey !== expectedChaosKey) {
-        this.resetScene(this.lastResetSeed);
+    try {
+      if (config.toolId && config.toolId !== this.activeToolId && this.currentBundle?.base_xml) {
+        await this.hotSwapTool(config.toolId);
       }
-    }
 
-    if (this.armdCore && (this.currentBundle?.scene_manifest?.keepout_boxes || config.customKeepoutBoxes?.length)) {
-      if (config.keepoutActive) {
-        this.installKeepoutsOrThrow(this.getEffectiveKeepouts(config));
-      } else {
-        this.installKeepoutsOrThrow([]);
+      if (this.activeTemplateId) {
+        const normScene = normalizeSandboxSceneForTemplate(
+          this.activeTemplateId,
+          config.sandboxScene ?? defaultSandboxSceneForTemplate(this.activeTemplateId)
+        );
+        await this.ensureSandboxSceneComposed(
+          this.activeTemplateId,
+          normScene,
+          config.customKeepoutBoxes ?? []
+        );
+        const expectedChaosKey = `${this.lastResetSeed}|${normScene.jitterMm}|${normScene.ngRatePct}`;
+        if (this.lastAppliedChaosKey !== expectedChaosKey) {
+          this.resetScene(this.lastResetSeed);
+        }
       }
+
+      if (this.armdCore && (this.currentBundle?.scene_manifest?.keepout_boxes || config.customKeepoutBoxes?.length)) {
+        if (config.keepoutActive) {
+          this.installKeepoutsOrThrow(this.getEffectiveKeepouts(config));
+        } else {
+          this.installKeepoutsOrThrow([]);
+        }
+      }
+    } catch (err) {
+      this.currentConfig = prevConfig;
+      this.activeTemplateId = prevTemplateId;
+      if (this.activeToolId !== prevToolId && this.currentBundle?.base_xml && this.armdCore) {
+        await this.recompileBundleScene(
+          prevToolId,
+          this.currentBundle.scene_world_xml,
+          this.lastSeed
+        ).catch(() => {});
+      }
+      throw err;
     }
   }
 

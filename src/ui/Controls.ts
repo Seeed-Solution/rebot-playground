@@ -15,6 +15,7 @@ import {
   validateReservedDefaultTool,
   validateToolAttachBody,
   validateToolKind,
+  validateToolRobots,
 } from '../adapters/toolDigest.ts';
 import { validatePackId } from '../engine/sandboxSpec.ts';
 import { pick, t, type StringKey } from '../i18n/index.ts';
@@ -868,13 +869,8 @@ export function resolveCompatibleBundleTools(
       if (typeof manifest.id === 'string' && manifest.id.trim().length > 0 && manifest.id.trim() !== cleanId) {
         continue;
       }
-      if (Array.isArray(manifest.robots) && manifest.robots.length > 0) {
-        const compatible = manifest.robots.some(
-          (r: unknown) => normalizeRobotIdForToolDigest(r) === targetRobot
-        );
-        if (!compatible) continue;
-      }
       try {
+        validateToolRobots(manifest.robots, targetRobot, cleanId);
         const kind = validateToolKind(manifest.kind);
         validateToolAttachBody(manifest.attach_body);
         const effectiveTcp = resolveEffectiveToolTcpOffset(manifest, toolXml, cleanId);
@@ -889,6 +885,8 @@ export function resolveCompatibleBundleTools(
             openRad: kind === 'gripper' ? (baseline?.gripper_policy.open_rad ?? null) : null,
             kind,
             baseGripperPolicy: kind === 'gripper' ? (baseline?.gripper_policy ?? null) : null,
+            robotId: targetRobot,
+            gripperLimits: baseline?.gripper_limits ?? null,
           });
         }
         if (manifest.config_digest !== undefined && manifest.config_digest !== null) {

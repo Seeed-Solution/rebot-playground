@@ -20,6 +20,8 @@ export const VALID_HOLDING_MODES = new Set(['torque_and_gap', 'position_gap', 'l
 export const TOOL_CONFIG_DIGEST_RE = /^v1:[0-9a-f]{64}$/;
 
 export interface ImmutableRobotToolBaseline {
+  gripper_limits: [number, number] | null;
+  base_check_points_end_m: ReadonlyArray<[number, number, number]>;
   gripper_policy: {
     closed_rad: number;
     open_rad: number;
@@ -42,12 +44,51 @@ export interface ImmutableRobotToolBaseline {
   };
 }
 
+export const ROBOT_BASE_CHECK_POINTS_END_M: Readonly<Record<string, ReadonlyArray<[number, number, number]>>> = {
+  b601dm: [
+    [-0.16, -0.0925, -0.0347],
+    [-0.16, -0.0925, 0.0347],
+    [-0.16, 0.0925, -0.0347],
+    [-0.16, 0.0925, 0.0347],
+    [0.0, -0.0925, -0.0347],
+    [0.0, -0.0925, 0.0347],
+    [0.0, 0.0925, -0.0347],
+    [0.0, 0.0925, 0.0347],
+  ],
+  b601rs: [
+    [-0.17, -0.09, -0.035],
+    [-0.17, -0.09, 0.035],
+    [-0.17, 0.09, -0.035],
+    [-0.17, 0.09, 0.035],
+    [0.0, -0.09, -0.035],
+    [0.0, -0.09, 0.035],
+    [0.0, 0.09, -0.035],
+    [0.0, 0.09, 0.035],
+  ],
+  so101: [
+    [0.0, 0.0, 0.0],
+    [-0.1, -0.045, -0.035],
+    [-0.1, -0.045, 0.035],
+    [-0.1, 0.045, -0.035],
+    [-0.1, 0.045, 0.035],
+  ],
+  so100: [
+    [0.0, 0.0, 0.0],
+    [-0.1, -0.045, -0.035],
+    [-0.1, -0.045, 0.035],
+    [-0.1, 0.045, -0.035],
+    [-0.1, 0.045, 0.035],
+  ],
+};
+
 /**
  * Immutable per-robot baseline policy and grasp defaults used for canonical hashing.
  * Never sourced from calibrated live `/api/v1/observation/schema` payloads.
  */
 export const IMMUTABLE_ROBOT_TOOL_BASELINES: Readonly<Record<string, ImmutableRobotToolBaseline>> = {
   b601dm: {
+    gripper_limits: [-5.75, 0.1],
+    base_check_points_end_m: ROBOT_BASE_CHECK_POINTS_END_M.b601dm,
     gripper_policy: {
       closed_rad: 0.0,
       open_rad: -5.7,
@@ -70,6 +111,8 @@ export const IMMUTABLE_ROBOT_TOOL_BASELINES: Readonly<Record<string, ImmutableRo
     },
   },
   so101: {
+    gripper_limits: [-0.174533, 1.745329],
+    base_check_points_end_m: ROBOT_BASE_CHECK_POINTS_END_M.so101,
     gripper_policy: {
       closed_rad: 0.0,
       open_rad: 1.5,
@@ -95,6 +138,8 @@ export const IMMUTABLE_ROBOT_TOOL_BASELINES: Readonly<Record<string, ImmutableRo
     },
   },
   so100: {
+    gripper_limits: [-0.174533, 1.745329],
+    base_check_points_end_m: ROBOT_BASE_CHECK_POINTS_END_M.so100,
     gripper_policy: {
       closed_rad: 0.0,
       open_rad: 1.5,
@@ -126,6 +171,57 @@ export function getImmutableRobotToolBaseline(robotId: unknown): ImmutableRobotT
   return Object.prototype.hasOwnProperty.call(IMMUTABLE_ROBOT_TOOL_BASELINES, norm)
     ? IMMUTABLE_ROBOT_TOOL_BASELINES[norm]
     : null;
+}
+
+export function getBaseCheckPointsForRobot(robotId: unknown): ReadonlyArray<[number, number, number]> {
+  const norm = normalizeRobotIdForToolDigest(robotId);
+  return Object.prototype.hasOwnProperty.call(ROBOT_BASE_CHECK_POINTS_END_M, norm)
+    ? ROBOT_BASE_CHECK_POINTS_END_M[norm]
+    : [];
+}
+
+/**
+ * Compute the deduplicated 4-layer union count (`base + tcp_offset + extra_check_points_end_m`)
+ * identically to `ArmConfig::rebuild_effective_check_points` in `rebot-armd-public/src/model.rs`.
+ */
+export function countEffectiveCheckPointsEndM(
+  basePoints: ReadonlyArray<ReadonlyArray<number>>,
+  tcpOffset: ReadonlyArray<number>,
+  extraPoints: ReadonlyArray<ReadonlyArray<number>>
+): number {
+  const tx = Number(tcpOffset[0] ?? 0);
+  const ty = Number(tcpOffset[1] ?? 0);
+  const tz = Number(tcpOffset[2] ?? 0);
+  const hasTcp = tx !== 0 || ty !== 0 || tz !== 0;
+  if (basePoints.length === 0 && !hasTcp && extraPoints.length === 0) {
+    return 0;
+  }
+  const effective: Array<[number, number, number]> = [];
+  const pushUnique = (pt: [number, number, number]) => {
+    const f0 = Math.fround(pt[0]);
+    const f1 = Math.fround(pt[1]);
+    const f2 = Math.fround(pt[2]);
+    if (
+      !effective.some(
+        (e) =>
+          Math.abs(e[0] - f0) <= 1e-6 &&
+          Math.abs(e[1] - f1) <= 1e-6 &&
+          Math.abs(e[2] - f2) <= 1e-6
+      )
+    ) {
+      effective.push([f0, f1, f2]);
+    }
+  };
+  for (const p of basePoints) {
+    pushUnique([Number(p[0]), Number(p[1]), Number(p[2])]);
+  }
+  if (hasTcp) {
+    pushUnique([tx, ty, tz]);
+  }
+  for (const p of extraPoints) {
+    pushUnique([Number(p[0]), Number(p[1]), Number(p[2])]);
+  }
+  return effective.length;
 }
 
 const MANIFEST_TOP_KEYS = new Set([
@@ -246,7 +342,7 @@ export function checkVec3(
   ]);
   if (maxNorm !== undefined) {
     const norm = Math.hypot(coords[0], coords[1], coords[2]);
-    if (norm > maxNorm + 1e-12) {
+    if (norm > maxNorm) {
       throw new Error(`|${name}|=${norm.toFixed(4)} m exceeds maximum ${maxNorm.toFixed(2)} m`);
     }
   }
@@ -258,11 +354,10 @@ export function validateToolKind(kind: unknown): 'gripper' | 'suction' | 'screwd
   if (typeof kind !== 'string') {
     throw new Error(`tool kind must be a string, got ${JSON.stringify(kind)}`);
   }
-  const norm = kind.trim().toLowerCase();
-  if (!VALID_TOOL_KINDS.has(norm)) {
+  if (!VALID_TOOL_KINDS.has(kind)) {
     throw new Error(`Unsupported tool kind '${kind}'; expected gripper, suction, or screwdriver`);
   }
-  return norm as 'gripper' | 'suction' | 'screwdriver';
+  return kind as 'gripper' | 'suction' | 'screwdriver';
 }
 
 export function validateToolAttachBody(attachBody: unknown): string {
@@ -270,11 +365,47 @@ export function validateToolAttachBody(attachBody: unknown): string {
   if (typeof attachBody !== 'string') {
     throw new Error(`attach_body must be a string, got ${JSON.stringify(attachBody)}`);
   }
-  const trimmed = attachBody.trim();
-  if (trimmed.length > 0 && trimmed !== 'end_link') {
-    throw new Error(`Unsupported attach_body '${trimmed}'; only 'end_link' is allowed`);
+  if (attachBody.trim().length === 0) {
+    return '';
   }
-  return trimmed;
+  if (attachBody !== 'end_link') {
+    throw new Error(`Unsupported attach_body '${attachBody}'; only 'end_link' is allowed`);
+  }
+  return 'end_link';
+}
+
+const KNOWN_CANONICAL_ROBOTS = new Set(['b601dm', 'b601rs', 'so101', 'so100']);
+
+export function validateToolRobots(
+  robots: unknown,
+  targetRobot?: string | null,
+  toolId = 'default'
+): string[] {
+  if (robots === undefined) return [];
+  if (!Array.isArray(robots)) {
+    throw new Error(`tool '${toolId}': robots must be an array of robot profile IDs`);
+  }
+  const normalizedList: string[] = [];
+  for (let i = 0; i < robots.length; i++) {
+    const raw = robots[i];
+    if (typeof raw !== 'string') {
+      throw new Error(`tool '${toolId}': robots[${i}] must be a string`);
+    }
+    const norm = normalizeRobotIdForToolDigest(raw);
+    if (!KNOWN_CANONICAL_ROBOTS.has(norm)) {
+      throw new Error(`tool '${toolId}': unknown robot target '${raw}'`);
+    }
+    normalizedList.push(norm);
+  }
+  if (normalizedList.length > 0 && targetRobot) {
+    const normTarget = normalizeRobotIdForToolDigest(targetRobot);
+    if (!normalizedList.includes(normTarget)) {
+      throw new Error(
+        `tool '${toolId}': robot '${normTarget}' is not in supported robots [${normalizedList.join(', ')}]`
+      );
+    }
+  }
+  return normalizedList;
 }
 
 /**
@@ -333,6 +464,12 @@ export function validateReservedDefaultTool(opts: {
       throw new Error(`Reserved tool 'default' manifest id must be 'default', got '${id}'`);
     }
   }
+  if (typeof m.tool_xml === 'string' && m.tool_xml.trim().length > 0) {
+    throw new Error("Reserved tool 'default' cannot specify custom tool_xml");
+  }
+  if (m.tool_xml !== undefined && m.tool_xml !== null && typeof m.tool_xml !== 'string') {
+    throw new Error("Reserved tool 'default' tool_xml must be a string");
+  }
   const kind = validateToolKind(m.kind);
   if (kind !== 'gripper') {
     throw new Error("Stock tool 'default' must have kind 'gripper'");
@@ -344,21 +481,49 @@ export function validateReservedDefaultTool(opts: {
       throw new Error("Stock tool 'default' must have zero tcp_offset");
     }
   }
-  if (typeof m.tcp_site === 'string' && m.tcp_site.trim().length > 0 && m.tcp_site.trim() !== 'tcp') {
+  if (typeof m.tcp_site === 'string' && m.tcp_site.trim() !== 'tcp') {
     throw new Error("Stock tool 'default' cannot override tcp_site");
+  }
+  if (m.tcp_site !== undefined && m.tcp_site !== null && typeof m.tcp_site !== 'string') {
+    throw new Error("Stock tool 'default' tcp_site must be a string");
+  }
+  const nonEmptyArrayFields = [
+    'replace_bodies',
+    'replace_geoms',
+    'replace_equalities',
+    'replace_actuators',
+    'finger_geoms',
+    'io',
+    'assets',
+  ] as const;
+  for (const field of nonEmptyArrayFields) {
+    if (Array.isArray(m[field]) && m[field].length > 0) {
+      throw new Error(
+        `Stock tool 'default' cannot declare custom MJCF composition or hardware directives (${field})`
+      );
+    }
+  }
+  for (const field of ['driven_joint', 'coupled_joint', 'actuator'] as const) {
+    if (m[field] !== undefined && m[field] !== null) {
+      throw new Error(
+        `Stock tool 'default' cannot declare custom MJCF composition or hardware directives (${field})`
+      );
+    }
   }
   if (m.armd !== undefined && m.armd !== null) {
     throw new Error("Stock tool 'default' cannot carry an 'armd' overlay block");
-  }
-  if (Array.isArray(m.io) && m.io.length > 0) {
-    throw new Error("Stock tool 'default' cannot declare external IO channels");
   }
 }
 
 /** Validate piecewise-linear jaw opening pairs `[[rad, opening_m], ...]`. */
 export function validateJawOpeningPoints(
   points: unknown,
-  opts?: { closedRad?: number | null; openRad?: number | null; name?: string }
+  opts?: {
+    closedRad?: number | null;
+    openRad?: number | null;
+    name?: string;
+    gripperLimits?: [number, number] | null;
+  }
 ): Array<[number, number]> {
   const name = opts?.name ?? 'armd.gripper_policy.jaw_opening_nominal';
   if (!Array.isArray(points) || points.length < 2) {
@@ -374,6 +539,15 @@ export function validateJawOpeningPoints(
     const opening = finiteNumber(pair[1], `${name}[${idx}][1]`);
     if (opening < 0 || opening > MAX_JAW_OPENING_M) {
       throw new Error(`${name}[${idx}] opening ${opening} m must be in [0.0, ${MAX_JAW_OPENING_M}]`);
+    }
+    if (opts?.gripperLimits) {
+      const [limMin, limMax] = opts.gripperLimits;
+      const rad32 = Math.fround(rad);
+      if (rad32 < Math.fround(limMin) - 1e-4 || rad32 > Math.fround(limMax) + 1e-4) {
+        throw new Error(
+          `${name}[${idx}] j7 ${rad} outside gripper joint limits [${limMin}, ${limMax}]`
+        );
+      }
     }
     parsed.push([rad, opening]);
   }
@@ -453,7 +627,8 @@ function stripNullishFields(obj: Record<string, any> | null | undefined): Record
 function validateEffectiveGripperPolicy(
   merged: Record<string, any>,
   jawPoints: Array<[number, number]> | null,
-  maxGraspWidthM: number | null
+  maxGraspWidthM: number | null,
+  gripperLimits: [number, number] | null = null
 ): void {
   const closedRad = optFiniteNumber(merged.closed_rad, 'gripper_policy.closed_rad');
   const openRad = optFiniteNumber(merged.open_rad, 'gripper_policy.open_rad');
@@ -482,6 +657,21 @@ function validateEffectiveGripperPolicy(
     'gripper_policy.stream_contact_speed_rad_s'
   );
 
+  if (gripperLimits) {
+    const [limMin, limMax] = gripperLimits;
+    const min32 = Math.fround(limMin);
+    const max32 = Math.fround(limMax);
+    if (closedRad !== null && (Math.fround(closedRad) < min32 || Math.fround(closedRad) > max32)) {
+      throw new Error(
+        `Invalid gripper policy: closed_rad ${closedRad} outside gripper joint limits [${limMin}, ${limMax}]`
+      );
+    }
+    if (openRad !== null && (Math.fround(openRad) < min32 || Math.fround(openRad) > max32)) {
+      throw new Error(
+        `Invalid gripper policy: open_rad ${openRad} outside gripper joint limits [${limMin}, ${limMax}]`
+      );
+    }
+  }
   if (closedRad !== null && openRad !== null && Math.abs(closedRad - openRad) < 0.1) {
     throw new Error('Invalid gripper policy: closed_rad and open_rad must differ by at least 0.1 rad');
   }
@@ -510,7 +700,14 @@ function validateEffectiveGripperPolicy(
       'Invalid gripper policy: max_close_torque_nm, contact_torque_nm, max_lead_rad and stream_contact_speed_rad_s must be positive'
     );
   }
-  if (maxCloseTorque !== null && contactTorque !== null && contactTorque >= maxCloseTorque) {
+  if (
+    maxCloseTorque !== null &&
+    contactTorque !== null &&
+    (contactTorque >= maxCloseTorque ||
+      Math.fround(contactTorque) >= Math.fround(maxCloseTorque) ||
+      toMicroInt(contactTorque, 'contact_torque_nm') >=
+        toMicroInt(maxCloseTorque, 'max_close_torque_nm'))
+  ) {
     throw new Error('Invalid gripper policy: contact_torque_nm must be below max_close_torque_nm');
   }
   const holdingMode =
@@ -526,6 +723,7 @@ function validateEffectiveGripperPolicy(
       closedRad,
       openRad,
       name: 'gripper_policy.jaw_opening_nominal',
+      gripperLimits,
     });
     const wClosed = evalJawOpeningM(jawPoints, closedRad);
     const wOpen = evalJawOpeningM(jawPoints, openRad);
@@ -566,11 +764,15 @@ export function validateArmdOverlay(
     kind?: string | null;
     baseGripperPolicy?: Record<string, any> | null;
     maxGraspWidthM?: number | null;
+    robotId?: string | null;
+    gripperLimits?: [number, number] | null;
+    baseCheckPoints?: ReadonlyArray<[number, number, number]> | null;
   }
 ): ToolArmdOverlay {
-  if (opts?.tcpOffset !== undefined && opts.tcpOffset !== null) {
-    checkVec3(opts.tcpOffset, 'tcp_offset', MAX_TCP_OFFSET_NORM_M);
-  }
+  const tcpCoords =
+    opts?.tcpOffset !== undefined && opts.tcpOffset !== null
+      ? checkVec3(opts.tcpOffset, 'tcp_offset', MAX_TCP_OFFSET_NORM_M)
+      : [0, 0, 0];
   if (!isPlainObject(armd)) {
     throw new Error('armd overlay must be a JSON object');
   }
@@ -585,6 +787,7 @@ export function validateArmdOverlay(
     }
   }
 
+  const parsedExtraPts: [number, number, number][] = [];
   if (armd.extra_check_points_end_m !== undefined && armd.extra_check_points_end_m !== null) {
     const pts = armd.extra_check_points_end_m;
     if (!Array.isArray(pts)) {
@@ -596,7 +799,19 @@ export function validateArmdOverlay(
       );
     }
     for (let idx = 0; idx < pts.length; idx++) {
-      checkVec3(pts[idx], `armd.extra_check_points_end_m[${idx}]`, MAX_CHECK_POINT_NORM_M);
+      parsedExtraPts.push(
+        checkVec3(pts[idx], `armd.extra_check_points_end_m[${idx}]`, MAX_CHECK_POINT_NORM_M)
+      );
+    }
+  }
+  const basePts =
+    opts?.baseCheckPoints ?? (opts?.robotId ? getBaseCheckPointsForRobot(opts.robotId) : []);
+  if (basePts.length > 0) {
+    const effCount = countEffectiveCheckPointsEndM(basePts, tcpCoords, parsedExtraPts);
+    if (effCount > MAX_EXTRA_CHECK_POINTS) {
+      throw new Error(
+        `effective check_points_end_m count ${effCount} (base ${basePts.length} + tcp_offset + extra) exceeds limit ${MAX_EXTRA_CHECK_POINTS}`
+      );
     }
   }
 
@@ -666,15 +881,40 @@ export function validateArmdOverlay(
       contactTorque ?? optFiniteNumber(baseGp?.contact_torque_nm, 'base.contact_torque_nm');
     const effMaxCloseTorque =
       maxCloseTorque ?? optFiniteNumber(baseGp?.max_close_torque_nm, 'base.max_close_torque_nm');
+    const resolvedGripperLimits =
+      opts?.gripperLimits ??
+      (opts?.robotId ? getImmutableRobotToolBaseline(opts.robotId)?.gripper_limits ?? null : null);
+    if (resolvedGripperLimits) {
+      const [limMin, limMax] = resolvedGripperLimits;
+      const min32 = Math.fround(limMin);
+      const max32 = Math.fround(limMax);
+      if (effClosed !== null && (Math.fround(effClosed) < min32 || Math.fround(effClosed) > max32)) {
+        throw new Error(
+          `armd.gripper_policy.closed_rad ${effClosed} outside gripper joint limits [${limMin}, ${limMax}]`
+        );
+      }
+      if (effOpen !== null && (Math.fround(effOpen) < min32 || Math.fround(effOpen) > max32)) {
+        throw new Error(
+          `armd.gripper_policy.open_rad ${effOpen} outside gripper joint limits [${limMin}, ${limMax}]`
+        );
+      }
+    }
     if (
       effContactTorque !== null &&
       effMaxCloseTorque !== null &&
-      effContactTorque >= effMaxCloseTorque
+      (effContactTorque >= effMaxCloseTorque ||
+        Math.fround(effContactTorque) >= Math.fround(effMaxCloseTorque) ||
+        toMicroInt(effContactTorque, 'armd.gripper_policy.contact_torque_nm') >=
+          toMicroInt(effMaxCloseTorque, 'armd.gripper_policy.max_close_torque_nm'))
     ) {
       throw new Error('armd.gripper_policy.contact_torque_nm must be < max_close_torque_nm');
     }
     if (gp.jaw_opening_nominal !== undefined && gp.jaw_opening_nominal !== null) {
-      validateJawOpeningPoints(gp.jaw_opening_nominal, { closedRad: effClosed, openRad: effOpen });
+      validateJawOpeningPoints(gp.jaw_opening_nominal, {
+        closedRad: effClosed,
+        openRad: effOpen,
+        gripperLimits: resolvedGripperLimits,
+      });
     }
   }
 
@@ -692,8 +932,8 @@ export function validateArmdOverlay(
       throw new Error(`armd.grasp.max_grasp_width_m=${maxW} must be in [0.0, ${MAX_JAW_OPENING_M}]`);
     }
     const graspH = optFiniteNumber(grasp.grasp_height_m, 'armd.grasp.grasp_height_m');
-    if (graspH !== null && graspH < 0) {
-      throw new Error('armd.grasp.grasp_height_m must be >= 0');
+    if (graspH !== null && (graspH < 0.005 || graspH > 0.2)) {
+      throw new Error('armd.grasp.grasp_height_m must be in [0.005, 0.2] m');
     }
     const edgeToLow = optFiniteNumber(grasp.edge_to_low_m, 'armd.grasp.edge_to_low_m');
     if (edgeToLow !== null && (edgeToLow < MIN_EDGE_TO_LOW_M || edgeToLow > MAX_EDGE_TO_LOW_M)) {
@@ -738,7 +978,8 @@ function canonicalGripperPolicy(
   armdGp: Record<string, any> | null | undefined,
   resolvedGripperPolicy: Record<string, any> | null | undefined,
   isStock: boolean,
-  maxGraspWidthM: number | null
+  maxGraspWidthM: number | null,
+  gripperLimits: [number, number] | null = null
 ): Record<string, any> | null {
   if (!armdGp && !resolvedGripperPolicy) return null;
   const merged: Record<string, any> = {
@@ -791,7 +1032,7 @@ function canonicalGripperPolicy(
       .sort((a, b) => a[0] - b[0] || a[1] - b[1]);
   }
 
-  validateEffectiveGripperPolicy(merged, jawFloatPairs, maxGraspWidthM);
+  validateEffectiveGripperPolicy(merged, jawFloatPairs, maxGraspWidthM, gripperLimits);
 
   let holdingMode: string | null = null;
   if (merged.holding_mode !== undefined && merged.holding_mode !== null) {
@@ -867,10 +1108,13 @@ export function canonicalToolConfigPayload(
   const toolId = String(manifest.id || 'default').trim() || 'default';
   const kind = validateToolKind(manifest.kind);
   validateToolAttachBody(manifest.attach_body);
+  validateToolRobots(manifest.robots, robot, toolId);
   const isStock = toolId === 'default';
 
   if (isStock) {
     validateReservedDefaultTool({ manifest, toolXml: opts?.toolXml ?? null });
+  } else if (robot === 'b601rs' && kind === 'gripper') {
+    throw new Error(`tool '${toolId}' has kind 'gripper' but profile 'b601rs' has no gripper joint`);
   }
   const tcpCoords = resolveEffectiveToolTcpOffset(manifest, opts?.toolXml, toolId);
   if (isStock && (tcpCoords[0] !== 0 || tcpCoords[1] !== 0 || tcpCoords[2] !== 0)) {
@@ -883,6 +1127,7 @@ export function canonicalToolConfigPayload(
   ];
 
   const baseline = getImmutableRobotToolBaseline(robot);
+  const baseCheckPoints = getBaseCheckPointsForRobot(robot);
   const armdRaw = manifest.armd;
   if (armdRaw !== undefined && armdRaw !== null) {
     validateArmdOverlay(armdRaw, {
@@ -891,7 +1136,17 @@ export function canonicalToolConfigPayload(
       openRad: kind === 'gripper' ? (baseline?.gripper_policy.open_rad ?? null) : null,
       kind,
       baseGripperPolicy: kind === 'gripper' ? (baseline?.gripper_policy ?? null) : null,
+      robotId: robot,
+      gripperLimits: baseline?.gripper_limits ?? null,
+      baseCheckPoints,
     });
+  } else if (baseCheckPoints.length > 0) {
+    const effCount = countEffectiveCheckPointsEndM(baseCheckPoints, tcpCoords, []);
+    if (effCount > MAX_EXTRA_CHECK_POINTS) {
+      throw new Error(
+        `effective check_points_end_m count ${effCount} exceeds limit ${MAX_EXTRA_CHECK_POINTS}`
+      );
+    }
   }
   const armdMap: Record<string, any> = isPlainObject(armdRaw) ? armdRaw : {};
 
@@ -973,7 +1228,13 @@ export function canonicalToolConfigPayload(
     const baseGp = resolvedGripperPolicy
       ? { ...(baseline?.gripper_policy ?? {}), ...stripNullishFields(resolvedGripperPolicy) }
       : (baseline?.gripper_policy ?? null);
-    gripperPolicyOut = canonicalGripperPolicy(armdGp, baseGp, isStock, maxGraspWidthM);
+    gripperPolicyOut = canonicalGripperPolicy(
+      armdGp,
+      baseGp,
+      isStock,
+      maxGraspWidthM,
+      baseline?.gripper_limits ?? null
+    );
   }
 
   return {
