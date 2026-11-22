@@ -966,7 +966,13 @@ describe('ArmdLiveAdapter Relative URLs & Lease Logic', () => {
           return {
             ok: true,
             status: 200,
-            json: async () => ({ mode: 'sim', epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }),
+            json: async () => ({
+              mode: 'sim',
+              device: { follower: 'sim', dof: 7 },
+              active_tool: 'default',
+              epoch_id: 1,
+              positions: [0, 0, 0, 0, 0, 0, 0],
+            }),
           } as any;
         }
         return { ok: true, status: 200, json: async () => ({}) } as any;
@@ -1358,9 +1364,56 @@ describe('ArmdLiveAdapter Relative URLs & Lease Logic', () => {
         }
       }
 
+      let expectedToolForSchema = 'wide_cup_gripper';
       (globalThis as any).WebSocket = MockWsTasks;
       globalThis.fetch = (async (url: any) => {
         const u = String(url);
+        if (u.includes('api/v1/observation/schema')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              robot: 'b601dm',
+              dof: 7,
+              active_tool: {
+                schema_version: 1,
+                id: expectedToolForSchema,
+                is_stock: expectedToolForSchema === 'default',
+                kind:
+                  expectedToolForSchema === 'screwdriver'
+                    ? 'screwdriver'
+                    : expectedToolForSchema === 'suction'
+                      ? 'suction'
+                      : 'gripper',
+                tcp_offset_m: [0, 0, 0],
+                config_digest: `v1:${'a'.repeat(64)}`,
+                pack_digest: null,
+                commissioning_required: expectedToolForSchema !== 'default',
+              },
+            }),
+          } as any;
+        }
+        if (u.includes('api/v1/sandbox/bundle')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              mode: 'sim',
+              robot: 'b601dm',
+              active_tool: expectedToolForSchema,
+              tool_manifest: {
+                id: expectedToolForSchema,
+                kind:
+                  expectedToolForSchema === 'screwdriver'
+                    ? 'screwdriver'
+                    : expectedToolForSchema === 'suction'
+                      ? 'suction'
+                      : 'gripper',
+                tcp_offset: [0, 0, 0],
+              },
+            }),
+          } as any;
+        }
         if (
           u.includes('api/v1/safety/describe') ||
           u.includes('api/v1/sandbox/state') ||
@@ -1369,13 +1422,20 @@ describe('ArmdLiveAdapter Relative URLs & Lease Logic', () => {
           return {
             ok: true,
             status: 200,
-            json: async () => ({ mode: 'sim', epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }),
+            json: async () => ({
+              mode: 'sim',
+              device: { follower: 'sim', dof: 7 },
+              active_tool: expectedToolForSchema,
+              epoch_id: 1,
+              positions: [0, 0, 0, 0, 0, 0, 0],
+            }),
           } as any;
         }
         return { ok: true, status: 200, json: async () => ({}) } as any;
       }) as any;
 
       // 1. Coffee task
+      expectedToolForSchema = 'wide_cup_gripper';
       const coffeeAdapter = new ArmdLiveAdapter();
       await coffeeAdapter.init('./');
       await coffeeAdapter.setConfig({
@@ -1395,6 +1455,7 @@ describe('ArmdLiveAdapter Relative URLs & Lease Logic', () => {
       await coffeeAdapter.destroy();
 
       // 2. SO-ARM101 pick task
+      expectedToolForSchema = 'default';
       const so101Adapter = new ArmdLiveAdapter();
       await so101Adapter.init('./');
       await so101Adapter.setConfig({
@@ -1416,6 +1477,7 @@ describe('ArmdLiveAdapter Relative URLs & Lease Logic', () => {
       await so101Adapter.destroy();
 
       // 3. Screwdriver task
+      expectedToolForSchema = 'screwdriver';
       const screwAdapter = new ArmdLiveAdapter();
       await screwAdapter.init('./');
       await screwAdapter.setConfig({
@@ -1437,6 +1499,7 @@ describe('ArmdLiveAdapter Relative URLs & Lease Logic', () => {
       await screwAdapter.destroy();
 
       // 4. PCB / level 3 task
+      expectedToolForSchema = 'suction';
       const pcbAdapter = new ArmdLiveAdapter();
       await pcbAdapter.init('./');
       await pcbAdapter.setConfig({
@@ -1458,6 +1521,7 @@ describe('ArmdLiveAdapter Relative URLs & Lease Logic', () => {
       await pcbAdapter.destroy();
 
       // 5. Level 4 inspection: missing fixture_test_pass in snapshot I/O returns INVALID_COMMAND
+      expectedToolForSchema = 'suction';
       const inspAdapter = new ArmdLiveAdapter();
       await inspAdapter.init('./');
       await inspAdapter.setConfig({
@@ -1606,7 +1670,13 @@ describe('ArmdLiveAdapter Relative URLs & Lease Logic', () => {
           return {
             ok: true,
             status: 200,
-            json: async () => ({ mode: 'sim', epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }),
+            json: async () => ({
+              mode: 'sim',
+              device: { follower: 'sim', dof: 7 },
+              active_tool: 'default',
+              epoch_id: 1,
+              positions: [0, 0, 0, 0, 0, 0, 0],
+            }),
           } as any;
         }
         return { ok: true, status: 200, json: async () => ({}) } as any;
@@ -1733,7 +1803,13 @@ describe('ArmdLiveAdapter Relative URLs & Lease Logic', () => {
           return {
             ok: true,
             status: 200,
-            json: async () => ({ mode: 'sim', epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }),
+            json: async () => ({
+              mode: 'sim',
+              device: { follower: 'sim', dof: 7 },
+              active_tool: 'default',
+              epoch_id: 1,
+              positions: [0, 0, 0, 0, 0, 0, 0],
+            }),
           } as any;
         }
         return { ok: true, status: 200, json: async () => ({}) } as any;

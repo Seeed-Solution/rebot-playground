@@ -1,0 +1,2263 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { ArmdLiveAdapter } from '../src/adapters/ArmdLiveAdapter.ts';
+import {
+  canonicalToolConfigJson,
+  computeToolConfigDigest,
+  computeToolConfigDigestSync,
+  resolveEffectiveToolTcpOffset,
+  toMicroInt,
+  validateArmdOverlay,
+  validateReservedDefaultTool,
+} from '../src/adapters/toolDigest.ts';
+import type { BundleFile, ToolManifest } from '../src/adapters/types.ts';
+import { ArmdCoreWasm } from '../src/engine/armdCore.ts';
+import { PhysicsEngineWorker } from '../src/engine/physics.worker.ts';
+import {
+  ALL_CONTROLS,
+  buildSlotControls,
+  resolveCompatibleBundleTools,
+} from '../src/ui/Controls.ts';
+
+const BUNDLES_DIR = path.resolve(process.cwd(), 'public/bundles');
+const COMPANION_TOOLS_DIR = path.resolve(
+  process.cwd(),
+  '../rebot-companion/rebot_companion/scenes/builtin/tools'
+);
+
+const FINRAY_EXPECTED_DIGEST =
+  'v1:f9c8d5027b44c3a8083d8975e3e2bedd7e17cf06fb31f6dd887fc31931797289';
+
+const FINRAY_EXPECTED_JSON =
+  '{"contact_opening_um":3600,' +
+  '"dynamics":{"com_moment_delta_unm":18000,"mass_delta_mg":35000},' +
+  '"edge_to_low_um":null,' +
+  '"extra_points_um":[' +
+  '[0,-82000,-22000],[0,-82000,22000],[0,82000,-22000],[0,82000,22000],' +
+  '[32000,-82000,-22000],[32000,-82000,22000],[32000,0,-22000],[32000,0,22000],' +
+  '[32000,82000,-22000],[32000,82000,22000]' +
+  '],' +
+  '"grasp_height_um":15000,' +
+  '"gripper_policy":{"closed_urad":0,"contact_torque_unm":600000,"holding_gap_urad":300000,' +
+  '"holding_load_fraction_um":null,"holding_mode":"torque_and_gap","holding_torque_unm":66700,' +
+  '"jaw_opening_nominal":[[-5700000,88600],[0,3600]],' +
+  '"max_close_torque_unm":1000000,"max_lead_urad":350000,"open_urad":-5700000,"squeeze_urad":150000},' +
+  '"kind":"gripper",' +
+  '"max_grasp_width_um":75000,' +
+  '"physical_contact_um":[28800,0,0],' +
+  '"robot_id":"b601dm",' +
+  '"tcp_offset_um":[28800,0,0],' +
+  '"tool_id":"soft_finray_gripper",' +
+  '"v":1}';
+
+const DEFAULT_EXPECTED_DIGEST =
+  'v1:97ff8001c17e21a10f0c931edc1eebfdb436e80287cb4e87694cb31469febe73';
+
+const DEFAULT_EXPECTED_JSON =
+  '{"contact_opening_um":0,' +
+  '"dynamics":null,' +
+  '"edge_to_low_um":2300,' +
+  '"extra_points_um":[],' +
+  '"grasp_height_um":15000,' +
+  '"gripper_policy":{"closed_urad":0,"contact_torque_unm":600000,"holding_gap_urad":300000,' +
+  '"holding_load_fraction_um":null,"holding_mode":"torque_and_gap","holding_torque_unm":66700,"jaw_opening_nominal":null,' +
+  '"max_close_torque_unm":1000000,"max_lead_urad":350000,"open_urad":-5700000,"squeeze_urad":150000},' +
+  '"kind":"gripper",' +
+  '"max_grasp_width_um":75000,' +
+  '"physical_contact_um":[0,0,0],' +
+  '"robot_id":"b601dm",' +
+  '"tcp_offset_um":[0,0,0],' +
+  '"tool_id":"default",' +
+  '"v":1}';
+
+const SO101_DEFAULT_EXPECTED_DIGEST =
+  'v1:84a3e85c85c3fcd06a3a279eaf37607054832fec3be46bc1bdf010dbe5fe4abd';
+
+const SO101_DEFAULT_EXPECTED_JSON =
+  '{"contact_opening_um":0,' +
+  '"dynamics":null,' +
+  '"edge_to_low_um":null,' +
+  '"extra_points_um":[],' +
+  '"grasp_height_um":15000,' +
+  '"gripper_policy":{"closed_urad":0,"contact_torque_unm":null,"holding_gap_urad":80000,' +
+  '"holding_load_fraction_um":180000,"holding_mode":"load_and_gap","holding_torque_unm":0,"jaw_opening_nominal":[[0,0],[1500000,65000]],' +
+  '"max_close_torque_unm":null,"max_lead_urad":null,"open_urad":1500000,"squeeze_urad":50000},' +
+  '"kind":"gripper",' +
+  '"max_grasp_width_um":65000,' +
+  '"physical_contact_um":[0,0,0],' +
+  '"robot_id":"so101",' +
+  '"tcp_offset_um":[0,0,0],' +
+  '"tool_id":"default",' +
+  '"v":1}';
+
+const SO100_DEFAULT_EXPECTED_DIGEST =
+  'v1:1089ccb85e2418e52abf935a55a953542364deacf44d2cba2fbc57d2f226373b';
+
+const SO100_DEFAULT_EXPECTED_JSON =
+  '{"contact_opening_um":0,' +
+  '"dynamics":null,' +
+  '"edge_to_low_um":null,' +
+  '"extra_points_um":[],' +
+  '"grasp_height_um":15000,' +
+  '"gripper_policy":{"closed_urad":0,"contact_torque_unm":null,"holding_gap_urad":80000,' +
+  '"holding_load_fraction_um":180000,"holding_mode":"load_and_gap","holding_torque_unm":0,"jaw_opening_nominal":[[0,0],[1500000,65000]],' +
+  '"max_close_torque_unm":null,"max_lead_urad":null,"open_urad":1500000,"squeeze_urad":50000},' +
+  '"kind":"gripper",' +
+  '"max_grasp_width_um":65000,' +
+  '"physical_contact_um":[0,0,0],' +
+  '"robot_id":"so100",' +
+  '"tcp_offset_um":[0,0,0],' +
+  '"tool_id":"default",' +
+  '"v":1}';
+
+const SO101_INHERITED_GRIPPER_EXPECTED_DIGEST =
+  'v1:828dbfbee398d5e8a1e815b7b2a5716977e27061dbe7ea7b153f2db1df10428e';
+
+const SO101_INHERITED_GRIPPER_EXPECTED_JSON =
+  '{"contact_opening_um":null,' +
+  '"dynamics":null,' +
+  '"edge_to_low_um":null,' +
+  '"extra_points_um":[],' +
+  '"grasp_height_um":15000,' +
+  '"gripper_policy":{"closed_urad":0,"contact_torque_unm":null,"holding_gap_urad":80000,' +
+  '"holding_load_fraction_um":180000,"holding_mode":"load_and_gap","holding_torque_unm":0,"jaw_opening_nominal":[[0,0],[1500000,65000]],' +
+  '"max_close_torque_unm":null,"max_lead_urad":null,"open_urad":1500000,"squeeze_urad":50000},' +
+  '"kind":"gripper",' +
+  '"max_grasp_width_um":65000,' +
+  '"physical_contact_um":null,' +
+  '"robot_id":"so101",' +
+  '"tcp_offset_um":[20000,0,0],' +
+  '"tool_id":"so101_inherited_gripper",' +
+  '"v":1}';
+
+// R4 M10: cross-runtime Rust armd --tool-info vector for non-stock gripper inheriting SO-100 defaults
+const SO100_INHERITED_GRIPPER_EXPECTED_DIGEST =
+  'v1:95ef445a13db038a1cc14a7c25e7e088a1ac4b828c91232bc1dfa819396dad61';
+
+const SO100_INHERITED_GRIPPER_EXPECTED_JSON =
+  '{"contact_opening_um":null,' +
+  '"dynamics":null,' +
+  '"edge_to_low_um":null,' +
+  '"extra_points_um":[],' +
+  '"grasp_height_um":15000,' +
+  '"gripper_policy":{"closed_urad":0,"contact_torque_unm":null,"holding_gap_urad":80000,' +
+  '"holding_load_fraction_um":180000,"holding_mode":"load_and_gap","holding_torque_unm":0,"jaw_opening_nominal":[[0,0],[1500000,70000]],' +
+  '"max_close_torque_unm":null,"max_lead_urad":null,"open_urad":1500000,"squeeze_urad":50000},' +
+  '"kind":"gripper",' +
+  '"max_grasp_width_um":65000,' +
+  '"physical_contact_um":null,' +
+  '"robot_id":"so100",' +
+  '"tcp_offset_um":[20000,0,0],' +
+  '"tool_id":"so100_inherited_gripper",' +
+  '"v":1}';
+
+const B601RS_NO_GRIPPER_EXPECTED_DIGEST =
+  'v1:940a10d6d0dadaa2c6d2fdf7771cb8e226805c3300233dff9661fc5b8cf89636';
+
+const B601RS_NO_GRIPPER_EXPECTED_JSON =
+  '{"contact_opening_um":0,' +
+  '"dynamics":null,' +
+  '"edge_to_low_um":null,' +
+  '"extra_points_um":[],' +
+  '"grasp_height_um":null,' +
+  '"gripper_policy":null,' +
+  '"kind":"gripper",' +
+  '"max_grasp_width_um":null,' +
+  '"physical_contact_um":[0,0,0],' +
+  '"robot_id":"b601rs",' +
+  '"tcp_offset_um":[0,0,0],' +
+  '"tool_id":"default",' +
+  '"v":1}';
+
+/** Self-contained canonical fixture so tests never depend on sibling ../rebot-companion checkout (m3). */
+const SOFT_FINRAY_TOOL_FIXTURE: ToolManifest = {
+  id: 'soft_finray_gripper',
+  name: 'Soft FinRay Parallel Gripper (Plan A)',
+  kind: 'gripper',
+  version: '1.0.0',
+  description:
+    'FinRay compliant fingers (332000195) on rigid mounts (332000196) bolted to stock B601-DM 2-SLIDER-FIX (10x15mm M3). +28.8mm tip extension, 3.6mm closed gap.',
+  tool_xml: 'tool.xml',
+  robots: ['b601dm'],
+  attach_body: 'end_link',
+  replace_bodies: ['finger_left', 'finger_right'],
+  replace_geoms: [],
+  replace_equalities: ['jaw_coupling'],
+  replace_actuators: ['m7'],
+  driven_joint: 'finray_jaw_left',
+  coupled_joint: 'finray_jaw_right',
+  actuator: 'm7_finray',
+  motor_to_joint_scale: -0.007456140350877194,
+  finger_geoms: [
+    'finray_left_tip',
+    'finray_left_body',
+    'finray_right_tip',
+    'finray_right_body',
+  ],
+  tcp_site: 'finray_tcp',
+  tcp_offset: [0.0288, 0.0, 0.0],
+  io: [],
+  assets: [],
+  armd: {
+    extra_check_points_end_m: [
+      [0.032, 0.082, 0.022],
+      [0.032, 0.082, -0.022],
+      [0.032, -0.082, 0.022],
+      [0.032, -0.082, -0.022],
+      [0.032, 0.0, 0.022],
+      [0.032, 0.0, -0.022],
+      [0.0, 0.082, 0.022],
+      [0.0, 0.082, -0.022],
+      [0.0, -0.082, 0.022],
+      [0.0, -0.082, -0.022],
+    ],
+    physical_contact_end_m: [0.0288, 0.0, 0.0],
+    contact_opening_m: 0.0036,
+    dynamics: {
+      mass_delta_kg: 0.035,
+      com_moment_delta_nm: 0.018,
+    },
+    gripper_policy: {
+      jaw_opening_nominal: [
+        [-5.7, 0.0886],
+        [0.0, 0.0036],
+      ],
+      holding_gap_rad: 0.3,
+      holding_torque_nm: 0.0667,
+      contact_torque_nm: 0.6,
+      squeeze_rad: 0.15,
+      max_close_torque_nm: 1.0,
+    },
+    grasp: {
+      max_grasp_width_m: 0.075,
+      grasp_height_m: 0.015,
+      edge_to_low_m: null,
+    },
+  },
+};
+
+function readBundle(name: string): BundleFile {
+  return JSON.parse(
+    fs.readFileSync(path.join(BUNDLES_DIR, name, 'bundle.json'), 'utf8')
+  ) as BundleFile;
+}
+
+function readOptionalCompanionTool(id: string): ToolManifest | null {
+  const p = path.join(COMPANION_TOOLS_DIR, id, 'tool.json');
+  if (!fs.existsSync(p)) return null;
+  return JSON.parse(fs.readFileSync(p, 'utf8')) as ToolManifest;
+}
+
+interface MockNode {
+  tagName: string;
+  attrs: Record<string, string>;
+  children: Array<MockNode | string>;
+  disabled: boolean;
+  className: string;
+  listeners: Map<string, Array<(ev: any) => void>>;
+  setAttribute(k: string, v: string): void;
+  getAttribute(k: string): string | null;
+  append(...items: Array<MockNode | string>): void;
+  addEventListener(type: string, fn: (ev: any) => void): void;
+  dispatchEvent(ev: { type: string; bubbles?: boolean }): boolean;
+  click(): void;
+  textContent: string;
+}
+
+function makeMockNode(tagName: string): MockNode {
+  const attrs: Record<string, string> = {};
+  const children: Array<MockNode | string> = [];
+  const listeners = new Map<string, Array<(ev: any) => void>>();
+  const node: MockNode = {
+    tagName: tagName.toUpperCase(),
+    attrs,
+    children,
+    disabled: false,
+    className: '',
+    listeners,
+    setAttribute(k: string, v: string) {
+      attrs[k] = String(v);
+      if (k === 'class') node.className = String(v);
+    },
+    getAttribute(k: string) {
+      return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null;
+    },
+    append(...items: Array<MockNode | string>) {
+      children.push(...items);
+    },
+    addEventListener(type: string, fn: (ev: any) => void) {
+      const list = listeners.get(type) ?? [];
+      list.push(fn);
+      listeners.set(type, list);
+    },
+    dispatchEvent(ev: { type: string; bubbles?: boolean }) {
+      const eventObj = { target: node, ...ev };
+      for (const fn of listeners.get(ev.type) ?? []) fn(eventObj);
+      return true;
+    },
+    click() {
+      node.dispatchEvent({ type: 'click', bubbles: true });
+    },
+    get textContent(): string {
+      return children.map((c) => (typeof c === 'string' ? c : c.textContent)).join('');
+    },
+    set textContent(v: string) {
+      children.length = 0;
+      if (v) children.push(String(v));
+    },
+  };
+  return node;
+}
+
+function withDom<T>(fn: () => T): T {
+  const hadDoc = 'document' in globalThis;
+  const origDoc = (globalThis as any).document;
+  (globalThis as any).document = {
+    documentElement: { lang: 'en' },
+    createElement: (tag: string) => makeMockNode(tag),
+  };
+  try {
+    return fn();
+  } finally {
+    if (hadDoc) (globalThis as any).document = origDoc;
+    else delete (globalThis as any).document;
+  }
+}
+
+function collectTestIds(root: MockNode): string[] {
+  const ids: string[] = [];
+  const visit = (n: MockNode) => {
+    const tid = n.getAttribute('data-testid');
+    if (tid) ids.push(tid);
+    for (const c of n.children) if (typeof c !== 'string') visit(c);
+  };
+  visit(root);
+  return ids;
+}
+
+function findTestId(root: MockNode, id: string): MockNode | undefined {
+  let found: MockNode | undefined;
+  const visit = (n: MockNode) => {
+    if (found) return;
+    if (n.getAttribute('data-testid') === id) {
+      found = n;
+      return;
+    }
+    for (const c of n.children) if (typeof c !== 'string') visit(c);
+  };
+  visit(root);
+  return found;
+}
+
+function makeFakeWs(
+  sentCommands: Array<{ path: string; body: any }>,
+  counters?: { leases: number }
+) {
+  return class FakeWs {
+    public static OPEN = 1;
+    public static CLOSED = 3;
+    public readyState = 1;
+    public onopen: any = null;
+    public onmessage: any = null;
+    public onclose: any = null;
+    public onerror: any = null;
+    constructor(_url: string) {
+      setTimeout(() => {
+        this.onopen?.({});
+        this.onmessage?.({ data: JSON.stringify({ type: 'epoch_sync', epoch_id: 1 }) });
+      }, 0);
+    }
+    send(raw: string) {
+      const msg = JSON.parse(raw);
+      if (msg.type === 'acquire_lease') {
+        if (counters) counters.leases += 1;
+        setTimeout(() => {
+          this.onmessage?.({
+            data: JSON.stringify({
+              type: 'lease_granted',
+              seq: msg.seq,
+              generation: 1,
+              client_id: msg.client_id,
+            }),
+          });
+        }, 0);
+      } else if (msg.type === 'command') {
+        sentCommands.push({ path: msg.path, body: msg.body });
+        setTimeout(() => {
+          if (msg.path.startsWith('/api/v1/action/')) {
+            const actId = msg.request_id + 100;
+            this.onmessage?.({
+              data: JSON.stringify({
+                type: 'command_ack',
+                request_id: msg.request_id,
+                ok: true,
+                action_id: actId,
+                duration_s: 0.01,
+              }),
+            });
+            setTimeout(() => {
+              this.onmessage?.({
+                data: JSON.stringify({
+                  positions: [0, 0, 0, 0, 0, 1.57, 0],
+                  action: { id: actId, state: 'done', holding: true },
+                }),
+              });
+            }, 0);
+          } else {
+            this.onmessage?.({
+              data: JSON.stringify({ type: 'command_ack', request_id: msg.request_id, ok: true }),
+            });
+          }
+        }, 0);
+      } else if (msg.type === 'release_lease') {
+        setTimeout(() => {
+          this.onmessage?.({ data: JSON.stringify({ type: 'lease_released' }) });
+        }, 0);
+      }
+    }
+    close() {
+      this.readyState = 3;
+    }
+  };
+}
+
+describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Identity & Envelope', () => {
+  it('computes exact cross-language canonical JSON and SHA-256 digest with immutable baseline, half-away-from-zero ties, and strict overlay/tcp parity (M9, M10, M11, M17, B10, m3)', async () => {
+    const finrayManifest = SOFT_FINRAY_TOOL_FIXTURE;
+
+    // Optional cross-repo check when sibling ../rebot-companion checkout is present (m3)
+    const companionFinray = readOptionalCompanionTool('soft_finray_gripper');
+    if (companionFinray) {
+      expect(companionFinray.armd).toEqual(finrayManifest.armd);
+    }
+
+    // M10: immutable b601dm baseline (closed_rad/open_rad not needed from live schema)
+    const json = canonicalToolConfigJson(finrayManifest, 'rebot_b601dm');
+    expect(json).toBe(FINRAY_EXPECTED_JSON);
+
+    const asyncDigest = await computeToolConfigDigest(finrayManifest, 'b601dm');
+    const syncDigest = computeToolConfigDigestSync(finrayManifest, 'rebot_b601dm');
+    expect(asyncDigest).toBe(FINRAY_EXPECTED_DIGEST);
+    expect(syncDigest).toBe(FINRAY_EXPECTED_DIGEST);
+
+    // Stock default on b601dm uses immutable baseline (including edge_to_low_um=2300, grasp_height_um=15000, holding_mode, max_lead_urad)
+    const negZeroStock = canonicalToolConfigJson(
+      { id: 'default', kind: 'gripper', tcp_offset: [-0.0, 0.0, -0.0] },
+      'b601dm'
+    );
+    expect(negZeroStock).toBe(DEFAULT_EXPECTED_JSON);
+    expect(computeToolConfigDigestSync({ id: 'default', kind: 'gripper' }, 'b601dm')).toBe(
+      DEFAULT_EXPECTED_DIGEST
+    );
+
+    // M10 & M13: immutable so101/so100/b601rs baselines + holding_load_fraction_um sensitivity + inherited gripper pack
+    expect(canonicalToolConfigJson({ id: 'default', kind: 'gripper' }, 'so-arm101')).toBe(
+      SO101_DEFAULT_EXPECTED_JSON
+    );
+    expect(computeToolConfigDigestSync({ id: 'default', kind: 'gripper' }, 'so101')).toBe(
+      SO101_DEFAULT_EXPECTED_DIGEST
+    );
+    expect(canonicalToolConfigJson({ id: 'default', kind: 'gripper' }, 'so-arm100')).toBe(
+      SO100_DEFAULT_EXPECTED_JSON
+    );
+    expect(computeToolConfigDigestSync({ id: 'default', kind: 'gripper' }, 'so100')).toBe(
+      SO100_DEFAULT_EXPECTED_DIGEST
+    );
+    const so101InheritedManifest: ToolManifest = {
+      id: 'so101_inherited_gripper',
+      kind: 'gripper',
+      tcp_offset: [0.02, 0.0, 0.0],
+    };
+    expect(canonicalToolConfigJson(so101InheritedManifest, 'so101')).toBe(
+      SO101_INHERITED_GRIPPER_EXPECTED_JSON
+    );
+    expect(computeToolConfigDigestSync(so101InheritedManifest, 'so101')).toBe(
+      SO101_INHERITED_GRIPPER_EXPECTED_DIGEST
+    );
+    const so100InheritedManifest: ToolManifest = {
+      id: 'so100_inherited_gripper',
+      kind: 'gripper',
+      robots: ['so100'],
+      tcp_offset: [0.02, 0.0, 0.0],
+      armd: {
+        gripper_policy: {
+          jaw_opening_nominal: [
+            [0.0, 0.0],
+            [1.5, 0.07],
+          ],
+        },
+      },
+    };
+    expect(canonicalToolConfigJson(so100InheritedManifest, 'so100')).toBe(
+      SO100_INHERITED_GRIPPER_EXPECTED_JSON
+    );
+    expect(computeToolConfigDigestSync(so100InheritedManifest, 'so100')).toBe(
+      SO100_INHERITED_GRIPPER_EXPECTED_DIGEST
+    );
+    expect(computeToolConfigDigestSync(so100InheritedManifest, 'so-arm100')).toBe(
+      SO100_INHERITED_GRIPPER_EXPECTED_DIGEST
+    );
+    const b601rsJson = canonicalToolConfigJson({ id: 'default', kind: 'gripper' }, 'b601rs');
+    expect(b601rsJson).toBe(B601RS_NO_GRIPPER_EXPECTED_JSON);
+    expect(JSON.parse(b601rsJson).gripper_policy).toBeNull();
+    expect(computeToolConfigDigestSync({ id: 'default', kind: 'gripper' }, 'b601rs')).toBe(
+      B601RS_NO_GRIPPER_EXPECTED_DIGEST
+    );
+    // Changing holding_load_fraction MUST change digest (M13)
+    expect(
+      computeToolConfigDigestSync(
+        { id: 'default', kind: 'gripper' },
+        'so101',
+        { holding_load_fraction: 0.25 }
+      )
+    ).not.toBe(SO101_DEFAULT_EXPECTED_DIGEST);
+
+    // M9: exact fractional-part half-away-from-zero tie breaking, -0 normalization, and unified |x| <= 1_000_000_000 bounds
+    expect(toMicroInt(0.0000005)).toBe(1);
+    expect(toMicroInt(-0.0000005)).toBe(-1);
+    expect(toMicroInt(-0.0)).toBe(0);
+    expect(Object.is(toMicroInt(-0.0), -0)).toBe(false);
+    expect(Object.is(toMicroInt(-0.0000001), -0)).toBe(false);
+    expect(toMicroInt(1_000_000_000)).toBe(1_000_000_000_000_000);
+    expect(toMicroInt(-1_000_000_000)).toBe(-1_000_000_000_000_000);
+    expect(toMicroInt(4503599.62737)).toBe(4503599627370);
+    expect(() => toMicroInt(1_000_000_000.000001)).toThrow(/out of range/);
+    expect(() => toMicroInt(-1_000_000_000.000001)).toThrow(/out of range/);
+    expect(() => toMicroInt(4503599627.370497)).toThrow(/out of range/);
+
+    // M17: changing grasp_height_m or edge_to_low_m alters digest
+    const changedGraspHeight = structuredClone(finrayManifest);
+    changedGraspHeight.armd!.grasp!.grasp_height_m = 0.025;
+    expect(computeToolConfigDigestSync(changedGraspHeight, 'b601dm')).not.toBe(FINRAY_EXPECTED_DIGEST);
+
+    const changedEdgeToLow = structuredClone(finrayManifest);
+    changedEdgeToLow.armd!.grasp!.edge_to_low_m = 0.005;
+    expect(computeToolConfigDigestSync(changedEdgeToLow, 'b601dm')).not.toBe(FINRAY_EXPECTED_DIGEST);
+
+    // M11: kind, attach_body, edge_to_low_m, and unknown overlay keys are strictly validated
+    expect(() => validateArmdOverlay({ bogus: 1 })).toThrow(/Unknown key/);
+    expect(() =>
+      validateArmdOverlay({ grasp: { edge_to_low_m: 0.11 } })
+    ).toThrow(/edge_to_low_m/);
+    expect(() =>
+      validateArmdOverlay({ grasp: { edge_to_low_m: -0.11 } })
+    ).toThrow(/edge_to_low_m/);
+    expect(() =>
+      canonicalToolConfigJson({ id: 'bad_kind', kind: 'laser' }, 'b601dm')
+    ).toThrow(/kind/);
+    expect(() =>
+      canonicalToolConfigJson({ id: 'bad_attach', kind: 'gripper', attach_body: 'link5' }, 'b601dm')
+    ).toThrow(/attach_body/);
+    expect(() =>
+      validateArmdOverlay({
+        gripper_policy: {
+          closed_rad: 0.0,
+          open_rad: -5.7,
+          jaw_opening_nominal: [
+            [-5.7, 0.0036],
+            [0.0, 0.0886],
+          ],
+        },
+      })
+    ).toThrow(/inverted/);
+
+    // Single-authority TCP rule: stock 'default' defaults to [0,0,0], while non-stock tools MUST declare explicit tcp_offset: [x, y, z]
+    // (no XML <site> derivation in TypeScript).
+    const xmlWithSite =
+      '<mujoco><worldbody><body name="mount" pos="0.01 0 0"><site name="tip_tcp" pos="0.02 0.005 0"/></body></worldbody></mujoco>';
+    expect(resolveEffectiveToolTcpOffset({ id: 'default' })).toEqual([0, 0, 0]);
+    expect(
+      resolveEffectiveToolTcpOffset(
+        { id: 'explicit_zero_tcp', tcp_site: 'tip_tcp', tcp_offset: [0, 0, 0] },
+        xmlWithSite
+      )
+    ).toEqual([0, 0, 0]);
+    expect(
+      resolveEffectiveToolTcpOffset({ id: 'explicit_tcp', tcp_offset: [0.03, 0.005, 0] }, xmlWithSite)
+    ).toEqual([0.03, 0.005, 0]);
+    expect(() =>
+      resolveEffectiveToolTcpOffset({ id: 'omitted_tcp', tcp_site: 'tip_tcp' }, xmlWithSite)
+    ).toThrow(/non-stock tool 'omitted_tcp' must declare explicit tcp_offset: \[x, y, z\]/);
+    expect(() =>
+      canonicalToolConfigJson({ id: 'omitted_tcp', kind: 'gripper', tcp_site: 'tip_tcp' }, 'b601dm', null, {
+        toolXml: xmlWithSite,
+      })
+    ).toThrow(/non-stock tool 'omitted_tcp' must declare explicit tcp_offset: \[x, y, z\]/);
+    expect(() =>
+      resolveEffectiveToolTcpOffset({ id: 'missing_tcp_no_xml' }, null)
+    ).toThrow(/non-stock tool 'missing_tcp_no_xml' must declare explicit tcp_offset: \[x, y, z\]/);
+    expect(() =>
+      resolveEffectiveToolTcpOffset({ id: 'oversize_tcp', tcp_offset: [0.35, 0, 0] })
+    ).toThrow(/exceeds maximum/);
+  });
+
+  it('syncs soft_finray_gripper (with lossless armd overlay), wide_cup_gripper, and screwdriver into B601 bundles only', () => {
+    const finrayManifest = SOFT_FINRAY_TOOL_FIXTURE;
+    const b601Bundles = [
+      'level1_coffee',
+      'level2_speed',
+      'level3_pcb',
+      'level4_inspection',
+      'level5_policy',
+      'template_coffee',
+      'template_pcb',
+      'template_screwdriver',
+    ];
+    for (const name of b601Bundles) {
+      const b = readBundle(name);
+      expect(b.tool_packs?.soft_finray_gripper, `${name} missing soft_finray_gripper`).toBeDefined();
+      expect(b.tool_packs?.soft_finray_gripper?.tool_manifest?.armd).toEqual(finrayManifest.armd);
+      expect(b.tool_packs?.wide_cup_gripper?.tool_manifest?.tcp_offset).toEqual([0.022, 0, 0]);
+      expect(b.tool_packs?.screwdriver?.tool_manifest?.tcp_offset).toEqual([0.05061, -0.068, 0]);
+    }
+
+    const so101Bundle = readBundle('template_so101_pick');
+    expect(so101Bundle.tool_packs?.soft_finray_gripper).toBeUndefined();
+  });
+
+  it('dynamically discovers validated compatible tool_packs in Controls.ts and never falls back when declared tool_packs all fail (B12, M14)', () => {
+    withDom(() => {
+      const coffeeBundle = readBundle('level1_coffee');
+      const discovered = resolveCompatibleBundleTools(coffeeBundle);
+      expect(discovered.map((t) => t.id)).toContain('soft_finray_gripper');
+      expect(discovered.map((t) => t.id)).toContain('wide_cup_gripper');
+
+      const picked: string[] = [];
+      const rootWithFinray = buildSlotControls('tool', {
+        config: {
+          toolId: 'default',
+          speedScale: 0.3,
+          linearSpeedMps: 0.04,
+          keepoutActive: true,
+        },
+        controls: ALL_CONTROLS,
+        availableTools: discovered.map((d) => d.id),
+        bundle: coffeeBundle,
+        disabled: false,
+        onChange: (patch) => {
+          if (patch.toolId) picked.push(patch.toolId);
+        },
+      }) as unknown as MockNode;
+
+      const idsWith = collectTestIds(rootWithFinray);
+      expect(idsWith).toContain('tool-select-soft_finray_gripper');
+      findTestId(rootWithFinray, 'tool-select-soft_finray_gripper')!.click();
+      expect(picked).toEqual(['soft_finray_gripper']);
+
+      // Bundle omitting soft_finray_gripper (and filtering incompatible robot packs)
+      const withoutFinrayBundle: BundleFile = {
+        ...coffeeBundle,
+        tool_packs: {
+          default: coffeeBundle.tool_packs!.default,
+          wide_cup_gripper: coffeeBundle.tool_packs!.wide_cup_gripper,
+          so101_only: {
+            tool_manifest: { id: 'so101_only', name: 'SO101 Only', robots: ['so101'] },
+            tool_xml: '<mujoco><worldbody/></mujoco>',
+          },
+        },
+      };
+      const rootWithoutFinray = buildSlotControls('tool', {
+        config: {
+          toolId: 'default',
+          speedScale: 0.3,
+          linearSpeedMps: 0.04,
+          keepoutActive: true,
+        },
+        controls: ALL_CONTROLS,
+        availableTools: resolveCompatibleBundleTools(withoutFinrayBundle).map((d) => d.id),
+        bundle: withoutFinrayBundle,
+        disabled: false,
+        onChange: () => {},
+      }) as unknown as MockNode;
+
+      const idsWithout = collectTestIds(rootWithoutFinray);
+      expect(idsWithout).toEqual(['tool-select-default', 'tool-select-wide_cup_gripper']);
+      expect(idsWithout).not.toContain('tool-select-soft_finray_gripper');
+      expect(idsWithout).not.toContain('tool-select-so101_only');
+
+      // M14 & B12: bundle declaring tool_packs where ALL packs are invalid/rejected (0 valid items)
+      // MUST NOT fall back to TOOLS or re-inject rejected toolId
+      const allRejectedBundle: BundleFile = {
+        ...coffeeBundle,
+        tool_id: 'bad_unverified_tool',
+        tool_packs: {
+          no_manifest: { tool_xml: '<mujoco><worldbody/></mujoco>' },
+          bad_digest: {
+            tool_manifest: {
+              ...SOFT_FINRAY_TOOL_FIXTURE,
+              config_digest: 'v1:' + '0'.repeat(64),
+            } as any,
+            tool_xml: '<mujoco><worldbody/></mujoco>',
+          },
+          bad_kind: {
+            tool_manifest: { id: 'bad_kind', kind: 'plasma_torch', robots: ['b601dm'] },
+            tool_xml: '<mujoco><worldbody/></mujoco>',
+          },
+        },
+      };
+      expect(resolveCompatibleBundleTools(allRejectedBundle)).toEqual([]);
+      const rootAllRejected = buildSlotControls('tool', {
+        config: {
+          toolId: 'bad_unverified_tool',
+          speedScale: 0.3,
+          linearSpeedMps: 0.04,
+          keepoutActive: true,
+        },
+        controls: ALL_CONTROLS,
+        availableTools: [],
+        bundle: allRejectedBundle,
+        disabled: false,
+        onChange: () => {},
+      }) as unknown as MockNode;
+      const rejectedIds = collectTestIds(rootAllRejected);
+      expect(rejectedIds).toContain('tool-packs-empty-error');
+      expect(rejectedIds.some((id) => id.startsWith('tool-select-'))).toBe(false);
+    });
+  });
+
+  it('enforces B1 commissioning, B12 independent digest, B13 moveToPose gate, M8 wire validation, M13 sim-vs-hardware target, and M15 atomic preflight cache', async () => {
+    const origFetch = globalThis.fetch;
+    const origWs = (globalThis as any).WebSocket;
+    const finrayManifest = SOFT_FINRAY_TOOL_FIXTURE;
+    const coffeeBundle = readBundle('level1_coffee');
+    const bundleWithFinray: BundleFile = {
+      ...coffeeBundle,
+      tool_id: 'soft_finray_gripper',
+      tool_manifest: finrayManifest,
+    };
+
+    const sentCommands: Array<{ path: string; body: any }> = [];
+    const wsCounters = { leases: 0 };
+    let schemaResponder = (): any => ({
+      robot: 'b601dm',
+      profile_id: 'rebot_b601dm',
+      dof: 7,
+      capabilities: { poses: true, place: true, grasp: true },
+      active_tool: {
+        schema_version: 1,
+        id: 'soft_finray_gripper',
+        is_stock: false,
+        kind: 'gripper',
+        tcp_offset_m: [0.0288, 0.0, 0.0],
+        config_digest: FINRAY_EXPECTED_DIGEST,
+        pack_digest: null,
+        commissioning_required: true,
+      },
+    });
+    let sandboxStateResponder = (): any => ({
+      mode: 'armd',
+      active_scene: bundleWithFinray.scene_id,
+      active_tool: 'soft_finray_gripper',
+    });
+
+    (globalThis as any).WebSocket = makeFakeWs(sentCommands, wsCounters);
+    globalThis.fetch = (async (url: RequestInfo | URL) => {
+      const u = String(url);
+      if (u.includes('/api/v1/safety/describe')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ device: { follower: 'b601dm', dof: 7 } }),
+        } as Response;
+      }
+      if (u.includes('/api/v1/sandbox/state')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => sandboxStateResponder(),
+        } as Response;
+      }
+      if (u.includes('/api/v1/observation/schema')) {
+        return { ok: true, status: 200, json: async () => schemaResponder() } as Response;
+      }
+      if (u.includes('/api/v1/observation')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ epoch_id: 1, safety_state: 'idle', positions: [0, 0, 0, 0, 0, 1.57, 0] }),
+        } as Response;
+      }
+      if (u.includes('/api/v1/detection/trigger')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            frame_id: 1,
+            ts_ms: 100,
+            detections: [{ label: 'cup', score: 0.95, box_norm: [0.3, 0.3, 0.5, 0.5] }],
+          }),
+        } as Response;
+      }
+      if (u.includes('/api/v1/action/grasp')) {
+        return { ok: true, status: 200, json: async () => ({ reachable: true }) } as Response;
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+    }) as typeof fetch;
+
+    try {
+      const adapter = new ArmdLiveAdapter();
+      await adapter.init('./', { apiBaseUrl: 'http://192.168.42.1:8765' });
+      await adapter.loadBundle(bundleWithFinray, 42);
+      const cfg = {
+        toolId: 'soft_finray_gripper',
+        speedScale: 0.3,
+        linearSpeedMps: 0.04,
+        keepoutActive: false,
+      };
+      await adapter.setConfig(cfg);
+      const blocks = [
+        { id: 'm1', kind: 'move_pose' as const, pose: 'scan', speed_scale: 0.3 },
+      ];
+
+      // 1. B1: commissioning_required: true MUST be rejected BEFORE lease acquisition / motion!
+      const uncommissioned = await adapter.runSandboxBlocksLive(blocks, cfg);
+      expect(uncommissioned.success).toBe(false);
+      expect(uncommissioned.code).toBe('COMMISSIONING_REQUIRED');
+      expect(wsCounters.leases).toBe(0);
+      expect(sentCommands.length).toBe(0);
+
+      // M15: Because the above preflight failed, remoteBundleNeedsSync MUST remain true!
+      // Verify by switching remote active_scene to something else; retry must still detect scene drift.
+      const prevStateFn = sandboxStateResponder;
+      sandboxStateResponder = () => ({
+        mode: 'armd',
+        active_scene: 'drifted_other_scene',
+        active_tool: 'soft_finray_gripper',
+      });
+      schemaResponder = () => ({
+        robot: 'b601dm',
+        profile_id: 'rebot_b601dm',
+        dof: 7,
+        capabilities: { poses: true, place: true, grasp: true },
+        active_tool: {
+          schema_version: 1,
+          id: 'soft_finray_gripper',
+          is_stock: false,
+          kind: 'gripper',
+          tcp_offset_m: [0.0288, 0.0, 0.0],
+          config_digest: FINRAY_EXPECTED_DIGEST,
+          pack_digest: null,
+          commissioning_required: false,
+        },
+      });
+      const sceneDriftAfterFail = await adapter.runSandboxBlocksLive(blocks, cfg);
+      expect(sceneDriftAfterFail.success).toBe(false);
+      expect(sceneDriftAfterFail.code).toBe('PLAN_STALE');
+      expect(sceneDriftAfterFail.message).toContain('drifted_other_scene');
+      expect(wsCounters.leases).toBe(0);
+      sandboxStateResponder = prevStateFn;
+
+      // B13: moveToPose preview also rejects commissioning_required=true with 0 lease / 0 torque / 0 motion
+      schemaResponder = () => ({
+        robot: 'b601dm',
+        profile_id: 'rebot_b601dm',
+        dof: 7,
+        active_tool: {
+          schema_version: 1,
+          id: 'soft_finray_gripper',
+          is_stock: false,
+          kind: 'gripper',
+          tcp_offset_m: [0.0288, 0.0, 0.0],
+          config_digest: FINRAY_EXPECTED_DIGEST,
+          pack_digest: null,
+          commissioning_required: true,
+        },
+      });
+      await expect(adapter.moveToPose('scan', 0.25)).rejects.toThrow(/commissioning/i);
+      expect(wsCounters.leases).toBe(0);
+      expect(sentCommands.length).toBe(0);
+
+      // Commissioned (commissioning_required: false) + matching id + digest passes!
+      schemaResponder = () => ({
+        robot: 'b601dm',
+        profile_id: 'rebot_b601dm',
+        dof: 7,
+        capabilities: { poses: true, place: true, grasp: true },
+        active_tool: {
+          schema_version: 1,
+          id: 'soft_finray_gripper',
+          is_stock: false,
+          kind: 'gripper',
+          tcp_offset_m: [0.0288, 0.0, 0.0],
+          config_digest: FINRAY_EXPECTED_DIGEST,
+          pack_digest: null,
+          commissioning_required: false,
+        },
+      });
+      const ok1 = await adapter.runSandboxBlocksLive(blocks, cfg);
+      expect(ok1.success).toBe(true);
+      expect(sentCommands.length).toBeGreaterThan(0);
+
+      // 2. Cached reuse path MUST re-verify schema and reject digest drift
+      sentCommands.length = 0;
+      wsCounters.leases = 0;
+      schemaResponder = () => ({
+        robot: 'b601dm',
+        dof: 7,
+        active_tool: {
+          schema_version: 1,
+          id: 'soft_finray_gripper',
+          is_stock: false,
+          kind: 'gripper',
+          tcp_offset_m: [0.0288, 0.0, 0.0],
+          config_digest: 'v1:' + 'f'.repeat(64),
+          pack_digest: null,
+          commissioning_required: false,
+        },
+      });
+      const mismatchCached = await adapter.runSandboxBlocksLive(blocks, cfg);
+      expect(mismatchCached.success).toBe(false);
+      expect(mismatchCached.code).toBe('PLAN_STALE');
+      expect(mismatchCached.message).toContain('config_digest');
+      expect(wsCounters.leases).toBe(0);
+      expect(sentCommands.length).toBe(0);
+
+      // B13: moveToPose rejects digest mismatch with 0 lease / 0 torque / 0 motion
+      await expect(adapter.moveToPose('scan', 0.25)).rejects.toThrow(/config_digest/);
+      expect(wsCounters.leases).toBe(0);
+      expect(sentCommands.length).toBe(0);
+
+      // 3. M8: Malformed active_tool payloads ({}, bad version, non-boolean, bad digest, NaN offset, omitted even for default) reject
+      const malformedPayloads = [
+        {},
+        {
+          schema_version: 2,
+          id: 'default',
+          is_stock: true,
+          kind: 'gripper',
+          tcp_offset_m: [0, 0, 0],
+          config_digest: DEFAULT_EXPECTED_DIGEST,
+          commissioning_required: false,
+        },
+        {
+          schema_version: 1,
+          id: 'default',
+          is_stock: 'true',
+          kind: 'gripper',
+          tcp_offset_m: [0, 0, 0],
+          config_digest: DEFAULT_EXPECTED_DIGEST,
+          commissioning_required: false,
+        },
+        {
+          schema_version: 1,
+          id: 'default',
+          is_stock: true,
+          kind: 'gripper',
+          tcp_offset_m: [0.5, 0, 0],
+          config_digest: DEFAULT_EXPECTED_DIGEST,
+          commissioning_required: false,
+        },
+        {
+          schema_version: 1,
+          id: 'default',
+          is_stock: true,
+          kind: 'gripper',
+          tcp_offset_m: [0, 0, 0],
+          config_digest: 'bad-digest',
+          commissioning_required: false,
+        },
+      ];
+      for (const badAt of malformedPayloads) {
+        schemaResponder = () => ({ robot: 'b601dm', dof: 7, active_tool: badAt });
+        const res = await adapter.runSandboxBlocksLive(blocks, { ...cfg, toolId: 'default' });
+        expect(res.success).toBe(false);
+        expect(res.code).toBe('PLAN_STALE');
+        expect(wsCounters.leases).toBe(0);
+      }
+
+      // Omitted active_tool rejected for BOTH non-stock and stock default
+      schemaResponder = () => ({ robot: 'b601dm', dof: 7, capabilities: { poses: true } });
+      const legacyNonStock = await adapter.runSandboxBlocksLive(blocks, cfg);
+      expect(legacyNonStock.success).toBe(false);
+      expect(legacyNonStock.code).toBe('PLAN_STALE');
+      const legacyStock = await adapter.runSandboxBlocksLive(blocks, { ...cfg, toolId: 'default' });
+      expect(legacyStock.success).toBe(false);
+      expect(legacyStock.code).toBe('PLAN_STALE');
+      const legacyRunCycle = await adapter.runCycle();
+      expect(legacyRunCycle.success).toBe(false);
+      expect(legacyRunCycle.code).toBe('PLAN_STALE');
+      await expect(adapter.moveToPose('scan', 0.25)).rejects.toThrow(/active_tool/);
+      expect(wsCounters.leases).toBe(0);
+      expect(sentCommands.length).toBe(0);
+
+      // 4. B12: Fresh non-stock adapter WITHOUT local manifest MUST reject even if schema returns valid active_tool!
+      const noManifestAdapter = new ArmdLiveAdapter();
+      await noManifestAdapter.init('./', { apiBaseUrl: 'http://192.168.42.1:8765' });
+      schemaResponder = () => ({
+        robot: 'b601dm',
+        dof: 7,
+        active_tool: {
+          schema_version: 1,
+          id: 'soft_finray_gripper',
+          is_stock: false,
+          kind: 'gripper',
+          tcp_offset_m: [0.0288, 0.0, 0.0],
+          config_digest: FINRAY_EXPECTED_DIGEST,
+          pack_digest: null,
+          commissioning_required: false,
+        },
+      });
+      const noManifestRes = await noManifestAdapter.runSandboxBlocksLive(blocks, cfg);
+      expect(noManifestRes.success).toBe(false);
+      expect(noManifestRes.code).toBe('PLAN_STALE');
+      expect(noManifestRes.message).toContain('tool_manifest');
+      expect((noManifestAdapter as any).confirmedToolIdentity).toBeNull();
+      await expect(
+        noManifestAdapter.moveToPose('scan', 0.25, { expectedToolId: 'soft_finray_gripper' })
+      ).rejects.toThrow(/tool_manifest/);
+      expect(wsCounters.leases).toBe(0);
+      await noManifestAdapter.destroy();
+
+      // B12: Stale manifest.config_digest that disagrees with manifest contents is rejected
+      const staleManifestBundle: BundleFile = {
+        ...coffeeBundle,
+        tool_id: 'soft_finray_gripper',
+        tool_manifest: {
+          ...finrayManifest,
+          config_digest: 'v1:' + 'e'.repeat(64),
+        } as any,
+      };
+      const staleManifestAdapter = new ArmdLiveAdapter();
+      await staleManifestAdapter.init('./', { apiBaseUrl: 'http://192.168.42.1:8765' });
+      await staleManifestAdapter.loadBundle(staleManifestBundle, 42);
+      const staleDigestRes = await staleManifestAdapter.runSandboxBlocksLive(blocks, cfg);
+      expect(staleDigestRes.success).toBe(false);
+      expect(staleDigestRes.code).toBe('PLAN_STALE');
+      expect(staleDigestRes.message).toContain('recomputed');
+      expect(wsCounters.leases).toBe(0);
+      await staleManifestAdapter.destroy();
+
+      // 5. M13: Positively identified simulation sandbox allows sandbox tool switch even when supervisor schema reports stock default
+      globalThis.fetch = (async (url: RequestInfo | URL) => {
+        const u = String(url);
+        if (u.includes('/api/v1/safety/describe')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ device: { follower: 'sim', dof: 7 } }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/activate')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/state')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              mode: 'sim',
+              active_scene: bundleWithFinray.scene_id,
+              active_tool: 'soft_finray_gripper',
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/bundle')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              mode: 'sim',
+              robot: 'b601dm',
+              active_scene: bundleWithFinray.scene_id,
+              active_tool: 'soft_finray_gripper',
+              tool_manifest: finrayManifest,
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/observation/schema')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              robot: 'b601dm',
+              dof: 7,
+              active_tool: {
+                schema_version: 1,
+                id: 'default',
+                is_stock: true,
+                kind: 'gripper',
+                tcp_offset_m: [0, 0, 0],
+                config_digest: DEFAULT_EXPECTED_DIGEST,
+                pack_digest: null,
+                commissioning_required: false,
+              },
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ epoch_id: 1, safety_state: 'idle', positions: [0, 0, 0, 0, 0, 1.57, 0] }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+      }) as typeof fetch;
+
+      const simAdapter = new ArmdLiveAdapter();
+      await simAdapter.init('./', { apiBaseUrl: 'http://127.0.0.1:8765' });
+      await simAdapter.loadBundle(bundleWithFinray, 42);
+      await simAdapter.setConfig(cfg);
+      sentCommands.length = 0;
+      const simOk = await simAdapter.runSandboxBlocksLive(blocks, cfg);
+      expect(simOk.success).toBe(true);
+      expect(sentCommands.length).toBeGreaterThan(0);
+
+      // M13 negative: mismatched sandbox tool is still rejected in sim mode
+      sentCommands.length = 0;
+      const simMismatch = await simAdapter.runSandboxBlocksLive(blocks, { ...cfg, toolId: 'wide_cup_gripper' });
+      expect(simMismatch.success).toBe(false);
+      expect(simMismatch.code).toBe('PLAN_STALE');
+      expect(sentCommands.length).toBe(0);
+      await simAdapter.destroy();
+
+      await adapter.destroy();
+    } finally {
+      globalThis.fetch = origFetch;
+      (globalThis as any).WebSocket = origWs;
+    }
+  });
+
+  it('enforces M12 envelope transaction: updates separate permanent/payload layers on success and preserves prior model, weld, envelope, and path on rejection', async () => {
+    const publicWasmPath = path.resolve(process.cwd(), 'public/wasm/armd_core.wasm');
+    const wasmBytes = fs.readFileSync(publicWasmPath);
+    const armdCore = await ArmdCoreWasm.loadFromBytes(wasmBytes);
+    armdCore.initProfileSync('b601dm');
+
+    const envelopeCalls: Array<{
+      tcpOffset: [number, number, number];
+      permanentPoints: [number, number, number][];
+      transientPoints: [number, number, number][];
+    }> = [];
+    const origSetEnvelope = armdCore.setToolEnvelopeSync.bind(armdCore);
+    armdCore.setToolEnvelopeSync = (
+      tcpOffset: [number, number, number],
+      permanentPointsEndM: [number, number, number][] = [],
+      transientPayloadPointsEndM: [number, number, number][] = []
+    ) => {
+      envelopeCalls.push({
+        tcpOffset: [...tcpOffset] as [number, number, number],
+        permanentPoints: permanentPointsEndM.map((p) => [...p] as [number, number, number]),
+        transientPoints: transientPayloadPointsEndM.map((p) => [...p] as [number, number, number]),
+      });
+      return origSetEnvelope(tcpOffset, permanentPointsEndM, transientPayloadPointsEndM);
+    };
+
+    const worker = new PhysicsEngineWorker();
+    (worker as any).armdCore = armdCore;
+
+    const finrayManifest = SOFT_FINRAY_TOOL_FIXTURE;
+    const pcbBundle = readBundle('level3_pcb');
+    const finrayBundle: BundleFile = {
+      ...pcbBundle,
+      tool_id: 'soft_finray_gripper',
+      tool_manifest: finrayManifest,
+    };
+    (worker as any).currentBundle = finrayBundle;
+    (worker as any).activeToolId = 'soft_finray_gripper';
+
+    // 1. Permanent points only (empty transient payload)
+    (worker as any).syncToolEnvelope(finrayManifest, []);
+    expect(envelopeCalls).toHaveLength(1);
+    expect(envelopeCalls[0].tcpOffset).toEqual([0.0288, 0, 0]);
+    expect(envelopeCalls[0].permanentPoints).toEqual(finrayManifest.armd!.extra_check_points_end_m);
+    expect(envelopeCalls[0].transientPoints).toEqual([]);
+
+    // 2. Payload engage sends permanent and transient payload points separately
+    const payloadCorners: [number, number, number][] = [
+      [0.03, 0.022, 0.005],
+      [-0.03, -0.022, 0.005],
+    ];
+    (worker as any).syncToolEnvelope(finrayManifest, payloadCorners);
+    expect(envelopeCalls).toHaveLength(2);
+    expect(envelopeCalls[1].permanentPoints).toEqual(finrayManifest.armd!.extra_check_points_end_m);
+    expect(envelopeCalls[1].transientPoints).toEqual(payloadCorners);
+
+    // 3. Payload release restores permanent tool points with empty transient payload
+    (worker as any).data = { eq_active: { 0: 1 } };
+    (worker as any).suctionWelds = { pcb: 0 };
+    (worker as any).attachedObject = 'pcb';
+    (worker as any).io = { vacuum_engaged: true };
+    (worker as any).releaseSuction();
+    expect(envelopeCalls).toHaveLength(3);
+    expect(envelopeCalls[2].permanentPoints).toEqual(finrayManifest.armd!.extra_check_points_end_m);
+    expect(envelopeCalls[2].transientPoints).toEqual([]);
+    expect((worker as any).data.eq_active[0]).toBe(0);
+    expect((worker as any).attachedObject).toBeNull();
+    expect((worker as any).io.vacuum_engaged).toBe(false);
+
+    // 4. M12 Negative: Plan a valid Cartesian path on the accepted FinRay envelope, then attempt
+    //    (a) malformed corner point, (b) real WASM rejection (>16 check points) + WASM-rejected check during suction release,
+    //    and (c) WASM-rejected envelope during hotSwapTool. Prior model, weld, envelope & path MUST remain unchanged!
+    const q0 = [0.0, -1.167, -1.565, 1.435, 0.0, Math.PI / 2];
+    const fkBefore = armdCore.fkPoseSync(q0, true);
+    expect(fkBefore.ok).toBe(true);
+    const planBefore = armdCore.planCartesianSync({
+      q0_motor: q0,
+      j7: 0,
+      goal: { xyz: [fkBefore.xyz![0] + 0.02, fkBefore.xyz![1], fkBefore.xyz![2]] },
+      speed_mps: 0.05,
+      include_tool_tcp: true,
+    });
+    expect(planBefore.ok).toBe(true);
+    const pathId = planBefore.path_id!;
+    const wsBefore = armdCore.checkWorkspaceSync(q0);
+
+    // 4a. Malformed corner point MUST throw (never silently dropped)
+    expect(() =>
+      (worker as any).syncToolEnvelope(
+        {
+          ...finrayManifest,
+          armd: {
+            ...finrayManifest.armd,
+            extra_check_points_end_m: [[0.01, Number.NaN, 0]],
+          },
+        },
+        []
+      )
+    ).toThrow(/finite/);
+
+    // 4a-real: Real WASM rejection when transient envelope exceeds WASM limit keeps prior workspace & path intact
+    const tooManyPayloadCorners = Array.from({ length: 20 }, (_, i) => [0.01 + i * 0.002, 0.02, 0.01] as [number, number, number]);
+    expect(() => (worker as any).syncToolEnvelope(finrayManifest, tooManyPayloadCorners)).toThrow(
+      /check points|TOOL_ENVELOPE_REJECTED|INVALID_COMMAND/
+    );
+    expect(armdCore.checkWorkspaceSync(q0)).toEqual(wsBefore);
+    expect(armdCore.samplePathSync(pathId, 0.01).ok).toBe(true);
+
+    // 4b. WASM rejection during releaseSuction keeps weld, attachedObject, vacuum_engaged, envelope, and path intact
+    const tooManyPoints = Array.from({ length: 28 }, (_, i) => [0.01 + i * 0.002, 0.02, 0.01]);
+    (worker as any).data = { eq_active: { 0: 1 } };
+    (worker as any).suctionWelds = { pcb: 0 };
+    (worker as any).attachedObject = 'pcb';
+    (worker as any).io = { vacuum_engaged: true };
+    (worker as any).currentBundle = {
+      ...finrayBundle,
+      tool_packs: {
+        soft_finray_gripper: {
+          tool_manifest: {
+            ...finrayManifest,
+            armd: { ...finrayManifest.armd, extra_check_points_end_m: tooManyPoints },
+          },
+        },
+      },
+    };
+    const prevSetEnv = armdCore.setToolEnvelopeSync;
+    armdCore.setToolEnvelopeSync = () => ({
+      ok: false,
+      code: 'INVALID_COMMAND',
+      message: 'check points exceed limit 32',
+    });
+    expect(() => (worker as any).releaseSuction()).toThrow(/exceed limit 32|exceed max 32|TOOL_ENVELOPE_REJECTED/);
+    expect((worker as any).data.eq_active[0]).toBe(1);
+    expect((worker as any).attachedObject).toBe('pcb');
+    expect((worker as any).io.vacuum_engaged).toBe(true);
+    expect(armdCore.checkWorkspaceSync(q0)).toEqual(wsBefore);
+    expect(armdCore.samplePathSync(pathId, 0.01).ok).toBe(true);
+
+    // 4c. hotSwapTool rejection preserves prior model, data, activeToolId, manifest, envelope, and path
+    const sentinelModel = { id: 'prior_model' };
+    const sentinelData = { id: 'prior_data', eq_active: { 0: 1 } };
+    (worker as any).model = sentinelModel;
+    (worker as any).data = sentinelData;
+    (worker as any).activeToolId = 'soft_finray_gripper';
+    (worker as any).currentBundle = {
+      ...finrayBundle,
+      tool_packs: {
+        ...finrayBundle.tool_packs,
+        bad_env_tool: {
+          tool_manifest: {
+            ...finrayManifest,
+            id: 'bad_env_tool',
+            armd: {
+              ...finrayManifest.armd,
+              extra_check_points_end_m: Array.from({ length: 25 }, (_, i) => [0.01 + i * 0.002, 0.02, 0.01]),
+            },
+          },
+          tool_xml: finrayBundle.tool_packs!.soft_finray_gripper!.tool_xml,
+        },
+      },
+    };
+    (worker as any).mujoco = {
+      FS: {
+        mkdirTree: () => {},
+        writeFile: () => {},
+        unlink: () => {},
+        rmdir: () => {},
+        stat: () => ({}),
+        readdir: () => [],
+        isDir: () => false,
+      },
+      MjModel: { loadFromXML: () => ({ delete: () => {} }) },
+      MjData: class { delete() {} },
+      mj_forward: () => {},
+    };
+
+    await expect(worker.hotSwapTool('bad_env_tool')).rejects.toThrow(/exceed.*16|exceed limit 32|TOOL_ENVELOPE_REJECTED/);
+    armdCore.setToolEnvelopeSync = prevSetEnv;
+    expect((worker as any).model).toBe(sentinelModel);
+    expect((worker as any).data).toBe(sentinelData);
+    expect((worker as any).activeToolId).toBe('soft_finray_gripper');
+    expect((worker as any).currentBundle.tool_manifest).toEqual(finrayManifest);
+    expect(armdCore.checkWorkspaceSync(q0)).toEqual(wsBefore);
+    expect(armdCore.samplePathSync(pathId, 0.01).ok).toBe(true);
+  });
+
+  it('enforces B01 unknown-follower hardware gate, M03 post-success scene & sim-pack drift, and M08 strict wire identity', async () => {
+    const origFetch = globalThis.fetch;
+    const origWs = (globalThis as any).WebSocket;
+    const finrayManifest = SOFT_FINRAY_TOOL_FIXTURE;
+    const coffeeBundle = readBundle('level1_coffee');
+    const bundleWithFinray: BundleFile = {
+      ...coffeeBundle,
+      tool_id: 'soft_finray_gripper',
+      tool_manifest: finrayManifest,
+    };
+    const blocks = [{ id: 'm1', kind: 'move_pose' as const, pose: 'scan', speed_scale: 0.3 }];
+    const cfg = {
+      toolId: 'soft_finray_gripper',
+      speedScale: 0.3,
+      linearSpeedMps: 0.04,
+      keepoutActive: false,
+    };
+
+    try {
+      // 1. B01: follower probe unavailable (null) + sandbox/state says mode=sim + matching active_tool
+      //    + mismatching hardware digest MUST reject BEFORE lease acquisition (0 lease / 0 torque / 0 motion)
+      const sentB01: Array<{ path: string; body: any }> = [];
+      const b01Counters = { leases: 0 };
+      (globalThis as any).WebSocket = makeFakeWs(sentB01, b01Counters);
+      globalThis.fetch = (async (url: RequestInfo | URL) => {
+        const u = String(url);
+        if (u.includes('/api/v1/safety/describe')) {
+          return { ok: false, status: 503, json: async () => ({ error: 'unavailable' }) } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/state')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              mode: 'sim',
+              active_scene: bundleWithFinray.scene_id,
+              active_tool: 'soft_finray_gripper',
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/observation/schema')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              robot: 'b601dm',
+              dof: 7,
+              active_tool: {
+                schema_version: 1,
+                id: 'soft_finray_gripper',
+                is_stock: false,
+                kind: 'gripper',
+                tcp_offset_m: [0.0288, 0.0, 0.0],
+                config_digest: 'v1:' + '9'.repeat(64),
+                pack_digest: null,
+                commissioning_required: false,
+              },
+            }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+      }) as typeof fetch;
+
+      const b01Adapter = new ArmdLiveAdapter();
+      await b01Adapter.init('./', { apiBaseUrl: 'http://127.0.0.1:8765' });
+      expect(b01Adapter.getFollower()).toBeNull();
+      await b01Adapter.loadBundle(bundleWithFinray, 42);
+      const b01Run = await b01Adapter.runSandboxBlocksLive(blocks, cfg);
+      expect(b01Run.success).toBe(false);
+      expect(b01Run.code).toBe('PLAN_STALE');
+      expect(b01Run.message).toContain('config_digest');
+      expect(b01Counters.leases).toBe(0);
+      expect(sentB01).toHaveLength(0);
+      await expect(b01Adapter.moveToPose('scan', 0.25)).rejects.toThrow(/config_digest/);
+      expect(b01Counters.leases).toBe(0);
+      expect(sentB01).toHaveLength(0);
+      await b01Adapter.destroy();
+
+      // 2. M03: Post-success scene drift + sim same-ID replacement pack + missing sandbox & schema identity
+      let simStatePayload: any = {
+        mode: 'sim',
+        active_scene: bundleWithFinray.scene_id,
+        active_tool: 'soft_finray_gripper',
+      };
+      let simBundlePayload: any = {
+        mode: 'sim',
+        robot: 'b601dm',
+        active_scene: bundleWithFinray.scene_id,
+        active_tool: 'soft_finray_gripper',
+        scene_digest: 'sha256:' + '1'.repeat(64),
+        tool_digest: 'sha256:' + '2'.repeat(64),
+        tool_manifest: finrayManifest,
+      };
+      let simSchemaPayload: any = {
+        robot: 'b601dm',
+        dof: 7,
+        active_tool: {
+          schema_version: 1,
+          id: 'default',
+          is_stock: true,
+          kind: 'gripper',
+          tcp_offset_m: [0, 0, 0],
+          config_digest: DEFAULT_EXPECTED_DIGEST,
+          pack_digest: null,
+          commissioning_required: false,
+        },
+      };
+      const sentM03: Array<{ path: string; body: any }> = [];
+      const m03Counters = { leases: 0 };
+      (globalThis as any).WebSocket = makeFakeWs(sentM03, m03Counters);
+      globalThis.fetch = (async (url: RequestInfo | URL) => {
+        const u = String(url);
+        if (u.includes('/api/v1/safety/describe')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ device: { follower: 'sim', dof: 7 } }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/activate')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/state')) {
+          return { ok: true, status: 200, json: async () => simStatePayload } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/bundle')) {
+          return { ok: true, status: 200, json: async () => simBundlePayload } as Response;
+        }
+        if (u.includes('/api/v1/observation/schema')) {
+          return { ok: true, status: 200, json: async () => simSchemaPayload } as Response;
+        }
+        if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ epoch_id: 1, safety_state: 'idle', positions: [0, 0, 0, 0, 0, 1.57, 0] }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+      }) as typeof fetch;
+
+      const m03Adapter = new ArmdLiveAdapter();
+      await m03Adapter.init('./', { apiBaseUrl: 'http://127.0.0.1:8765' });
+      await m03Adapter.loadBundle(bundleWithFinray, 42);
+      await m03Adapter.setConfig(cfg);
+
+      // First dispatch passes and publishes cache
+      const firstOk = await m03Adapter.runSandboxBlocksLive(blocks, cfg);
+      expect(firstOk.success).toBe(true);
+      expect(m03Counters.leases).toBe(1);
+
+      // Post-success same-ID replacement tool pack (tool_digest changes) -> MUST reject!
+      m03Counters.leases = 0;
+      sentM03.length = 0;
+      simBundlePayload = {
+        ...simBundlePayload,
+        tool_digest: 'sha256:' + '3'.repeat(64),
+      };
+      const replacedPackRes = await m03Adapter.runSandboxBlocksLive(blocks, cfg);
+      expect(replacedPackRes.success).toBe(false);
+      expect(replacedPackRes.code).toBe('PLAN_STALE');
+      expect(m03Counters.leases).toBe(0);
+
+      // Post-success remote scene drift -> MUST reject!
+      simBundlePayload = { ...simBundlePayload, tool_digest: 'sha256:' + '2'.repeat(64) };
+      simStatePayload = { ...simStatePayload, active_scene: 'drifted_scene' };
+      const driftedSceneRes = await m03Adapter.runSandboxBlocksLive(blocks, cfg);
+      expect(driftedSceneRes.success).toBe(false);
+      expect(driftedSceneRes.code).toBe('PLAN_STALE');
+      expect(m03Counters.leases).toBe(0);
+
+      // Missing both sandbox active_tool and valid schema active_tool -> MUST reject (never fall through)
+      const noBundleSimAdapter = new ArmdLiveAdapter();
+      await noBundleSimAdapter.init('./', { apiBaseUrl: 'http://127.0.0.1:8765' });
+      simStatePayload = { mode: 'sim', active_scene: bundleWithFinray.scene_id };
+      simSchemaPayload = { robot: 'b601dm', dof: 7 };
+      const missingBothRes = await noBundleSimAdapter.runSandboxBlocksLive(blocks, cfg);
+      expect(missingBothRes.success).toBe(false);
+      expect(missingBothRes.code).toBe('PLAN_STALE');
+      await noBundleSimAdapter.destroy();
+      await m03Adapter.destroy();
+
+      // 2b. M03 (R3): Disappearance of previously verified remote manifest / pack_digest -> PLAN_STALE,
+      //     and missing remote tool_xml is NEVER substituted by local tool_xml
+      const sentM03R3: Array<{ path: string; body: any }> = [];
+      const m03R3Counters = { leases: 0 };
+      let m03R3BundlePayload: any = {
+        mode: 'sim',
+        robot: 'b601dm',
+        active_scene: bundleWithFinray.scene_id,
+        active_tool: 'soft_finray_gripper',
+        tool_manifest: finrayManifest,
+      };
+      (globalThis as any).WebSocket = makeFakeWs(sentM03R3, m03R3Counters);
+      globalThis.fetch = (async (url: RequestInfo | URL) => {
+        const u = String(url);
+        if (u.includes('/api/v1/safety/describe')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ device: { follower: 'sim', dof: 7 } }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/activate')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/state')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              mode: 'sim',
+              active_scene: bundleWithFinray.scene_id,
+              active_tool: 'soft_finray_gripper',
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/bundle')) {
+          return { ok: true, status: 200, json: async () => m03R3BundlePayload } as Response;
+        }
+        if (u.includes('/api/v1/observation/schema')) {
+          return { ok: true, status: 200, json: async () => simSchemaPayload } as Response;
+        }
+        if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ epoch_id: 1, safety_state: 'idle', positions: [0, 0, 0, 0, 0, 1.57, 0] }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+      }) as typeof fetch;
+
+      const m03R3Adapter = new ArmdLiveAdapter();
+      await m03R3Adapter.init('./', { apiBaseUrl: 'http://127.0.0.1:8765' });
+      await m03R3Adapter.loadBundle(bundleWithFinray, 42);
+      await m03R3Adapter.setConfig(cfg);
+      const m03Ok1 = await m03R3Adapter.runSandboxBlocksLive(blocks, cfg);
+      expect(m03Ok1.success).toBe(true);
+      expect(m03R3Counters.leases).toBe(1);
+
+      // Remove previously verified remote tool_manifest (now null, no pack_digest) -> MUST reject as PLAN_STALE!
+      m03R3Counters.leases = 0;
+      sentM03R3.length = 0;
+      m03R3BundlePayload = {
+        mode: 'sim',
+        robot: 'b601dm',
+        active_scene: bundleWithFinray.scene_id,
+        active_tool: 'soft_finray_gripper',
+        tool_manifest: null,
+        tool_digest: null,
+      };
+      const manifestDisappeared = await m03R3Adapter.runSandboxBlocksLive(blocks, cfg);
+      expect(manifestDisappeared.success).toBe(false);
+      expect(manifestDisappeared.code).toBe('PLAN_STALE');
+      expect(m03R3Counters.leases).toBe(0);
+      expect(sentM03R3).toHaveLength(0);
+
+      // Non-stock manifest omitting tcp_offset MUST be rejected with PLAN_STALE even when local bundle has tool_xml
+      const localXmlManifest = {
+        ...finrayManifest,
+        tcp_offset: undefined,
+        tcp_site: 'finray_tcp',
+      };
+      const localXmlBundle: BundleFile = {
+        ...bundleWithFinray,
+        tool_manifest: localXmlManifest,
+        tool_packs: {
+          ...bundleWithFinray.tool_packs,
+          soft_finray_gripper: {
+            tool_manifest: localXmlManifest,
+            tool_xml: '<mujoco><worldbody><body name="m"><site name="finray_tcp" pos="0.0288 0 0"/></body></worldbody></mujoco>',
+          },
+        },
+      };
+      const xmlNoFallbackAdapter = new ArmdLiveAdapter();
+      await xmlNoFallbackAdapter.init('./', { apiBaseUrl: 'http://127.0.0.1:8765' });
+      await xmlNoFallbackAdapter.loadBundle(localXmlBundle, 42);
+      await xmlNoFallbackAdapter.setConfig(cfg);
+      m03R3BundlePayload = {
+        mode: 'sim',
+        robot: 'b601dm',
+        active_scene: localXmlBundle.scene_id,
+        active_tool: 'soft_finray_gripper',
+        tool_manifest: localXmlManifest,
+        tool_xml: null,
+      };
+      const missingRemoteXmlRes = await xmlNoFallbackAdapter.runSandboxBlocksLive(blocks, cfg);
+      expect(missingRemoteXmlRes.success).toBe(false);
+      expect(missingRemoteXmlRes.code).toBe('PLAN_STALE');
+      expect(missingRemoteXmlRes.message).toMatch(/tcp_offset/);
+      await xmlNoFallbackAdapter.destroy();
+      await m03R3Adapter.destroy();
+
+      // 2b-R4 (M03): First non-stock sim dispatch MUST establish independent remote evidence!
+      // Both absent remote tool_manifest (with no expected pack_digest) and incomplete remote tool_manifest
+      // (missing robot, id, kind, or tcp_offset) MUST fail with PLAN_STALE BEFORE lease acquisition (0 leases / 0 motion).
+      const m03FirstCounters = { leases: 0 };
+      const sentM03First: Array<{ path: string; body: any }> = [];
+      let m03FirstBundlePayload: any = {
+        mode: 'sim',
+        robot: 'b601dm',
+        active_scene: bundleWithFinray.scene_id,
+        active_tool: 'soft_finray_gripper',
+      };
+      (globalThis as any).WebSocket = makeFakeWs(sentM03First, m03FirstCounters);
+      globalThis.fetch = (async (url: RequestInfo | URL) => {
+        const u = String(url);
+        if (u.includes('/api/v1/safety/describe')) {
+          return { ok: true, status: 200, json: async () => ({ device: { follower: 'sim', dof: 7 } }) } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/activate')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/state')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              mode: 'sim',
+              active_scene: bundleWithFinray.scene_id,
+              active_tool: 'soft_finray_gripper',
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/bundle')) {
+          return { ok: true, status: 200, json: async () => m03FirstBundlePayload } as Response;
+        }
+        if (u.includes('/api/v1/observation/schema')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              robot: 'b601dm',
+              dof: 7,
+              active_tool: {
+                schema_version: 1,
+                id: 'default',
+                is_stock: true,
+                kind: 'gripper',
+                tcp_offset_m: [0, 0, 0],
+                config_digest: DEFAULT_EXPECTED_DIGEST,
+                pack_digest: null,
+                commissioning_required: false,
+              },
+            }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+      }) as typeof fetch;
+
+      const m03FirstCases: Array<{ label: string; payload: any }> = [
+        {
+          label: 'absent remote tool_manifest and no pack_digest',
+          payload: {
+            mode: 'sim',
+            robot: 'b601dm',
+            active_scene: bundleWithFinray.scene_id,
+            active_tool: 'soft_finray_gripper',
+          },
+        },
+        {
+          label: 'incomplete remote bundle missing robot',
+          payload: {
+            mode: 'sim',
+            active_scene: bundleWithFinray.scene_id,
+            active_tool: 'soft_finray_gripper',
+            tool_manifest: finrayManifest,
+          },
+        },
+        {
+          label: 'incomplete remote tool_manifest missing id',
+          payload: {
+            mode: 'sim',
+            robot: 'b601dm',
+            active_scene: bundleWithFinray.scene_id,
+            active_tool: 'soft_finray_gripper',
+            tool_manifest: { ...finrayManifest, id: undefined },
+          },
+        },
+        {
+          label: 'incomplete remote tool_manifest missing kind',
+          payload: {
+            mode: 'sim',
+            robot: 'b601dm',
+            active_scene: bundleWithFinray.scene_id,
+            active_tool: 'soft_finray_gripper',
+            tool_manifest: { ...finrayManifest, kind: undefined },
+          },
+        },
+        {
+          label: 'incomplete remote tool_manifest missing tcp_offset',
+          payload: {
+            mode: 'sim',
+            robot: 'b601dm',
+            active_scene: bundleWithFinray.scene_id,
+            active_tool: 'soft_finray_gripper',
+            tool_manifest: { ...finrayManifest, tcp_offset: undefined },
+          },
+        },
+      ];
+
+      for (const tc of m03FirstCases) {
+        m03FirstBundlePayload = tc.payload;
+        const freshSimAdapter = new ArmdLiveAdapter();
+        await freshSimAdapter.init('./', { apiBaseUrl: 'http://127.0.0.1:8765' });
+        await freshSimAdapter.loadBundle(bundleWithFinray, 42);
+        await freshSimAdapter.setConfig(cfg);
+        const res = await freshSimAdapter.runSandboxBlocksLive(blocks, cfg);
+        expect(res.success, tc.label).toBe(false);
+        expect(res.code, tc.label).toBe('PLAN_STALE');
+        expect((freshSimAdapter as any).confirmedSimIdentity, tc.label).toBeNull();
+        expect(m03FirstCounters.leases, tc.label).toBe(0);
+        expect(sentM03First, tc.label).toHaveLength(0);
+        await expect(freshSimAdapter.moveToPose('scan', 0.25)).rejects.toMatchObject({
+          code: 'PLAN_STALE',
+        });
+        expect(m03FirstCounters.leases, tc.label).toBe(0);
+        expect(sentM03First, tc.label).toHaveLength(0);
+        await freshSimAdapter.destroy();
+      }
+
+      // 2c. B01 (R3): Same-URL sim-to-hardware backend restart MUST re-probe safety/describe on every dispatch,
+      //     switch out of sim shortcut, and reject mismatched hardware tool with 0 lease / 0 torque / 0 motion
+      let restartFollower = 'sim';
+      const sentRestart: Array<{ path: string; body: any }> = [];
+      const restartCounters = { leases: 0 };
+      (globalThis as any).WebSocket = makeFakeWs(sentRestart, restartCounters);
+      globalThis.fetch = (async (url: RequestInfo | URL) => {
+        const u = String(url);
+        if (u.includes('/api/v1/safety/describe')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ device: { follower: restartFollower, dof: 7 } }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/activate')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/state')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              mode: 'sim',
+              active_scene: bundleWithFinray.scene_id,
+              active_tool: 'soft_finray_gripper',
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/bundle')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              mode: 'sim',
+              robot: 'b601dm',
+              active_scene: bundleWithFinray.scene_id,
+              active_tool: 'soft_finray_gripper',
+              tool_manifest: finrayManifest,
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/observation/schema')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              robot: 'b601dm',
+              dof: 7,
+              active_tool: {
+                schema_version: 1,
+                id: 'default',
+                is_stock: true,
+                kind: 'gripper',
+                tcp_offset_m: [0, 0, 0],
+                config_digest: DEFAULT_EXPECTED_DIGEST,
+                pack_digest: null,
+                commissioning_required: false,
+              },
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ epoch_id: 1, safety_state: 'idle', positions: [0, 0, 0, 0, 0, 1.57, 0] }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+      }) as typeof fetch;
+
+      const restartAdapter = new ArmdLiveAdapter();
+      await restartAdapter.init('./', { apiBaseUrl: 'http://127.0.0.1:8765' });
+      await restartAdapter.loadBundle(bundleWithFinray, 42);
+      await restartAdapter.setConfig(cfg);
+      const firstSimDispatch = await restartAdapter.runSandboxBlocksLive(blocks, cfg);
+      expect(firstSimDispatch.success).toBe(true);
+      expect(restartCounters.leases).toBe(1);
+
+      // Same URL daemon restarts as real hardware ('b601dm') with mismatched active_tool ('default' vs 'soft_finray_gripper')
+      restartFollower = 'b601dm';
+      restartCounters.leases = 0;
+      sentRestart.length = 0;
+      const afterRestartBlocks = await restartAdapter.runSandboxBlocksLive(blocks, cfg);
+      expect(afterRestartBlocks.success).toBe(false);
+      expect(afterRestartBlocks.code).toBe('PLAN_STALE');
+      expect(restartCounters.leases).toBe(0);
+      expect(sentRestart).toHaveLength(0);
+
+      const afterRestartCycle = await restartAdapter.runCycle();
+      expect(afterRestartCycle.success).toBe(false);
+      expect(afterRestartCycle.code).toBe('PLAN_STALE');
+      expect(restartCounters.leases).toBe(0);
+      expect(sentRestart).toHaveLength(0);
+
+      await expect(restartAdapter.moveToPose('scan', 0.25)).rejects.toThrow(/does not match|PLAN_STALE/);
+      expect(restartCounters.leases).toBe(0);
+      expect(sentRestart).toHaveLength(0);
+      await restartAdapter.destroy();
+
+      // 2d. B01 (R4): Overlapping lagging probeDevice() returning stale 'sim' during await sandbox/state
+      //     MUST NOT hijack a dispatch whose fresh safety/describe probe already observed hardware 'b601dm'.
+      //     Assert both runSandboxBlocksLive and moveToPose run hardware preflight, reject tool mismatch, and send 0 lease / 0 torque / 0 motion.
+      const sentRace: Array<{ path: string; body: any }> = [];
+      const raceCounters = { leases: 0 };
+      let holdNextProbeDescribe = false;
+      let resolveLaggingProbeDescribe: ((res: Response) => void) | null = null;
+      let activeProbePromise: Promise<any> | null = null;
+      (globalThis as any).WebSocket = makeFakeWs(sentRace, raceCounters);
+      globalThis.fetch = (async (url: RequestInfo | URL) => {
+        const u = String(url);
+        if (u.includes('/api/v1/safety/describe')) {
+          if (holdNextProbeDescribe) {
+            holdNextProbeDescribe = false;
+            return await new Promise<Response>((resolve) => {
+              resolveLaggingProbeDescribe = resolve;
+            });
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ device: { follower: 'b601dm', dof: 7 } }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/state')) {
+          if (resolveLaggingProbeDescribe && activeProbePromise) {
+            const resolveFn = resolveLaggingProbeDescribe;
+            resolveLaggingProbeDescribe = null;
+            resolveFn({
+              ok: true,
+              status: 200,
+              json: async () => ({ device: { follower: 'sim', dof: 7 } }),
+            } as Response);
+            await activeProbePromise;
+            activeProbePromise = null;
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              mode: 'sim',
+              active_scene: bundleWithFinray.scene_id,
+              active_tool: 'soft_finray_gripper',
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/bundle')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              mode: 'sim',
+              robot: 'b601dm',
+              active_scene: bundleWithFinray.scene_id,
+              active_tool: 'soft_finray_gripper',
+              tool_manifest: finrayManifest,
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/observation/schema')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              robot: 'b601dm',
+              dof: 7,
+              active_tool: {
+                schema_version: 1,
+                id: 'default',
+                is_stock: true,
+                kind: 'gripper',
+                tcp_offset_m: [0, 0, 0],
+                config_digest: DEFAULT_EXPECTED_DIGEST,
+                pack_digest: null,
+                commissioning_required: false,
+              },
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/poses')) {
+          return { ok: true, status: 200, json: async () => ({ poses: [] }) } as Response;
+        }
+        if (u.includes('/api/v1/workspace/keepout')) {
+          return { ok: true, status: 200, json: async () => ({ boxes: [] }) } as Response;
+        }
+        if (u.includes('/api/v1/observation')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ epoch_id: 1, safety_state: 'idle', positions: [0, 0, 0, 0, 0, 1.57, 0] }),
+          } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+      }) as typeof fetch;
+
+      const raceAdapter = new ArmdLiveAdapter();
+      await raceAdapter.init('./', { apiBaseUrl: 'http://127.0.0.1:8765' });
+      await raceAdapter.loadBundle(bundleWithFinray, 42);
+      await raceAdapter.setConfig(cfg);
+
+      // Start lagging probeDevice() (sim) before runSandboxBlocksLive (b601dm), resolve it during await sandbox/state
+      holdNextProbeDescribe = true;
+      activeProbePromise = raceAdapter.probeDevice();
+      const raceRun = await raceAdapter.runSandboxBlocksLive(blocks, cfg);
+      expect(raceAdapter.getFollower()).toBe('sim');
+      expect(raceRun.success).toBe(false);
+      expect(raceRun.code).toBe('PLAN_STALE');
+      expect(raceRun.message).toContain("Active armd tool 'default' does not match");
+      expect(raceCounters.leases).toBe(0);
+      expect(sentRace).toHaveLength(0);
+
+      // Repeat the same concurrent race on moveToPose
+      holdNextProbeDescribe = true;
+      activeProbePromise = raceAdapter.probeDevice();
+      await expect(raceAdapter.moveToPose('scan', 0.25)).rejects.toMatchObject({
+        code: 'PLAN_STALE',
+      });
+      expect(raceAdapter.getFollower()).toBe('sim');
+      expect(raceCounters.leases).toBe(0);
+      expect(sentRace).toHaveLength(0);
+      await raceAdapter.destroy();
+
+      // 3. M08: Strict wire identity validation parity in parseActiveToolInfo
+      const m08Adapter = new ArmdLiveAdapter();
+      const parseAt = (raw: unknown) => (m08Adapter as any).parseActiveToolInfo(raw);
+      expect(
+        parseAt({
+          schema_version: 1,
+          id: ' default ',
+          is_stock: true,
+          kind: 'gripper',
+          tcp_offset_m: [0, 0, 0],
+          config_digest: DEFAULT_EXPECTED_DIGEST,
+          pack_digest: null,
+          commissioning_required: false,
+        })
+      ).toBeNull();
+      expect(
+        parseAt({
+          schema_version: 1,
+          id: 'bad.tool!',
+          is_stock: false,
+          kind: 'gripper',
+          tcp_offset_m: [0, 0, 0],
+          config_digest: FINRAY_EXPECTED_DIGEST,
+          pack_digest: null,
+          commissioning_required: false,
+        })
+      ).toBeNull();
+      expect(
+        parseAt({
+          schema_version: 1,
+          id: 'soft_finray_gripper',
+          is_stock: false,
+          kind: 'Gripper',
+          tcp_offset_m: [0, 0, 0],
+          config_digest: FINRAY_EXPECTED_DIGEST,
+          pack_digest: null,
+          commissioning_required: false,
+        })
+      ).toBeNull();
+      expect(
+        parseAt({
+          schema_version: 1,
+          id: 'soft_finray_gripper',
+          is_stock: false,
+          kind: 'gripper',
+          tcp_offset_m: [0, 0, 0],
+          config_digest: FINRAY_EXPECTED_DIGEST,
+          pack_digest: 'bad-pack-digest',
+          commissioning_required: false,
+        })
+      ).toBeNull();
+      expect(
+        parseAt({
+          schema_version: 1,
+          id: 'soft_finray_gripper',
+          is_stock: true,
+          kind: 'gripper',
+          tcp_offset_m: [0, 0, 0],
+          config_digest: FINRAY_EXPECTED_DIGEST,
+          pack_digest: null,
+          commissioning_required: false,
+        })
+      ).toBeNull();
+      expect(
+        parseAt({
+          schema_version: 1,
+          id: 'default',
+          is_stock: false,
+          kind: 'gripper',
+          tcp_offset_m: [0, 0, 0],
+          config_digest: DEFAULT_EXPECTED_DIGEST,
+          pack_digest: null,
+          commissioning_required: false,
+        })
+      ).toBeNull();
+      expect(
+        parseAt({
+          schema_version: 1,
+          id: 'soft_finray_gripper',
+          is_stock: false,
+          kind: 'gripper',
+          tcp_offset_m: [0.0288, 0, 0],
+          config_digest: FINRAY_EXPECTED_DIGEST,
+          pack_digest: 'sha256:' + 'a'.repeat(64),
+          commissioning_required: false,
+        })
+      ).not.toBeNull();
+    } finally {
+      globalThis.fetch = origFetch;
+      (globalThis as any).WebSocket = origWs;
+    }
+  });
+
+  it('enforces M01 real WASM permanent-corner planning, M02 hotSwapTool VFS/mount rollback, and M04 default stock reservation', async () => {
+    // 1. M01: Real pinned WASM changes planCartesianSync legality solely from one permanent tool corner
+    const publicWasmPath = path.resolve(process.cwd(), 'public/wasm/armd_core.wasm');
+    const wasmBytes = fs.readFileSync(publicWasmPath);
+    const armdCore = await ArmdCoreWasm.loadFromBytes(wasmBytes);
+    armdCore.versionSync();
+    armdCore.initProfileSync('b601dm');
+
+    const q0 = [0.0, -1.167, -1.565, 1.435, 0.0, Math.PI / 2];
+    const fk = armdCore.fkPoseSync(q0, false);
+    expect(fk.ok).toBe(true);
+    const goal = { xyz: [fk.xyz![0] + 0.02, fk.xyz![1], fk.xyz![2]] as [number, number, number] };
+    armdCore.setKeepoutSync([
+      { name: 'finray_side_guard', min_m: [0.302, 0.06, 0.0], max_m: [0.40, 0.14, 0.35] },
+    ]);
+
+    expect(armdCore.setToolEnvelopeSync([0, 0, 0], [], []).ok).toBe(true);
+    const planWithoutPerm = armdCore.planCartesianSync({ q0_motor: q0, j7: 0, goal, speed_mps: 0.05 });
+    expect(planWithoutPerm.ok).toBe(true);
+
+    // One single permanent tool corner intersecting finray_side_guard MUST flip planner to WORKSPACE_VIOLATION
+    expect(armdCore.setToolEnvelopeSync([0, 0, 0], [[0.032, 0.082, 0.022]], []).ok).toBe(true);
+    const planWithOnePermCorner = armdCore.planCartesianSync({ q0_motor: q0, j7: 0, goal, speed_mps: 0.05 });
+    expect(planWithOnePermCorner.ok).toBe(false);
+    expect(planWithOnePermCorner.code).toBe('WORKSPACE_VIOLATION');
+
+    // Full FinRay permanent envelope (10 points -> packed to 8 outer corners) also reaches planner and catches finray_side_guard
+    expect(
+      armdCore.setToolEnvelopeSync(
+        [0.0288, 0, 0],
+        SOFT_FINRAY_TOOL_FIXTURE.armd!.extra_check_points_end_m!,
+        []
+      ).ok
+    ).toBe(true);
+    const planWithFullFinray = armdCore.planCartesianSync({ q0_motor: q0, j7: 0, goal, speed_mps: 0.05 });
+    expect(planWithFullFinray.ok).toBe(false);
+    expect(planWithFullFinray.code).toBe('WORKSPACE_VIOLATION');
+
+    // M01 (R3): Narrow keepout box containing ONLY a discarded original point ([0.032, 0.0, 0.022], y=0)
+    // and NONE of the 8 AABB outer corners (y=+/-0.082) MUST still trigger WORKSPACE_VIOLATION!
+    armdCore.setKeepoutSync([
+      { name: 'narrow_center_post', min_m: [0.302, -0.01, 0.25], max_m: [0.35, 0.01, 0.32] },
+    ]);
+    const planWithNarrowCenterPost = armdCore.planCartesianSync({ q0_motor: q0, j7: 0, goal, speed_mps: 0.05 });
+    expect(planWithNarrowCenterPost.ok).toBe(false);
+    expect(planWithNarrowCenterPost.code).toBe('WORKSPACE_VIOLATION');
+    // Verify checkWorkspaceSync at the goal pose also flags the discarded center point
+    armdCore.setKeepoutSync([]);
+    const clearGoalPlan = armdCore.planCartesianSync({ q0_motor: q0, j7: 0, goal, speed_mps: 0.05 });
+    expect(clearGoalPlan.ok).toBe(true);
+    armdCore.setKeepoutSync([
+      { name: 'narrow_center_post', min_m: [0.302, -0.01, 0.25], max_m: [0.35, 0.01, 0.32] },
+    ]);
+    const wsAtGoal = armdCore.checkWorkspaceSync(clearGoalPlan.last_q!);
+    expect(wsAtGoal.ok).toBe(true);
+    expect(wsAtGoal.violated).toBe(true);
+
+    // M01 (R4): Malformed / NaN / Inf / over-norm points in an overflowing (>8 points) envelope
+    // MUST be rejected BEFORE AABB compression or state mutation, leaving prior envelope intact.
+    const priorWs = armdCore.checkWorkspaceSync(clearGoalPlan.last_q!);
+    const priorPlan = armdCore.planCartesianSync({ q0_motor: q0, j7: 0, goal, speed_mps: 0.05 });
+    const baseOverflowPoints: [number, number, number][] = [
+      [0.032, 0.082, 0.022],
+      [0.032, 0.082, -0.022],
+      [0.032, -0.082, 0.022],
+      [0.032, -0.082, -0.022],
+      [0.0, 0.082, 0.022],
+      [0.0, 0.082, -0.022],
+      [0.0, -0.082, 0.022],
+      [0.0, -0.082, -0.022],
+      [0.016, 0.0, 0.01],
+    ];
+    const malformedCases: Array<[number, number, number][]> = [
+      [...baseOverflowPoints, [0.01, Number.NaN, 0.0]],
+      [...baseOverflowPoints, [Number.POSITIVE_INFINITY, 0.0, 0.0]],
+      [...baseOverflowPoints, [0.55, 0.0, 0.0]],
+    ];
+    for (const badPts of malformedCases) {
+      const badPerm = armdCore.setToolEnvelopeSync([0.0288, 0, 0], badPts, []);
+      expect(badPerm.ok).toBe(false);
+      expect(badPerm.code).toBe('INVALID_COMMAND');
+      expect(armdCore.checkWorkspaceSync(clearGoalPlan.last_q!)).toEqual(priorWs);
+      expect(armdCore.planCartesianSync({ q0_motor: q0, j7: 0, goal, speed_mps: 0.05 }).ok).toBe(
+        priorPlan.ok
+      );
+
+      const badTransient = armdCore.setToolEnvelopeSync([0.0288, 0, 0], baseOverflowPoints, [badPts[badPts.length - 1]]);
+      expect(badTransient.ok).toBe(false);
+      expect(badTransient.code).toBe('INVALID_COMMAND');
+      expect(armdCore.checkWorkspaceSync(clearGoalPlan.last_q!)).toEqual(priorWs);
+    }
+
+    // 2. M02: hotSwapTool failure during XML staging or MjModel load rolls back newly committed mount & VFS state
+    const worker = new PhysicsEngineWorker();
+    (worker as any).armdCore = armdCore;
+    const coffeeBundle = readBundle('level1_coffee');
+    const vfsFiles = new Map<string, Uint8Array | string>();
+    const vfsDirs = new Set<string>(['/working', '/working/packs', '/working/staging']);
+    const fakeMj: any = {
+      FS: {
+        mkdirTree: (dir: string) => {
+          vfsDirs.add(dir);
+        },
+        mkdir: (dir: string) => {
+          vfsDirs.add(dir);
+        },
+        writeFile: (p: string, data: any) => {
+          vfsFiles.set(p, data);
+        },
+        unlink: (p: string) => {
+          vfsFiles.delete(p);
+        },
+        rmdir: (d: string) => {
+          vfsDirs.delete(d);
+        },
+        stat: (p: string) => {
+          if (vfsDirs.has(p)) return { mode: 0o040755 };
+          if (vfsFiles.has(p)) return { mode: 0o100644, size: 10 };
+          throw new Error('ENOENT');
+        },
+        readdir: (d: string) => {
+          const prefix = d.endsWith('/') ? d : `${d}/`;
+          const children = new Set<string>();
+          for (const k of [...vfsDirs, ...vfsFiles.keys()]) {
+            if (k.startsWith(prefix)) {
+              const rest = k.slice(prefix.length);
+              if (rest && !rest.includes('/')) children.add(rest);
+            }
+          }
+          return ['.', '..', ...children];
+        },
+        isDir: (mode: number) => (mode & 0o040000) !== 0,
+      },
+      MjModel: { loadFromXML: () => ({ delete: () => {} }) },
+      MjData: class { delete() {} },
+      mj_forward: () => {},
+    };
+    (worker as any).mujoco = fakeMj;
+    const priorMount = {
+      kind: 'tool' as const,
+      id: 'default',
+      digest: 'prior',
+      mountDir: '/working/packs/tool/default/prior',
+      files: [],
+      fileDigests: {},
+    };
+    (worker as any).activeToolMount = priorMount;
+    (worker as any).activeToolId = 'default';
+    (worker as any).currentBundle = {
+      ...coffeeBundle,
+      tool_packs: {
+        ...coffeeBundle.tool_packs,
+        bad_stage_tool: {
+          tool_manifest: { ...SOFT_FINRAY_TOOL_FIXTURE, id: 'bad_stage_tool' },
+          tool_xml: coffeeBundle.tool_packs!.soft_finray_gripper!.tool_xml,
+        },
+      },
+    };
+    const origStage = (worker as any).stageXmlToIsolatedTx;
+    (worker as any).stageXmlToIsolatedTx = () => {
+      throw new Error('INJECTED_STAGING_FAILURE');
+    };
+    await expect(worker.hotSwapTool('bad_stage_tool')).rejects.toThrow(/INJECTED_STAGING_FAILURE/);
+    (worker as any).stageXmlToIsolatedTx = origStage;
+    expect((worker as any).activeToolMount).toBe(priorMount);
+    expect((worker as any).activeToolId).toBe('default');
+    expect((worker as any).mountedPacks.size).toBe(0);
+    expect(Array.from(vfsFiles.keys())).toEqual([]);
+
+    // M02 (R3): Inject failure inside FS.writeFile during real stageXmlToIsolatedTx;
+    // VFS directories and files before vs after MUST be identical (0 leaked staging dirs).
+    const dirsBeforeWriteFail = Array.from(vfsDirs).sort();
+    const filesBeforeWriteFail = Array.from(vfsFiles.keys()).sort();
+    const origWriteFile = fakeMj.FS.writeFile;
+    fakeMj.FS.writeFile = (p: string, data: any) => {
+      if (p.includes('/working/staging/')) {
+        throw new Error('INJECTED_VFS_WRITE_FAILURE');
+      }
+      return origWriteFile(p, data);
+    };
+    await expect(worker.hotSwapTool('bad_stage_tool')).rejects.toThrow(/INJECTED_VFS_WRITE_FAILURE/);
+    fakeMj.FS.writeFile = origWriteFile;
+    expect(Array.from(vfsDirs).sort()).toEqual(dirsBeforeWriteFail);
+    expect(Array.from(vfsFiles.keys()).sort()).toEqual(filesBeforeWriteFail);
+
+    // 3. M04: Reject custom content masquerading as stock 'default'
+    expect(() =>
+      canonicalToolConfigJson({ id: 'default', kind: 'gripper', armd: {} }, 'b601dm')
+    ).toThrow(/armd/);
+    expect(() =>
+      canonicalToolConfigJson({ id: 'default', kind: 'suction' }, 'b601dm')
+    ).toThrow(/gripper/);
+    expect(() =>
+      validateReservedDefaultTool({ toolPreset: 'suction' })
+    ).toThrow(/non-stock preset/);
+    expect(() =>
+      validateReservedDefaultTool({ toolXml: '<mujoco><worldbody/></mujoco>' })
+    ).toThrow(/custom tool_xml/);
+
+    const poisonedBundle: BundleFile = {
+      ...coffeeBundle,
+      tool_packs: {
+        default: {
+          tool_preset: 'suction',
+          tool_xml: '<mujoco><worldbody/></mujoco>',
+          tool_manifest: { id: 'default', kind: 'suction', tcp_offset: [0.05, 0, 0] },
+        },
+        wide_cup_gripper: coffeeBundle.tool_packs!.wide_cup_gripper,
+      },
+    };
+    const compatibleTools = resolveCompatibleBundleTools(poisonedBundle);
+    expect(compatibleTools.map((t) => t.id)).not.toContain('default');
+    expect(compatibleTools.map((t) => t.id)).toContain('wide_cup_gripper');
+
+    (worker as any).currentBundle = poisonedBundle;
+    (worker as any).activeToolId = 'wide_cup_gripper';
+    await expect(worker.hotSwapTool('default')).rejects.toThrow(/Reserved tool 'default'|Stock tool 'default'/);
+  });
+});

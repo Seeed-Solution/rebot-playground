@@ -9,6 +9,7 @@ import {
   resolveCanonicalPoseName,
   type ArmdPoseBinding,
 } from '../src/adapters/ArmdLiveAdapter.ts';
+import { computeToolConfigDigestSync } from '../src/adapters/toolDigest.ts';
 import type {
   ArmdDetectionResult,
   ArmdProbeResult,
@@ -627,6 +628,114 @@ describe('Real-Arm Requirements & Preflight Foolproofing Engine', () => {
     const cmds = buildCliDeployCommands('template_coffee', '192.168.42.1');
     expect(cmds.applyProfile).toContain('rebot-scene apply-profile deploy_profile.json --yes');
     expect(cmds.runPc).toContain('REBOT_HOST=192.168.42.1 python3 main.py');
+
+    // m02: Missing activeTool exposes unresolved status; Active Tool Verified requires matching digest;
+    // commissioning prompt directs to POST /api/v1/tool/commissioning/confirm (not cockpit button).
+    const unresolvedItem = passEval.items.find((i) => i.id === 'tool_match');
+    expect(unresolvedItem?.status).toBe('warn');
+    expect(unresolvedItem?.titleEn).toContain('Unresolved');
+
+    const stockDigest = computeToolConfigDigestSync({ id: 'default', kind: 'gripper' }, 'b601dm');
+    const verifiedEval = evaluatePreflightChecks({
+      requirements: req,
+      probe: {
+        ...healthyProbe,
+        activeTool: {
+          schema_version: 1,
+          id: 'default',
+          is_stock: true,
+          kind: 'gripper',
+          tcp_offset_m: [0, 0, 0],
+          config_digest: stockDigest,
+          pack_digest: null,
+          commissioning_required: false,
+        },
+      },
+      sandboxPassed: true,
+      safetyAck: true,
+      profileSynced: true,
+      visionTestResult: okVision,
+    });
+    expect(verifiedEval.items.find((i) => i.id === 'tool_match')).toMatchObject({
+      status: 'pass',
+      titleEn: 'Active Tool Verified',
+    });
+
+    const digestMismatchEval = evaluatePreflightChecks({
+      requirements: req,
+      probe: {
+        ...healthyProbe,
+        activeTool: {
+          schema_version: 1,
+          id: 'default',
+          is_stock: true,
+          kind: 'gripper',
+          tcp_offset_m: [0, 0, 0],
+          config_digest: 'v1:' + '0'.repeat(64),
+          pack_digest: null,
+          commissioning_required: false,
+        },
+      },
+      sandboxPassed: true,
+      safetyAck: true,
+      profileSynced: true,
+      visionTestResult: okVision,
+    });
+    expect(digestMismatchEval.canTeachPoses).toBe(false);
+    expect(digestMismatchEval.blockers.find((i) => i.id === 'tool_match')?.titleEn).toBe(
+      'Active Tool Digest Mismatch'
+    );
+
+    const nonStockNoBundleDigest = evaluatePreflightChecks({
+      requirements: { ...req, toolId: 'custom_jaw' },
+      probe: {
+        ...healthyProbe,
+        activeTool: {
+          schema_version: 1,
+          id: 'custom_jaw',
+          is_stock: false,
+          kind: 'gripper',
+          tcp_offset_m: [0.02, 0, 0],
+          config_digest: 'v1:' + 'a'.repeat(64),
+          pack_digest: null,
+          commissioning_required: false,
+        },
+      },
+      sandboxPassed: true,
+      safetyAck: true,
+      profileSynced: true,
+      visionTestResult: okVision,
+    });
+    const unverifiedItem = nonStockNoBundleDigest.items.find((i) => i.id === 'tool_match');
+    expect(unverifiedItem?.status).toBe('warn');
+    expect(unverifiedItem?.titleEn).not.toBe('Active Tool Verified');
+    expect(unverifiedItem?.titleEn).toContain('Unverified');
+
+    const commissioningEval = evaluatePreflightChecks({
+      requirements: { ...req, toolId: 'custom_jaw' },
+      probe: {
+        ...healthyProbe,
+        activeTool: {
+          schema_version: 1,
+          id: 'custom_jaw',
+          is_stock: false,
+          kind: 'gripper',
+          tcp_offset_m: [0.02, 0, 0],
+          config_digest: 'v1:' + 'a'.repeat(64),
+          pack_digest: null,
+          commissioning_required: true,
+        },
+      },
+      sandboxPassed: true,
+      safetyAck: true,
+      profileSynced: true,
+      visionTestResult: okVision,
+    });
+    const commItem = commissioningEval.items.find((i) => i.id === 'tool_commissioning');
+    expect(commItem?.status).toBe('block');
+    expect(commItem?.detailEn).toContain('/api/v1/tool/commissioning/confirm');
+    expect(commItem?.detailEn).not.toContain('cockpit');
+    expect(commItem?.fixEn).toContain('/api/v1/tool/commissioning/confirm');
   });
 });
 
@@ -712,6 +821,16 @@ describe('ArmdLiveAdapter Device Probe, Pose Teaching, Detection & Live Block Ru
             robot: 'b601dm',
             dof: 7,
             capabilities: { poses: true, place: true, grasp: true, keepout: true },
+            active_tool: {
+              schema_version: 1,
+              id: 'default',
+              is_stock: true,
+              kind: 'gripper',
+              tcp_offset_m: [0, 0, 0],
+              config_digest: computeToolConfigDigestSync({ id: 'default', kind: 'gripper' }, 'b601dm'),
+              pack_digest: null,
+              commissioning_required: false,
+            },
           }),
         } as any;
       }
@@ -2034,6 +2153,13 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
       (globalThis as any).WebSocket = KeepoutOrderWs;
       globalThis.fetch = (async (url: RequestInfo | URL) => {
         const u = String(url);
+        if (u.includes('/api/v1/safety/describe')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ device: { follower: 'sim', dof: 7 } }),
+          } as Response;
+        }
         if (u.includes('/api/v1/sandbox/state')) {
           return {
             ok: true,
@@ -2406,6 +2532,26 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
           if (u.includes('/api/v1/action/grasp')) {
             return await dryRunPromise;
           }
+          if (u.includes('/api/v1/observation/schema')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                robot: 'b601dm',
+                dof: 7,
+                active_tool: {
+                  schema_version: 1,
+                  id: 'default',
+                  is_stock: true,
+                  kind: 'gripper',
+                  tcp_offset_m: [0, 0, 0],
+                  config_digest: computeToolConfigDigestSync({ id: 'default', kind: 'gripper' }, 'b601dm'),
+                  pack_digest: null,
+                  commissioning_required: false,
+                },
+              }),
+            } as Response;
+          }
           if (u.includes('/api/v1/sandbox/state') || u.includes('/api/v1/observation')) {
             return { ok: true, status: 200, json: async () => ({ epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }) } as Response;
           }
@@ -2549,8 +2695,15 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
         });
         globalThis.fetch = (async (url: RequestInfo | URL) => {
           const u = String(url);
+          if (u.includes('/api/v1/safety/describe')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ device: { follower: 'sim', dof: 7 } }),
+            } as Response;
+          }
           if (u.includes('/api/v1/sandbox/state') || u.includes('/api/v1/observation')) {
-            return { ok: true, status: 200, json: async () => ({ mode: 'sim', epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }) } as Response;
+            return { ok: true, status: 200, json: async () => ({ mode: 'sim', active_tool: 'default', epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }) } as Response;
           }
           if (u.includes('/api/v1/workspace/keepout')) {
             return { ok: true, status: 200, json: async () => ({ boxes: [], revision: 1 }) } as Response;
@@ -2672,6 +2825,26 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
           if (u.includes('/api/v1/action/grasp')) {
             dryBodies.push(JSON.parse(String(init?.body || '{}')));
             return { ok: true, status: 200, json: async () => ({ reachable: true }) } as Response;
+          }
+          if (u.includes('/api/v1/observation/schema')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                robot: 'b601dm',
+                dof: 7,
+                active_tool: {
+                  schema_version: 1,
+                  id: 'default',
+                  is_stock: true,
+                  kind: 'gripper',
+                  tcp_offset_m: [0, 0, 0],
+                  config_digest: computeToolConfigDigestSync({ id: 'default', kind: 'gripper' }, 'b601dm'),
+                  pack_digest: null,
+                  commissioning_required: false,
+                },
+              }),
+            } as Response;
           }
           if (u.includes('/api/v1/sandbox/state') || u.includes('/api/v1/observation')) {
             return { ok: true, status: 200, json: async () => ({ epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }) } as Response;
@@ -2947,6 +3120,26 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
                 active_tool: 'default',
                 epoch_id: 1,
                 positions: [0, 0, 0, 0, 0, 0, 0],
+              }),
+            } as Response;
+          }
+          if (u.includes('/api/v1/observation/schema')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                robot: 'b601dm',
+                dof: 7,
+                active_tool: {
+                  schema_version: 1,
+                  id: 'default',
+                  is_stock: true,
+                  kind: 'gripper',
+                  tcp_offset_m: [0, 0, 0],
+                  config_digest: computeToolConfigDigestSync({ id: 'default', kind: 'gripper' }, 'b601dm'),
+                  pack_digest: null,
+                  commissioning_required: false,
+                },
               }),
             } as Response;
           }
@@ -4043,6 +4236,26 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
           }
           if (u.includes('api/v1/poses')) {
             return { ok: false, status: 503, json: async () => ({ error: 'HTTP 503' }) } as Response;
+          }
+          if (u.includes('api/v1/observation/schema')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                robot: 'b601dm',
+                dof: 7,
+                active_tool: {
+                  schema_version: 1,
+                  id: 'default',
+                  is_stock: true,
+                  kind: 'gripper',
+                  tcp_offset_m: [0, 0, 0],
+                  config_digest: computeToolConfigDigestSync({ id: 'default', kind: 'gripper' }, 'b601dm'),
+                  pack_digest: null,
+                  commissioning_required: false,
+                },
+              }),
+            } as Response;
           }
           if (u.includes('api/v1/observation')) {
             return { ok: true, status: 200, json: async () => ({ epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }) } as Response;
@@ -5874,6 +6087,7 @@ finally:
               tool_manifest: {
                 id: 'custom_jaw_tool',
                 name: 'Custom Jaw',
+                tcp_offset: [0, 0, 0],
                 io: [],
               },
               scene_assets: [{ path: 'meshes/workpiece.stl', sha256: sceneMeshSha }],
@@ -6655,7 +6869,21 @@ describe('P1-3: move_pose & branch_ng Workflow Blocks (Spec, UI, WASM, Live, Pyt
           return {
             ok: true,
             status: 200,
-            json: async () => ({ robot: 'b601dm', dof: 7, capabilities: { poses: true, place: true, grasp: true } }),
+            json: async () => ({
+              robot: 'b601dm',
+              dof: 7,
+              capabilities: { poses: true, place: true, grasp: true },
+              active_tool: {
+                schema_version: 1,
+                id: 'default',
+                is_stock: true,
+                kind: 'gripper',
+                tcp_offset_m: [0, 0, 0],
+                config_digest: computeToolConfigDigestSync({ id: 'default', kind: 'gripper' }, 'b601dm'),
+                pack_digest: null,
+                commissioning_required: false,
+              },
+            }),
           } as any;
         }
         if (u.includes('/api/v1/observation')) {
@@ -7051,6 +7279,27 @@ describe('P1-4: L1 3-Step Interactive OnboardingTour', () => {
       }
     });
   });
+
+  it('anchors .onboarding-tour via CSS top-right without inline bottom: 86px overlap on .slot-popover', async () => {
+    await withTestDom(({ body }) => {
+      const storage = makeMemoryStorage();
+      const tour = new OnboardingTour({ storage, autoOpen: true });
+      body.append(tour.root);
+
+      expect(tour.root.classList.contains('onboarding-tour')).toBe(true);
+      expect(tour.root.getAttribute('class')).toContain('onboarding-tour');
+      expect(tour.root.style.bottom).not.toBe('86px');
+      expect(tour.root.style.bottom ?? '').toBe('');
+
+      const cssPath = path.resolve(process.cwd(), 'src/styles/main.css');
+      const cssText = fs.readFileSync(cssPath, 'utf8');
+      const tourBlockMatch = cssText.match(/\.onboarding-tour\s*\{([^}]*)\}/);
+      expect(tourBlockMatch).not.toBeNull();
+      const tourBlock = tourBlockMatch![1];
+      expect(tourBlock).toMatch(/bottom:\s*auto\b/);
+      expect(tourBlock).toMatch(/top:\s*calc\(var\(--edge-t,\s*12px\)\s*\+\s*58px\)/);
+    });
+  });
 });
 
 describe('P1-4: Campaign Levels L6 (SO-ARM101) & L7 (Real-Arm Safety Rehearsal)', () => {
@@ -7371,7 +7620,25 @@ describe('Codex R1 Regression Fixes (B1-B4, M6, m1, M10-M12, M14, m4)', () => {
     globalThis.fetch = (async (url: string) => {
       const u = String(url);
       if (u.includes('/api/v1/observation/schema')) {
-        return { ok: true, status: 200, json: async () => ({ robot: 'b601dm', dof: 7, capabilities: { poses: true, place: true, grasp: true } }) } as any;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            robot: 'b601dm',
+            dof: 7,
+            capabilities: { poses: true, place: true, grasp: true },
+            active_tool: {
+              schema_version: 1,
+              id: 'default',
+              is_stock: true,
+              kind: 'gripper',
+              tcp_offset_m: [0, 0, 0],
+              config_digest: computeToolConfigDigestSync({ id: 'default', kind: 'gripper' }, 'b601dm'),
+              pack_digest: null,
+              commissioning_required: false,
+            },
+          }),
+        } as any;
       }
       if (u.includes('/api/v1/observation')) {
         return { ok: true, status: 200, json: async () => ({ epoch_id: 1, safety_state: 'idle', positions: [0, 0, 0, 0, 0, 1.57, 0], io: {} }) } as any;
@@ -7634,7 +7901,25 @@ describe('Codex R1 Regression Fixes (B1-B4, M6, m1, M10-M12, M14, m4)', () => {
     globalThis.fetch = (async (url: string) => {
       const u = String(url);
       if (u.includes('/api/v1/observation/schema')) {
-        return { ok: true, status: 200, json: async () => ({ robot: 'b601dm', dof: 7, capabilities: { poses: true, place: true, grasp: true } }) } as any;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            robot: 'b601dm',
+            dof: 7,
+            capabilities: { poses: true, place: true, grasp: true },
+            active_tool: {
+              schema_version: 1,
+              id: 'default',
+              is_stock: true,
+              kind: 'gripper',
+              tcp_offset_m: [0, 0, 0],
+              config_digest: computeToolConfigDigestSync({ id: 'default', kind: 'gripper' }, 'b601dm'),
+              pack_digest: null,
+              commissioning_required: false,
+            },
+          }),
+        } as any;
       }
       if (u.includes('/api/v1/observation')) {
         return { ok: true, status: 200, json: async () => ({ epoch_id: 1, safety_state: 'idle', positions: [0, 0, 0, 0, 0, 1.57, 0], io: {} }) } as any;
