@@ -4,6 +4,7 @@
  */
 
 import type {
+  ActiveToolInfo,
   ArmdDetectionHit,
   ArmdDetectionResult,
   ArmdProbeResult,
@@ -16,12 +17,21 @@ import type {
   EpisodeRunResult,
   GeomMeta,
   JobRunConfig,
+  ObservationSchema,
   RobotId,
   SandboxBlock,
   SimAdapter,
   SimMode,
   SimSnapshot,
+  ToolManifest,
 } from './types.ts';
+import {
+  MAX_TCP_OFFSET_NORM_M,
+  TOOL_CONFIG_DIGEST_RE,
+  VALID_TOOL_KINDS,
+  computeToolConfigDigest,
+  normalizeRobotIdForToolDigest,
+} from './toolDigest.ts';
 import {
   computeEffectiveKeepoutBoxes,
   inferRequiredHardwareIo,
@@ -72,6 +82,7 @@ export interface ArmdSandboxBundleDetailedResult extends ArmdSandboxBundleResult
 
 const POSE_NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const SANDBOX_PACK_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const PACK_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
 
 /**
  * Single canonical pose role -> armd pose name mapping shared across adapter, wizard, and exporter.
@@ -161,6 +172,27 @@ export class ArmdLiveAdapter implements SimAdapter {
   private currentConfig: JobRunConfig | null = null;
   private currentBundle: BundleFile | null = null;
   private confirmedBundle: BundleFile | null = null;
+  private confirmedToolIdentity: {
+    toolId: string;
+    configDigest: string;
+    packDigest: string | null;
+    endpointGen: number;
+  } | null = null;
+  private confirmedSimIdentity: {
+    endpointGen: number;
+    sceneId: string | null;
+    toolId: string;
+    sceneDigest: string | null;
+    toolDigest: string | null;
+    configDigest: string | null;
+    remoteConfigDigest: string | null;
+  } | null = null;
+  private toolContext: {
+    toolId: string;
+    manifest: ToolManifest | Record<string, any> | null;
+    robotId?: string | null;
+    toolXml?: string | null;
+  } | null = null;
   private remoteBundleNeedsSync = false;
   private follower: string | null = null;
   private safetyDescribeFetched = false;
@@ -416,6 +448,9 @@ export class ArmdLiveAdapter implements SimAdapter {
     this.connected = false;
     this.currentBundle = null;
     this.confirmedBundle = null;
+    this.confirmedToolIdentity = null;
+    this.confirmedSimIdentity = null;
+    this.toolContext = null;
     this.remoteBundleNeedsSync = false;
     this.follower = null;
     this.safetyDescribeFetched = false;
@@ -499,6 +534,9 @@ export class ArmdLiveAdapter implements SimAdapter {
     const gen = this.endpointGeneration;
     this.currentBundle = null;
     this.confirmedBundle = null;
+    this.confirmedToolIdentity = null;
+    this.confirmedSimIdentity = null;
+    this.toolContext = null;
     this.remoteBundleNeedsSync = false;
     this.follower = null;
     this.safetyDescribeFetched = false;
@@ -1221,6 +1259,9 @@ export class ArmdLiveAdapter implements SimAdapter {
     seed?: number,
     opts?: { skipRemoteActivate?: boolean }
   ): Promise<void> {
+    this.confirmedToolIdentity = null;
+    this.confirmedSimIdentity = null;
+    this.toolContext = null;
     if (opts?.skipRemoteActivate) {
       this.currentBundle = bundle;
       this.remoteBundleNeedsSync = true;
@@ -1319,7 +1360,22 @@ export class ArmdLiveAdapter implements SimAdapter {
     }
   }
 
-  private verifyRemoteBundleSyncState(
+  public setToolContext(
+    toolId: string,
+    manifest: ToolManifest | Record<string, any> | null = null,
+    robotId?: string | null,
+    toolXml?: string | null
+  ): void {
+    const cleanId = String(toolId ?? '').trim() || 'default';
+    this.toolContext = {
+      toolId: cleanId,
+      manifest,
+      robotId: robotId ?? null,
+      toolXml: toolXml ?? null,
+    };
+  }
+
+  private stageRemoteBundleSyncCheck(
     stateRes: { ok: boolean; status: number; data: any } | null,
     expectedTool?: string,
     expectedEndpointGen?: number
@@ -1337,7 +1393,7 @@ export class ArmdLiveAdapter implements SimAdapter {
         finalIo: {},
       };
     }
-    if (!this.remoteBundleNeedsSync || !this.currentBundle) return null;
+    if (!this.currentBundle) return null;
     const st =
       stateRes?.ok &&
       stateRes.data &&
@@ -1373,8 +1429,6 @@ export class ArmdLiveAdapter implements SimAdapter {
         finalIo: {},
       };
     }
-    this.remoteBundleNeedsSync = false;
-    this.confirmedBundle = this.currentBundle;
     return null;
   }
 
@@ -1418,6 +1472,915 @@ export class ArmdLiveAdapter implements SimAdapter {
     return err;
   }
 
+  private resolveToolManifestForId(toolId: string): ToolManifest | Record<string, any> | null {
+    const cleanId = String(toolId ?? '').trim() || 'default';
+    if (
+      this.toolContext &&
+      this.toolContext.toolId === cleanId &&
+      this.toolContext.manifest &&
+      typeof this.toolContext.manifest === 'object' &&
+      !Array.isArray(this.toolContext.manifest)
+    ) {
+      return this.toolContext.manifest;
+    }
+    for (const bundle of [this.currentBundle, this.confirmedBundle]) {
+      if (!bundle) continue;
+      const topManifest = bundle.tool_manifest;
+      if (
+        topManifest &&
+        typeof topManifest === 'object' &&
+        !Array.isArray(topManifest) &&
+        String(topManifest.id ?? '').trim() === cleanId
+      ) {
+        return topManifest;
+      }
+      const packManifest = bundle.tool_packs?.[cleanId]?.tool_manifest;
+      if (packManifest && typeof packManifest === 'object' && !Array.isArray(packManifest)) {
+        return packManifest;
+      }
+      if (
+        topManifest &&
+        typeof topManifest === 'object' &&
+        !Array.isArray(topManifest) &&
+        String(bundle.tool_id ?? '').trim() === cleanId
+      ) {
+        return topManifest;
+      }
+    }
+    return null;
+  }
+
+  private resolveToolXmlForId(toolId: string): string | null {
+    const cleanId = String(toolId ?? '').trim() || 'default';
+    if (
+      this.toolContext &&
+      this.toolContext.toolId === cleanId &&
+      typeof this.toolContext.toolXml === 'string' &&
+      this.toolContext.toolXml.trim().length > 0
+    ) {
+      return this.toolContext.toolXml;
+    }
+    for (const bundle of [this.currentBundle, this.confirmedBundle]) {
+      if (!bundle) continue;
+      const packXml = bundle.tool_packs?.[cleanId]?.tool_xml;
+      if (typeof packXml === 'string' && packXml.trim().length > 0) {
+        return packXml;
+      }
+    }
+    return null;
+  }
+
+  private parseActiveToolInfo(raw: unknown): ActiveToolInfo | null {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const obj = raw as Record<string, any>;
+
+    if (obj.schema_version !== 1) return null;
+    if (typeof obj.id !== 'string' || !SANDBOX_PACK_ID_RE.test(obj.id)) return null;
+    const id = obj.id;
+
+    if (typeof obj.is_stock !== 'boolean') return null;
+    if (typeof obj.commissioning_required !== 'boolean') return null;
+
+    if (typeof obj.kind !== 'string' || !VALID_TOOL_KINDS.has(obj.kind)) return null;
+    const kind = obj.kind;
+
+    if (typeof obj.config_digest !== 'string' || !TOOL_CONFIG_DIGEST_RE.test(obj.config_digest)) {
+      return null;
+    }
+    const configDigest = obj.config_digest;
+
+    if (!Array.isArray(obj.tcp_offset_m) || obj.tcp_offset_m.length !== 3) return null;
+    const tcpOffset: [number, number, number] = [0, 0, 0];
+    for (let i = 0; i < 3; i++) {
+      const val = obj.tcp_offset_m[i];
+      if (typeof val !== 'number' || !Number.isFinite(val)) return null;
+      tcpOffset[i] = Object.is(val, -0) || val === 0 ? 0 : val;
+    }
+    const tcpNorm = Math.hypot(tcpOffset[0], tcpOffset[1], tcpOffset[2]);
+    if (tcpNorm > MAX_TCP_OFFSET_NORM_M + 1e-12) return null;
+
+    if (obj.pack_digest !== undefined && obj.pack_digest !== null) {
+      if (typeof obj.pack_digest !== 'string' || !PACK_DIGEST_RE.test(obj.pack_digest)) {
+        return null;
+      }
+    }
+
+    // Bidirectional stock consistency invariants
+    const isZeroOffset = tcpOffset[0] === 0 && tcpOffset[1] === 0 && tcpOffset[2] === 0;
+    if (obj.is_stock) {
+      if (id !== 'default' || kind !== 'gripper' || obj.commissioning_required !== false || !isZeroOffset) {
+        return null;
+      }
+    } else if (id === 'default') {
+      return null;
+    }
+
+    return {
+      schema_version: 1,
+      id,
+      is_stock: obj.is_stock,
+      kind,
+      tcp_offset_m: tcpOffset,
+      config_digest: configDigest,
+      pack_digest: typeof obj.pack_digest === 'string' ? obj.pack_digest : null,
+      commissioning_required: obj.commissioning_required,
+    };
+  }
+
+  /**
+   * Verify live supervisor `/api/v1/observation/schema` `active_tool` identity (`id` + `config_digest`)
+   * and commissioning state (`commissioning_required === false`).
+   * Omitted or malformed `active_tool` is rejected for ALL tools (including stock `default`).
+   */
+  public async verifyLiveToolIdentity(opts?: {
+    expectedToolId?: string;
+    expectedToolManifest?: ToolManifest | Record<string, any> | null;
+    expectedToolXml?: string | null;
+    expectedConfigDigest?: string | null;
+    robotId?: string | null;
+    resolvedGripperPolicy?: Record<string, any> | null;
+    endpointGen?: number;
+    schemaRes?: { ok: boolean; status: number; data: any };
+  }): Promise<{
+    ok: boolean;
+    schema?: ObservationSchema;
+    activeTool?: ActiveToolInfo | null;
+    expectedToolId: string;
+    expectedConfigDigest?: string | null;
+    failure?: EpisodeRunResult;
+  }> {
+    const epGen = opts?.endpointGen ?? this.endpointGeneration;
+    const wantedTool =
+      String(
+        opts?.expectedToolId ?? this.currentConfig?.toolId ?? this.currentBundle?.tool_id ?? 'default'
+      ).trim() || 'default';
+
+    const makeFail = (code: string, message: string): EpisodeRunResult => ({
+      success: false,
+      code: code as any,
+      message,
+      cycleTimeS: 0,
+      simTimeS: 0,
+      stagesCompleted: {},
+      collisionOccurred: false,
+      torqueHoldOccurred: false,
+      finalIo: {},
+    });
+
+    const schemaRes = opts?.schemaRes ?? (await this.fetchJsonSafe('api/v1/observation/schema'));
+    if (epGen !== this.endpointGeneration) {
+      return {
+        ok: false,
+        expectedToolId: wantedTool,
+        failure: this.endpointChangedRunResult('tool identity verification'),
+      };
+    }
+
+    if (
+      !schemaRes.ok ||
+      !schemaRes.data ||
+      typeof schemaRes.data !== 'object' ||
+      Array.isArray(schemaRes.data)
+    ) {
+      const code = !schemaRes.ok && schemaRes.status === 0 ? 'CONNECTION' : 'PLAN_STALE';
+      return {
+        ok: false,
+        expectedToolId: wantedTool,
+        failure: makeFail(
+          code,
+          'Unable to verify active tool identity: /api/v1/observation/schema is missing or unreadable.'
+        ),
+      };
+    }
+
+    const schema = schemaRes.data as ObservationSchema;
+    const rawActiveTool = schema.active_tool;
+
+    if (rawActiveTool === undefined || rawActiveTool === null) {
+      return {
+        ok: false,
+        schema,
+        activeTool: null,
+        expectedToolId: wantedTool,
+        failure: makeFail(
+          'PLAN_STALE',
+          `armd /api/v1/observation/schema omitted 'active_tool'; refusing physical execution for '${wantedTool}' without explicit v1 tool identity.`
+        ),
+      };
+    }
+
+    const activeTool = this.parseActiveToolInfo(rawActiveTool);
+    if (!activeTool) {
+      return {
+        ok: false,
+        schema,
+        activeTool: null,
+        expectedToolId: wantedTool,
+        failure: makeFail(
+          'PLAN_STALE',
+          'Malformed active_tool payload in /api/v1/observation/schema.'
+        ),
+      };
+    }
+
+    if (activeTool.id !== wantedTool) {
+      return {
+        ok: false,
+        schema,
+        activeTool,
+        expectedToolId: wantedTool,
+        failure: makeFail(
+          'PLAN_STALE',
+          `Active armd tool '${activeTool.id}' does not match configured tool '${wantedTool}'.`
+        ),
+      };
+    }
+
+    if (wantedTool === 'default' && activeTool.is_stock === false) {
+      return {
+        ok: false,
+        schema,
+        activeTool,
+        expectedToolId: wantedTool,
+        failure: makeFail('PLAN_STALE', "Active armd tool 'default' reported is_stock=false."),
+      };
+    }
+    if (wantedTool !== 'default' && activeTool.is_stock === true) {
+      return {
+        ok: false,
+        schema,
+        activeTool,
+        expectedToolId: wantedTool,
+        failure: makeFail(
+          'PLAN_STALE',
+          `Non-stock tool '${wantedTool}' cannot run when armd reports is_stock=true.`
+        ),
+      };
+    }
+
+    const manifest = opts?.expectedToolManifest ?? this.resolveToolManifestForId(wantedTool);
+    const toolXml = opts?.expectedToolXml ?? this.resolveToolXmlForId(wantedTool);
+    const rawRobot =
+      opts?.robotId ??
+      this.toolContext?.robotId ??
+      schema.profile_id ??
+      schema.robot ??
+      this.currentBundle?.robot ??
+      this.currentConfig?.robot ??
+      'b601dm';
+    const normalizedRobot = normalizeRobotIdForToolDigest(rawRobot) || 'b601dm';
+
+    if (wantedTool !== 'default' && !manifest && !opts?.expectedConfigDigest) {
+      return {
+        ok: false,
+        schema,
+        activeTool,
+        expectedToolId: wantedTool,
+        failure: makeFail(
+          'PLAN_STALE',
+          `Missing local bundle tool_manifest for non-stock tool '${wantedTool}'; refusing execution without independent config_digest verification.`
+        ),
+      };
+    }
+
+    let computedDigest: string | null = null;
+    if (manifest || wantedTool === 'default') {
+      const effectiveManifest: Record<string, any> =
+        manifest && Object.keys(manifest).length > 0
+          ? { ...(manifest as Record<string, any>), ...(manifest.id ? {} : { id: wantedTool }) }
+          : { id: 'default', kind: 'gripper' };
+      try {
+        computedDigest = await computeToolConfigDigest(
+          effectiveManifest,
+          normalizedRobot,
+          opts?.resolvedGripperPolicy ?? null,
+          { toolXml }
+        );
+      } catch (err: any) {
+        return {
+          ok: false,
+          schema,
+          activeTool,
+          expectedToolId: wantedTool,
+          failure: makeFail(
+            'PLAN_STALE',
+            `Failed to compute canonical tool config digest for '${wantedTool}': ${err?.message ?? err}`
+          ),
+        };
+      }
+    }
+
+    if (manifest && (manifest as any).config_digest !== undefined && (manifest as any).config_digest !== null) {
+      const advertisedRaw = (manifest as any).config_digest;
+      const advertised = typeof advertisedRaw === 'string' ? advertisedRaw.trim() : '';
+      if (!TOOL_CONFIG_DIGEST_RE.test(advertised) || (computedDigest && advertised !== computedDigest)) {
+        return {
+          ok: false,
+          schema,
+          activeTool,
+          expectedToolId: wantedTool,
+          expectedConfigDigest: computedDigest,
+          failure: makeFail(
+            'PLAN_STALE',
+            `Local manifest config_digest '${String(advertisedRaw)}' does not match recomputed canonical digest '${computedDigest}' for '${wantedTool}'.`
+          ),
+        };
+      }
+    }
+
+    let expectedDigest: string | null = null;
+    if (typeof opts?.expectedConfigDigest === 'string' && opts.expectedConfigDigest.trim().length > 0) {
+      const explicitOpt = opts.expectedConfigDigest.trim();
+      if (!TOOL_CONFIG_DIGEST_RE.test(explicitOpt)) {
+        return {
+          ok: false,
+          schema,
+          activeTool,
+          expectedToolId: wantedTool,
+          failure: makeFail('PLAN_STALE', `Invalid expectedConfigDigest '${explicitOpt}'.`),
+        };
+      }
+      if (computedDigest && explicitOpt !== computedDigest) {
+        return {
+          ok: false,
+          schema,
+          activeTool,
+          expectedToolId: wantedTool,
+          expectedConfigDigest: computedDigest,
+          failure: makeFail(
+            'PLAN_STALE',
+            `Expected digest '${explicitOpt}' conflicts with bundle digest '${computedDigest}' for '${wantedTool}'.`
+          ),
+        };
+      }
+      expectedDigest = explicitOpt;
+    } else {
+      expectedDigest = computedDigest;
+    }
+
+    if (!expectedDigest) {
+      return {
+        ok: false,
+        schema,
+        activeTool,
+        expectedToolId: wantedTool,
+        failure: makeFail(
+          'PLAN_STALE',
+          `Unable to resolve independent expected config_digest for '${wantedTool}'.`
+        ),
+      };
+    }
+
+    if (activeTool.config_digest.toLowerCase() !== expectedDigest.toLowerCase()) {
+      return {
+        ok: false,
+        schema,
+        activeTool,
+        expectedToolId: wantedTool,
+        expectedConfigDigest: expectedDigest,
+        failure: makeFail(
+          'PLAN_STALE',
+          `Active armd tool config_digest '${activeTool.config_digest}' does not match expected '${expectedDigest}' for '${wantedTool}'.`
+        ),
+      };
+    }
+
+    if (activeTool.commissioning_required) {
+      return {
+        ok: false,
+        schema,
+        activeTool,
+        expectedToolId: wantedTool,
+        expectedConfigDigest: expectedDigest,
+        failure: makeFail(
+          'COMMISSIONING_REQUIRED',
+          `Active armd tool '${activeTool.id}' requires commissioning acceptance (commissioning_required=true); confirm via POST /api/v1/tool/commissioning/confirm before normal execution.`
+        ),
+      };
+    }
+
+    if (
+      this.confirmedToolIdentity &&
+      this.confirmedToolIdentity.endpointGen === epGen &&
+      this.confirmedToolIdentity.toolId === wantedTool &&
+      (activeTool.config_digest.toLowerCase() !== this.confirmedToolIdentity.configDigest.toLowerCase() ||
+        (this.confirmedToolIdentity.packDigest !== null &&
+          activeTool.pack_digest !== this.confirmedToolIdentity.packDigest))
+    ) {
+      return {
+        ok: false,
+        schema,
+        activeTool,
+        expectedToolId: wantedTool,
+        expectedConfigDigest: this.confirmedToolIdentity.configDigest,
+        failure: makeFail(
+          'PLAN_STALE',
+          activeTool.config_digest.toLowerCase() !== this.confirmedToolIdentity.configDigest.toLowerCase()
+            ? `Cached armd tool config_digest '${this.confirmedToolIdentity.configDigest}' changed to '${activeTool.config_digest}'.`
+            : `Cached armd tool pack_digest '${this.confirmedToolIdentity.packDigest}' changed to '${activeTool.pack_digest ?? 'none'}'.`
+        ),
+      };
+    }
+
+    this.confirmedToolIdentity = {
+      toolId: activeTool.id,
+      configDigest: activeTool.config_digest,
+      packDigest: activeTool.pack_digest ?? null,
+      endpointGen: epGen,
+    };
+
+    return {
+      ok: true,
+      schema,
+      activeTool,
+      expectedToolId: wantedTool,
+      expectedConfigDigest: expectedDigest,
+    };
+  }
+
+  private normalizePackDigestValue(raw: unknown): string | null {
+    if (typeof raw !== 'string') return null;
+    const norm = raw.trim().toLowerCase();
+    return norm.length > 0 ? norm : null;
+  }
+
+  /**
+   * Unified atomic preflight for `runCycle`, `runSandboxBlocksLive`, and `moveToPose`:
+   * - Re-verifies follower identity, remote bundle scene sync, and target tool/pack digests on EVERY dispatch
+   * - Unknown follower (`null`) NEVER enters sim sandbox fallback; runs strict hardware verification
+   * - Publishes `remoteBundleNeedsSync`, `confirmedBundle`, `confirmedToolIdentity`, and `confirmedSimIdentity` ONLY if all checks pass.
+   */
+  private async runLiveExecutionPreflight(opts: {
+    expectedToolId?: string;
+    expectedToolManifest?: ToolManifest | Record<string, any> | null;
+    expectedToolXml?: string | null;
+    robotId?: string | null;
+    requiredIo?: ReadonlyArray<string>;
+    endpointGen?: number;
+  }): Promise<{ ok: true } | { ok: false; failure: EpisodeRunResult }> {
+    const epGen = opts.endpointGen ?? this.endpointGeneration;
+    const wantedTool =
+      String(
+        opts.expectedToolId ?? this.currentConfig?.toolId ?? this.currentBundle?.tool_id ?? 'default'
+      ).trim() || 'default';
+    const requiredIo = opts.requiredIo ?? [];
+
+    const makeFail = (code: string, message: string): EpisodeRunResult => ({
+      success: false,
+      code: code as any,
+      message,
+      cycleTimeS: 0,
+      simTimeS: 0,
+      stagesCompleted: {},
+      collisionOccurred: false,
+      torqueHoldOccurred: false,
+      finalIo: {},
+    });
+
+    // B01: Always perform a fresh positive supervisor probe on EVERY dispatch so a same-URL
+    // sim-to-hardware backend restart never reuses a stale cached `follower === 'sim'`.
+    // Keep the result in a dispatch-local constant (`probedFollower`) so an overlapping
+    // `probeDevice()` overwriting `this.follower` during later awaits cannot alter branching.
+    let probedFollower: string | null = null;
+    if (!this.isMixedContentBlocked()) {
+      const descRes = await this.fetchJsonSafe('api/v1/safety/describe');
+      if (epGen !== this.endpointGeneration) {
+        return { ok: false, failure: this.endpointChangedRunResult('safety probe') };
+      }
+      if (descRes.ok) {
+        probedFollower = this.extractFollower(descRes.data);
+        this.follower = probedFollower;
+        if (typeof descRes.data?.hardware?.operator_auth_enforced === 'boolean') {
+          this.authEnforced = descRes.data.hardware.operator_auth_enforced;
+        }
+        this.safetyDescribeFetched = true;
+      } else {
+        probedFollower = null;
+        this.follower = null;
+        this.safetyDescribeFetched = false;
+      }
+    } else {
+      probedFollower = null;
+      this.follower = null;
+      this.safetyDescribeFetched = false;
+    }
+
+    const stateRes = await this.fetchJsonSafe('api/v1/sandbox/state');
+    if (epGen !== this.endpointGeneration) {
+      return { ok: false, failure: this.endpointChangedRunResult('sandbox state verification') };
+    }
+
+    const staleErr = this.stageRemoteBundleSyncCheck(stateRes, wantedTool, epGen);
+    if (staleErr) {
+      return { ok: false, failure: staleErr };
+    }
+
+    const st =
+      stateRes?.ok &&
+      stateRes.data &&
+      typeof stateRes.data === 'object' &&
+      !Array.isArray(stateRes.data)
+        ? stateRes.data
+        : null;
+    const stateMode = typeof st?.mode === 'string' ? st.mode.trim().toLowerCase() : '';
+
+    // B01: Require dispatch-local probedFollower === 'sim' for sim/wasm branch; unknown follower (null)
+    // or hardware follower MUST NEVER skip hardware identity checks even if sandbox/state reports mode=sim|wasm.
+    const isExplicitSimFollower = probedFollower === 'sim';
+    const isSimSandbox = isExplicitSimFollower && (stateMode === 'sim' || stateMode === 'wasm');
+
+    if (requiredIo.length > 0 && !(isExplicitSimFollower && stateMode === 'sim')) {
+      return {
+        ok: false,
+        failure: makeFail(
+          'INVALID_COMMAND',
+          `External hardware I/O (${requiredIo.join(', ')}) requires verified sim mode; refused on live/unverified armd.`
+        ),
+      };
+    }
+
+    let nextSimIdentity: {
+      endpointGen: number;
+      sceneId: string | null;
+      toolId: string;
+      sceneDigest: string | null;
+      toolDigest: string | null;
+      configDigest: string | null;
+      remoteConfigDigest: string | null;
+    } | null = null;
+
+    if (isSimSandbox) {
+      const sandboxTool =
+        typeof st?.active_tool === 'string' && st.active_tool.trim().length > 0
+          ? st.active_tool.trim()
+          : null;
+      if (sandboxTool !== null) {
+        if (sandboxTool !== wantedTool) {
+          return {
+            ok: false,
+            failure: makeFail(
+              'PLAN_STALE',
+              `Active sandbox tool '${sandboxTool}' does not match configured tool '${wantedTool}'.`
+            ),
+          };
+        }
+      } else {
+        const schemaRes = await this.fetchJsonSafe('api/v1/observation/schema');
+        if (epGen !== this.endpointGeneration) {
+          return { ok: false, failure: this.endpointChangedRunResult('sandbox tool verification') };
+        }
+        const rawSchemaTool = schemaRes?.ok ? (schemaRes.data as any)?.active_tool : undefined;
+        const parsedSchemaTool = this.parseActiveToolInfo(rawSchemaTool);
+        if (!parsedSchemaTool || parsedSchemaTool.id !== wantedTool) {
+          return {
+            ok: false,
+            failure: makeFail(
+              'PLAN_STALE',
+              parsedSchemaTool
+                ? `Active sandbox tool '${parsedSchemaTool.id}' does not match configured tool '${wantedTool}'.`
+                : `Unable to confirm sandbox or schema active_tool identity for '${wantedTool}'.`
+            ),
+          };
+        }
+      }
+
+      // M03: Verify local vs remote pack/config digests on every dispatch in sim mode
+      // to catch same-ID replacement packs and post-success drift.
+      const manifest = opts.expectedToolManifest ?? this.resolveToolManifestForId(wantedTool);
+      const toolXml = opts.expectedToolXml ?? this.resolveToolXmlForId(wantedTool);
+      const rawRobot =
+        opts.robotId ??
+        this.toolContext?.robotId ??
+        this.currentBundle?.robot ??
+        this.currentConfig?.robot ??
+        'b601dm';
+      const normalizedRobot = normalizeRobotIdForToolDigest(rawRobot) || 'b601dm';
+
+      let expectedConfigDigest: string | null = null;
+      if (manifest || wantedTool === 'default') {
+        const effectiveManifest: Record<string, any> =
+          manifest && Object.keys(manifest).length > 0
+            ? { ...(manifest as Record<string, any>), ...(manifest.id ? {} : { id: wantedTool }) }
+            : { id: 'default', kind: 'gripper' };
+        try {
+          expectedConfigDigest = await computeToolConfigDigest(
+            effectiveManifest,
+            normalizedRobot,
+            null,
+            { toolXml }
+          );
+        } catch (err: any) {
+          return {
+            ok: false,
+            failure: makeFail(
+              'PLAN_STALE',
+              `Failed to compute canonical tool config digest for '${wantedTool}': ${err?.message ?? err}`
+            ),
+          };
+        }
+      }
+
+      const bundleAny = this.currentBundle as any;
+      const localPack = this.currentBundle?.tool_packs?.[wantedTool] as any;
+      const expectedToolPackDigest = this.normalizePackDigestValue(
+        localPack?.tool_digest ??
+          localPack?.digest ??
+          (this.currentBundle?.tool_id === wantedTool
+            ? bundleAny?.tool_digest ?? bundleAny?.toolDigest
+            : null) ??
+          (manifest as any)?.pack_digest
+      );
+      const expectedSceneDigest = this.normalizePackDigestValue(
+        bundleAny?.scene_digest ?? bundleAny?.sceneDigest
+      );
+
+      const bundleRes = await this.fetchJsonSafe('api/v1/sandbox/bundle');
+      if (epGen !== this.endpointGeneration) {
+        return { ok: false, failure: this.endpointChangedRunResult('sandbox bundle verification') };
+      }
+      const bundleData =
+        bundleRes?.ok &&
+        bundleRes.data &&
+        typeof bundleRes.data === 'object' &&
+        !Array.isArray(bundleRes.data)
+          ? (bundleRes.data as Record<string, any>)
+          : null;
+      const hasStructuredBundle = Boolean(
+        bundleData &&
+          ('active_scene' in bundleData ||
+            'active_tool' in bundleData ||
+            'tool_digest' in bundleData ||
+            'tool_pack_digest' in bundleData ||
+            'scene_digest' in bundleData ||
+            'scene_pack_digest' in bundleData ||
+            'tool_manifest' in bundleData)
+      );
+
+      if (hasStructuredBundle && bundleData) {
+        if (
+          typeof bundleData.active_scene === 'string' &&
+          this.currentBundle &&
+          bundleData.active_scene.trim() !== this.currentBundle.scene_id
+        ) {
+          return {
+            ok: false,
+            failure: makeFail(
+              'PLAN_STALE',
+              `Active sandbox bundle scene '${bundleData.active_scene}' does not match '${this.currentBundle.scene_id}'.`
+            ),
+          };
+        }
+        if (
+          typeof bundleData.active_tool === 'string' &&
+          bundleData.active_tool.trim() !== wantedTool
+        ) {
+          return {
+            ok: false,
+            failure: makeFail(
+              'PLAN_STALE',
+              `Active sandbox bundle tool '${bundleData.active_tool}' does not match '${wantedTool}'.`
+            ),
+          };
+        }
+      }
+
+      const remoteSceneDigest = this.normalizePackDigestValue(
+        bundleData?.scene_pack_digest ??
+          bundleData?.scene_digest ??
+          st?.scene_pack_digest ??
+          st?.scene_digest
+      );
+      const remoteToolDigest = this.normalizePackDigestValue(
+        bundleData?.tool_pack_digest ??
+          bundleData?.tool_digest ??
+          st?.tool_pack_digest ??
+          st?.tool_digest
+      );
+
+      if (expectedSceneDigest && remoteSceneDigest !== expectedSceneDigest) {
+        return {
+          ok: false,
+          failure: makeFail(
+            'PLAN_STALE',
+            `Active sandbox scene digest '${remoteSceneDigest ?? 'none'}' does not match expected '${expectedSceneDigest}'.`
+          ),
+        };
+      }
+      if (expectedToolPackDigest && remoteToolDigest !== expectedToolPackDigest) {
+        return {
+          ok: false,
+          failure: makeFail(
+            'PLAN_STALE',
+            `Active sandbox tool digest '${remoteToolDigest ?? 'none'}' does not match expected '${expectedToolPackDigest}' for '${wantedTool}'.`
+          ),
+        };
+      }
+
+      let remoteConfigDigest: string | null = null;
+      const remoteManifest =
+        bundleData?.tool_manifest &&
+        typeof bundleData.tool_manifest === 'object' &&
+        !Array.isArray(bundleData.tool_manifest)
+          ? (bundleData.tool_manifest as Record<string, any>)
+          : null;
+      if (remoteManifest) {
+        // M03: Never fill missing remote identity fields (robot, id, kind, tool_xml) from local expectations.
+        const remoteRobotRaw =
+          typeof bundleData?.robot === 'string' && bundleData.robot.trim().length > 0
+            ? bundleData.robot.trim()
+            : typeof st?.robot === 'string' && st.robot.trim().length > 0
+              ? st.robot.trim()
+              : '';
+        if (!remoteRobotRaw) {
+          return {
+            ok: false,
+            failure: makeFail(
+              'PLAN_STALE',
+              `Remote sandbox bundle for '${wantedTool}' is missing required 'robot' identity field.`
+            ),
+          };
+        }
+        const remoteRobot = normalizeRobotIdForToolDigest(remoteRobotRaw);
+        const remoteManifestId =
+          typeof remoteManifest.id === 'string' ? remoteManifest.id.trim() : '';
+        if (!remoteManifestId) {
+          return {
+            ok: false,
+            failure: makeFail(
+              'PLAN_STALE',
+              `Remote sandbox tool_manifest for '${wantedTool}' is missing required 'id' field.`
+            ),
+          };
+        }
+        if (remoteManifestId !== wantedTool) {
+          return {
+            ok: false,
+            failure: makeFail(
+              'PLAN_STALE',
+              `Remote sandbox tool_manifest id '${remoteManifestId}' does not match expected '${wantedTool}'.`
+            ),
+          };
+        }
+        if (typeof remoteManifest.kind !== 'string' || remoteManifest.kind.trim().length === 0) {
+          return {
+            ok: false,
+            failure: makeFail(
+              'PLAN_STALE',
+              `Remote sandbox tool_manifest for '${wantedTool}' is missing required 'kind' field.`
+            ),
+          };
+        }
+        const remoteXml = typeof bundleData?.tool_xml === 'string' ? bundleData.tool_xml : null;
+        try {
+          remoteConfigDigest = await computeToolConfigDigest(
+            remoteManifest,
+            remoteRobot,
+            null,
+            { toolXml: remoteXml }
+          );
+        } catch (err: any) {
+          return {
+            ok: false,
+            failure: makeFail(
+              'PLAN_STALE',
+              `Remote sandbox tool_manifest for '${wantedTool}' is invalid: ${err?.message ?? err}`
+            ),
+          };
+        }
+        if (
+          remoteManifest.config_digest !== undefined &&
+          remoteManifest.config_digest !== null &&
+          (typeof remoteManifest.config_digest !== 'string' ||
+            remoteManifest.config_digest.trim().toLowerCase() !== remoteConfigDigest.toLowerCase())
+        ) {
+          return {
+            ok: false,
+            failure: makeFail(
+              'PLAN_STALE',
+              `Remote sandbox tool_manifest config_digest '${String(remoteManifest.config_digest)}' does not match recomputed '${remoteConfigDigest}' for '${wantedTool}'.`
+            ),
+          };
+        }
+        if (
+          expectedConfigDigest &&
+          remoteConfigDigest.toLowerCase() !== expectedConfigDigest.toLowerCase()
+        ) {
+          return {
+            ok: false,
+            failure: makeFail(
+              'PLAN_STALE',
+              `Remote sandbox tool config_digest '${remoteConfigDigest}' does not match expected '${expectedConfigDigest}' for '${wantedTool}'.`
+            ),
+          };
+        }
+      }
+
+      // M03: First non-stock sim dispatch MUST establish independent remote evidence
+      // (a complete validated remote tool_manifest or an independently matched pack_digest).
+      const hasIndependentRemoteEvidence =
+        Boolean(remoteConfigDigest) ||
+        Boolean(expectedToolPackDigest && remoteToolDigest && remoteToolDigest === expectedToolPackDigest);
+      if (wantedTool !== 'default' && !hasIndependentRemoteEvidence) {
+        return {
+          ok: false,
+          failure: makeFail(
+            'PLAN_STALE',
+            `Remote sandbox bundle for non-stock tool '${wantedTool}' is missing independent tool_manifest or pack_digest evidence.`
+          ),
+        };
+      }
+
+      const curSceneId = this.currentBundle?.scene_id ?? null;
+      if (
+        this.confirmedSimIdentity &&
+        this.confirmedSimIdentity.endpointGen === epGen &&
+        this.confirmedSimIdentity.sceneId === curSceneId &&
+        this.confirmedSimIdentity.toolId === wantedTool
+      ) {
+        if (
+          this.confirmedSimIdentity.sceneDigest &&
+          remoteSceneDigest !== this.confirmedSimIdentity.sceneDigest
+        ) {
+          return {
+            ok: false,
+            failure: makeFail(
+              'PLAN_STALE',
+              `Cached sandbox scene digest '${this.confirmedSimIdentity.sceneDigest}' drifted to '${remoteSceneDigest ?? 'none'}'.`
+            ),
+          };
+        }
+        if (
+          this.confirmedSimIdentity.toolDigest &&
+          remoteToolDigest !== this.confirmedSimIdentity.toolDigest
+        ) {
+          return {
+            ok: false,
+            failure: makeFail(
+              'PLAN_STALE',
+              `Cached sandbox tool digest '${this.confirmedSimIdentity.toolDigest}' drifted to '${remoteToolDigest ?? 'none'}' for '${wantedTool}'.`
+            ),
+          };
+        }
+        // M03: Disappearance of previously verified remote tool_manifest evidence is PLAN_STALE
+        if (this.confirmedSimIdentity.remoteConfigDigest && !remoteConfigDigest) {
+          return {
+            ok: false,
+            failure: makeFail(
+              'PLAN_STALE',
+              `Previously verified remote sandbox tool_manifest evidence ('${this.confirmedSimIdentity.remoteConfigDigest}') disappeared for '${wantedTool}'.`
+            ),
+          };
+        }
+        if (
+          this.confirmedSimIdentity.configDigest &&
+          remoteConfigDigest &&
+          remoteConfigDigest.toLowerCase() !== this.confirmedSimIdentity.configDigest.toLowerCase()
+        ) {
+          return {
+            ok: false,
+            failure: makeFail(
+              'PLAN_STALE',
+              `Cached sandbox tool config_digest '${this.confirmedSimIdentity.configDigest}' drifted to '${remoteConfigDigest}' for '${wantedTool}'.`
+            ),
+          };
+        }
+      }
+
+      // M03: Keep observed remote identity strictly separate from local expectedConfigDigest.
+      nextSimIdentity = {
+        endpointGen: epGen,
+        sceneId: curSceneId,
+        toolId: wantedTool,
+        sceneDigest: remoteSceneDigest,
+        toolDigest: remoteToolDigest,
+        configDigest: remoteConfigDigest,
+        remoteConfigDigest,
+      };
+    } else {
+      const toolVerify = await this.verifyLiveToolIdentity({
+        expectedToolId: wantedTool,
+        expectedToolManifest: opts.expectedToolManifest,
+        expectedToolXml: opts.expectedToolXml,
+        robotId: opts.robotId,
+        endpointGen: epGen,
+      });
+      if (!toolVerify.ok && toolVerify.failure) {
+        return { ok: false, failure: toolVerify.failure };
+      }
+    }
+
+    // Publish remote bundle & sim identity caches ONLY after full preflight succeeds
+    if (nextSimIdentity) {
+      this.confirmedSimIdentity = nextSimIdentity;
+    }
+    if (this.remoteBundleNeedsSync && this.currentBundle) {
+      this.remoteBundleNeedsSync = false;
+      this.confirmedBundle = this.currentBundle;
+    }
+
+    return { ok: true };
+  }
+
   public async runCycle(onProgress?: (snapshot: SimSnapshot) => void): Promise<EpisodeRunResult> {
     const startTime = Date.now();
     const epGen = this.endpointGeneration;
@@ -1428,36 +2391,13 @@ export class ArmdLiveAdapter implements SimAdapter {
       toolId: this.currentConfig?.toolId,
       configRequiredIo: this.currentConfig?.requiredHardwareIo,
     });
-    let cachedStateRes: { ok: boolean; status: number; data: any } | null = null;
-    if ((this.remoteBundleNeedsSync && this.currentBundle) || requiredIo.length > 0) {
-      cachedStateRes = await this.fetchJsonSafe('api/v1/sandbox/state');
-      if (epGen !== this.endpointGeneration) {
-        return this.endpointChangedRunResult('sandbox state verification');
-      }
-    }
 
-    const staleErr = this.verifyRemoteBundleSyncState(cachedStateRes, this.currentConfig?.toolId, epGen);
-    if (staleErr) return staleErr;
-
-    if (requiredIo.length > 0) {
-      const modeNow =
-        cachedStateRes?.ok && cachedStateRes.data && typeof cachedStateRes.data === 'object'
-          ? cachedStateRes.data.mode
-          : undefined;
-      if (modeNow !== 'sim') {
-        return {
-          success: false,
-          code: 'INVALID_COMMAND',
-          message: `External hardware I/O (${requiredIo.join(', ')}) requires sim mode; refused on live/non-sim armd.`,
-          cycleTimeS: 0,
-          simTimeS: 0,
-          stagesCompleted: {},
-          collisionOccurred: false,
-          torqueHoldOccurred: false,
-          finalIo: {},
-        };
-      }
-    }
+    const preflight = await this.runLiveExecutionPreflight({
+      expectedToolId: this.currentConfig?.toolId ?? this.currentBundle?.tool_id,
+      requiredIo,
+      endpointGen: epGen,
+    });
+    if (!preflight.ok) return preflight.failure;
 
     // 1. Acquire control lease (force: false unless already held via preemptLease)
     const alreadyHeld = this.generation > 0 && !this.leaseBusy;
@@ -2050,6 +2990,7 @@ export class ArmdLiveAdapter implements SimAdapter {
       safetyRaw?.hardware?.physical_estop ?? safetyRaw?.physical_estop ?? true
     );
 
+    const parsedActiveTool = this.parseActiveToolInfo(schema?.active_tool);
     const probeResult: ArmdProbeResult & { authEnforced?: boolean } = {
       reachable: true,
       apiBaseUrl: this.apiBaseUrl,
@@ -2057,6 +2998,7 @@ export class ArmdLiveAdapter implements SimAdapter {
       dof: typeof schema?.dof === 'number' ? schema.dof : undefined,
       armDof: typeof schema?.arm_dof === 'number' ? schema.arm_dof : undefined,
       capabilities: schema?.capabilities && typeof schema.capabilities === 'object' ? schema.capabilities : {},
+      ...(parsedActiveTool ? { activeTool: parsedActiveTool } : {}),
       safety: safetyRaw
         ? { physical_estop: physicalEstop, limits: safetyRaw.limits, raw: safetyRaw }
         : undefined,
@@ -2877,11 +3819,34 @@ export class ArmdLiveAdapter implements SimAdapter {
     };
   }
 
-  public async moveToPose(name: string, speedScale = 0.25): Promise<any> {
+  public async moveToPose(
+    name: string,
+    speedScale = 0.25,
+    opts?: {
+      expectedToolId?: string;
+      expectedToolManifest?: ToolManifest | Record<string, any> | null;
+      expectedToolXml?: string | null;
+      robotId?: string | null;
+    }
+  ): Promise<any> {
     const clean = String(name ?? '').trim();
     if (!POSE_NAME_RE.test(clean)) {
       const err: any = new Error(`Invalid pose name '${clean}'.`);
       err.code = 'INVALID_COMMAND';
+      throw err;
+    }
+    const epGen = this.endpointGeneration;
+    const preflight = await this.runLiveExecutionPreflight({
+      expectedToolId: opts?.expectedToolId ?? this.currentConfig?.toolId ?? this.currentBundle?.tool_id,
+      expectedToolManifest: opts?.expectedToolManifest,
+      expectedToolXml: opts?.expectedToolXml,
+      robotId: opts?.robotId,
+      requiredIo: [],
+      endpointGen: epGen,
+    });
+    if (!preflight.ok) {
+      const err: any = new Error(preflight.failure.message || preflight.failure.code || 'PLAN_STALE');
+      err.code = preflight.failure.code || 'PLAN_STALE';
       throw err;
     }
     const safeSpeed = Math.min(0.3, Math.max(0.1, Number.isFinite(speedScale) ? speedScale : 0.25));
@@ -3036,6 +4001,8 @@ export class ArmdLiveAdapter implements SimAdapter {
       targetLabel?: string | null;
       customAsset?: CustomSandboxAssetV1 | null;
       keepoutBoxes?: Array<{ name: string; min_m: [number, number, number]; max_m: [number, number, number] }>;
+      expectedToolManifest?: ToolManifest | Record<string, any> | null;
+      expectedToolXml?: string | null;
       onBlockStart?: (index: number, block: ExtendedSandboxBlock) => void;
       onProgress?: (snapshot: SimSnapshot) => void;
       signal?: AbortSignal;
@@ -3080,14 +4047,15 @@ export class ArmdLiveAdapter implements SimAdapter {
       };
     }
 
-    if (this.remoteBundleNeedsSync && this.currentBundle) {
-      const stateRes = await this.fetchJsonSafe('api/v1/sandbox/state');
-      if (epGen !== this.endpointGeneration) {
-        return this.endpointChangedRunResult('sandbox state verification');
-      }
-      const staleErr = this.verifyRemoteBundleSyncState(stateRes, config.toolId, epGen);
-      if (staleErr) return staleErr;
-    }
+    const preflight = await this.runLiveExecutionPreflight({
+      expectedToolId: config.toolId,
+      expectedToolManifest: opts?.expectedToolManifest,
+      expectedToolXml: opts?.expectedToolXml,
+      robotId: config.robot,
+      requiredIo: [],
+      endpointGen: epGen,
+    });
+    if (!preflight.ok) return preflight.failure;
 
     try {
       await this.requireLease(false);

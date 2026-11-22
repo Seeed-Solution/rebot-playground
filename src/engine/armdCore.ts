@@ -4,6 +4,7 @@
  */
 
 import type { KeepoutBoxSpec } from '../adapters/types.ts';
+import { MAX_CHECK_POINT_NORM_M } from '../adapters/toolDigest.ts';
 
 export interface ArmdVersionResponse {
   ok: boolean;
@@ -156,6 +157,22 @@ export class ArmdCoreWasm {
   private deallocFn: (ptr: number, len: number) => void;
   private callJsonFn: (ptr: number, len: number) => bigint;
   private freeResultFn: (ptr: number, len: number) => void;
+  private baseCheckPointCount = 8;
+  private layeredEnvelopeAbi = false;
+  private registeredKeepoutBoxes: Array<{
+    name: string;
+    min_m: [number, number, number];
+    max_m: [number, number, number];
+  }> = [];
+  private profileWorkspace: {
+    floor_z_m?: number | null;
+    table_z_m?: number | null;
+    box_min_m?: [number, number, number];
+    box_max_m?: [number, number, number];
+    max_reach_m?: number | null;
+  } | null = null;
+  private fullEnvelopePointsEndM: [number, number, number][] = [];
+  private legacyCompressedOverflow = false;
 
   private constructor(instance: WebAssembly.Instance) {
     this.instance = instance;
@@ -245,8 +262,16 @@ export class ArmdCoreWasm {
     }
   }
 
+  public supportsLayeredEnvelopeAbi(): boolean {
+    return this.layeredEnvelopeAbi;
+  }
+
   public versionSync(): ArmdVersionResponse {
-    return this.callJson<ArmdVersionResponse>({ op: 'version' });
+    const res = this.callJson<ArmdVersionResponse>({ op: 'version' });
+    if (res?.ok && typeof res.core_version === 'number' && res.core_version >= 2) {
+      this.layeredEnvelopeAbi = true;
+    }
+    return res;
   }
 
   public async version(): Promise<ArmdVersionResponse> {
@@ -254,12 +279,25 @@ export class ArmdCoreWasm {
   }
 
   public initProfileSync(robot = 'b601dm', configJson?: any, urdfXml?: string): ArmdProfileResponse {
-    return this.callJson<ArmdProfileResponse>({
+    const res = this.callJson<ArmdProfileResponse>({
       op: 'init_profile',
       robot,
       config_json: configJson ?? null,
       urdf_xml: urdfXml ?? null,
     });
+    if (res?.ok && Array.isArray(res.profile?.workspace?.check_points_end_m)) {
+      this.baseCheckPointCount = res.profile!.workspace.check_points_end_m.length;
+    }
+    if (res?.ok) {
+      this.profileWorkspace = res.profile?.workspace ?? null;
+      this.registeredKeepoutBoxes = [];
+      this.fullEnvelopePointsEndM = [];
+      this.legacyCompressedOverflow = false;
+    }
+    if (res?.ok && (res.profile as any)?.capabilities?.layered_tool_envelope === true) {
+      this.layeredEnvelopeAbi = true;
+    }
+    return res;
   }
 
   public async initProfile(robot = 'b601dm', configJson?: any, urdfXml?: string): Promise<ArmdProfileResponse> {
@@ -272,32 +310,195 @@ export class ArmdCoreWasm {
       min_m: b.min_m || b.min,
       max_m: b.max_m || b.max,
     }));
-    return this.callJson<ArmdKeepoutResponse>({
+    const res = this.callJson<ArmdKeepoutResponse>({
       op: 'set_keepout',
       boxes: formattedBoxes,
     });
+    if (res?.ok) {
+      const rawBoxes = Array.isArray(res.effective_boxes) ? res.effective_boxes : formattedBoxes;
+      this.registeredKeepoutBoxes = rawBoxes
+        .filter(
+          (b: any) =>
+            b &&
+            Array.isArray(b.min_m) &&
+            b.min_m.length === 3 &&
+            Array.isArray(b.max_m) &&
+            b.max_m.length === 3
+        )
+        .map((b: any) => ({
+          name: String(b.name ?? 'keepout'),
+          min_m: [Number(b.min_m[0]), Number(b.min_m[1]), Number(b.min_m[2])] as [number, number, number],
+          max_m: [Number(b.max_m[0]), Number(b.max_m[1]), Number(b.max_m[2])] as [number, number, number],
+        }));
+    }
+    return res;
   }
 
   public async setKeepout(boxes: KeepoutBoxSpec[]): Promise<ArmdKeepoutResponse> {
     return this.setKeepoutSync(boxes);
   }
 
+  private validateEnvelopePoint(pt: unknown, label: string): string | null {
+    if (!Array.isArray(pt) || pt.length !== 3) {
+      return `${label} must be a 3-element [x, y, z] point`;
+    }
+    const [x, y, z] = pt;
+    if (
+      typeof x !== 'number' ||
+      !Number.isFinite(x) ||
+      typeof y !== 'number' ||
+      !Number.isFinite(y) ||
+      typeof z !== 'number' ||
+      !Number.isFinite(z)
+    ) {
+      return `${label} coordinates must be finite numbers`;
+    }
+    const norm = Math.hypot(x, y, z);
+    if (!Number.isFinite(norm) || norm > MAX_CHECK_POINT_NORM_M + 1e-12) {
+      return `${label} norm ${Number.isFinite(norm) ? norm.toFixed(4) : String(norm)} m exceeds max check point norm ${MAX_CHECK_POINT_NORM_M.toFixed(2)} m`;
+    }
+    return null;
+  }
+
   public setToolEnvelopeSync(
     tcpOffset: [number, number, number],
-    extraPointsEndM: [number, number, number][] = []
+    permanentPointsEndM: [number, number, number][] = [],
+    transientPayloadPointsEndM?: [number, number, number][]
   ): ArmdEnvelopeResponse {
-    return this.callJson<ArmdEnvelopeResponse>({
+    if (
+      !Array.isArray(tcpOffset) ||
+      tcpOffset.length !== 3 ||
+      !tcpOffset.every((v) => typeof v === 'number' && Number.isFinite(v))
+    ) {
+      return {
+        ok: false,
+        code: 'INVALID_COMMAND',
+        message: 'tcp_offset must be 3 finite numbers',
+      };
+    }
+    const payloadPoints = transientPayloadPointsEndM ?? [];
+    // M01: Validate every original permanent & payload point BEFORE deduplication,
+    // overflow AABB compression, or any state mutation so AABB extrema can never hide NaN/Inf/over-norm points.
+    for (let i = 0; i < permanentPointsEndM.length; i++) {
+      const err = this.validateEnvelopePoint(
+        permanentPointsEndM[i],
+        `permanent_tool_check_points_end_m[${i}]`
+      );
+      if (err) {
+        return { ok: false, code: 'INVALID_COMMAND', message: err };
+      }
+    }
+    for (let i = 0; i < payloadPoints.length; i++) {
+      const err = this.validateEnvelopePoint(
+        payloadPoints[i],
+        `transient_payload_check_points_end_m[${i}]`
+      );
+      if (err) {
+        return { ok: false, code: 'INVALID_COMMAND', message: err };
+      }
+    }
+
+    const merged: [number, number, number][] = [];
+    const seen = new Set<string>();
+    for (const pt of [...permanentPointsEndM, ...payloadPoints]) {
+      const key = `${pt[0]},${pt[1]},${pt[2]}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(pt);
+      }
+    }
+
+    if (this.layeredEnvelopeAbi) {
+      const req: Record<string, any> = {
+        op: 'set_tool_envelope',
+        tcp_offset: tcpOffset,
+        extra_check_points_end_m: merged,
+        permanent_tool_check_points_end_m: permanentPointsEndM,
+        transient_payload_check_points_end_m: payloadPoints,
+      };
+      const res = this.callJson<ArmdEnvelopeResponse>(req);
+      if (res?.ok) {
+        this.fullEnvelopePointsEndM = merged.map((pt) => [pt[0], pt[1], pt[2]]);
+        this.legacyCompressedOverflow = false;
+      }
+      return res;
+    }
+
+    const legacyTotalCap = 16;
+    const legacyExtraCap = Math.max(0, legacyTotalCap - this.baseCheckPointCount);
+    if (merged.length > legacyTotalCap) {
+      return {
+        ok: false,
+        code: 'INVALID_COMMAND',
+        message: `Combined tool envelope check points (${merged.length}) exceed legacy WASM max ${legacyTotalCap} (${legacyExtraCap} extra slots)`,
+      };
+    }
+
+    let legacyExtra = merged;
+    const compressed = merged.length > legacyExtraCap;
+    if (compressed) {
+      // Conservative 8-corner AABB encloses all permanent + payload points inside <= 8 slots;
+      // full uncompressed points are also checked per-sample in planCartesianSync/checkWorkspaceSync (M01).
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      let maxY = -Infinity;
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      for (const [x, y, z] of merged) {
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+        if (z < minZ) minZ = z;
+        if (z > maxZ) maxZ = z;
+      }
+      const xs = minX === maxX ? [minX] : [minX, maxX];
+      const ys = minY === maxY ? [minY] : [minY, maxY];
+      const zs = minZ === maxZ ? [minZ] : [minZ, maxZ];
+      const aabb: [number, number, number][] = [];
+      for (const x of xs) {
+        for (const y of ys) {
+          for (const z of zs) {
+            if (Math.hypot(x, y, z) > MAX_CHECK_POINT_NORM_M + 1e-12) {
+              return {
+                ok: false,
+                code: 'INVALID_COMMAND',
+                message: `Conservative AABB corner [${x}, ${y}, ${z}] exceeds max check point norm ${MAX_CHECK_POINT_NORM_M.toFixed(2)} m`,
+              };
+            }
+            aabb.push([x, y, z]);
+          }
+        }
+      }
+      if (aabb.length > legacyExtraCap) {
+        return {
+          ok: false,
+          code: 'INVALID_COMMAND',
+          message: `Tool envelope requires ${aabb.length} bounding corners, exceeding legacy WASM remaining slots (${legacyExtraCap})`,
+        };
+      }
+      legacyExtra = aabb;
+    }
+
+    const res = this.callJson<ArmdEnvelopeResponse>({
       op: 'set_tool_envelope',
       tcp_offset: tcpOffset,
-      extra_check_points_end_m: extraPointsEndM,
+      extra_check_points_end_m: legacyExtra,
     });
+    if (res?.ok) {
+      this.fullEnvelopePointsEndM = merged.map((pt) => [pt[0], pt[1], pt[2]]);
+      this.legacyCompressedOverflow = compressed;
+    }
+    return res;
   }
 
   public async setToolEnvelope(
     tcpOffset: [number, number, number],
-    extraPointsEndM: [number, number, number][] = []
+    permanentPointsEndM: [number, number, number][] = [],
+    transientPayloadPointsEndM?: [number, number, number][]
   ): Promise<ArmdEnvelopeResponse> {
-    return this.setToolEnvelopeSync(tcpOffset, extraPointsEndM);
+    return this.setToolEnvelopeSync(tcpOffset, permanentPointsEndM, transientPayloadPointsEndM);
   }
 
   public fkPoseSync(qMotor: number[], includeToolTcp = false): ArmdFkResponse {
@@ -312,8 +513,150 @@ export class ArmdCoreWasm {
     return this.fkPoseSync(qMotor, includeToolTcp);
   }
 
+  private evaluateFullEnvelopeConstraints(qMotor: number[]):
+    | {
+        ok: true;
+        entries: Array<{
+          key: string;
+          depth: number;
+          violated: boolean;
+          point: [number, number, number];
+          limit: string;
+          value: number;
+          bound: number;
+          keepout: boolean;
+        }>;
+      }
+    | { ok: false; message: string } {
+    const fk = this.fkPoseSync(qMotor, false);
+    if (!fk?.ok || !Array.isArray(fk.xyz) || fk.xyz.length < 3 || !Array.isArray(fk.rot_mat) || fk.rot_mat.length < 3) {
+      return { ok: false, message: fk?.message || 'fk_pose failed during full tool envelope check' };
+    }
+    const r = fk.rot_mat;
+    const ws = this.profileWorkspace;
+    const entries: Array<{
+      key: string;
+      depth: number;
+      violated: boolean;
+      point: [number, number, number];
+      limit: string;
+      value: number;
+      bound: number;
+      keepout: boolean;
+    }> = [];
+
+    for (let ptIdx = 0; ptIdx < this.fullEnvelopePointsEndM.length; ptIdx++) {
+      const pt = this.fullEnvelopePointsEndM[ptIdx];
+      if (!pt.every((v) => Number.isFinite(v))) {
+        return { ok: false, message: `Non-finite envelope point at index ${ptIdx}` };
+      }
+      const wx = fk.xyz[0] + r[0][0] * pt[0] + r[0][1] * pt[1] + r[0][2] * pt[2];
+      const wy = fk.xyz[1] + r[1][0] * pt[0] + r[1][1] * pt[1] + r[1][2] * pt[2];
+      const wz = fk.xyz[2] + r[2][0] * pt[0] + r[2][1] * pt[1] + r[2][2] * pt[2];
+      if (!Number.isFinite(wx) || !Number.isFinite(wy) || !Number.isFinite(wz)) {
+        return { ok: false, message: `Non-finite transformed world point at index ${ptIdx}` };
+      }
+      const worldPt: [number, number, number] = [wx, wy, wz];
+
+      for (let boxIdx = 0; boxIdx < this.registeredKeepoutBoxes.length; boxIdx++) {
+        const box = this.registeredKeepoutBoxes[boxIdx];
+        const depth = Math.min(
+          wx - box.min_m[0],
+          box.max_m[0] - wx,
+          wy - box.min_m[1],
+          box.max_m[1] - wy,
+          wz - box.min_m[2],
+          box.max_m[2] - wz
+        );
+        entries.push({
+          key: `pt${ptIdx}:ko:${boxIdx}`,
+          depth,
+          violated: depth >= 0,
+          point: worldPt,
+          limit: `keepout:${box.name}`,
+          value: depth,
+          bound: 0,
+          keepout: true,
+        });
+      }
+
+      if (typeof ws?.floor_z_m === 'number') {
+        const depth = ws.floor_z_m - wz;
+        entries.push({
+          key: `pt${ptIdx}:floor_z`,
+          depth,
+          violated: depth > 1e-6,
+          point: worldPt,
+          limit: 'floor_z_m',
+          value: wz,
+          bound: ws.floor_z_m,
+          keepout: false,
+        });
+      }
+
+      if (typeof ws?.table_z_m === 'number') {
+        const depth = ws.table_z_m - wz;
+        entries.push({
+          key: `pt${ptIdx}:table_z`,
+          depth,
+          violated: depth > 1e-6,
+          point: worldPt,
+          limit: 'table_z_m',
+          value: wz,
+          bound: ws.table_z_m,
+          keepout: false,
+        });
+      }
+
+      if (Array.isArray(ws?.box_min_m) && ws.box_min_m.length === 3 && Array.isArray(ws?.box_max_m) && ws.box_max_m.length === 3) {
+        const axes = ['x', 'y', 'z'] as const;
+        for (let a = 0; a < 3; a++) {
+          const minD = ws.box_min_m[a] - worldPt[a];
+          entries.push({
+            key: `pt${ptIdx}:box_min_${axes[a]}`,
+            depth: minD,
+            violated: minD > 1e-6,
+            point: worldPt,
+            limit: `box_min_${axes[a]}`,
+            value: worldPt[a],
+            bound: ws.box_min_m[a],
+            keepout: false,
+          });
+          const maxD = worldPt[a] - ws.box_max_m[a];
+          entries.push({
+            key: `pt${ptIdx}:box_max_${axes[a]}`,
+            depth: maxD,
+            violated: maxD > 1e-6,
+            point: worldPt,
+            limit: `box_max_${axes[a]}`,
+            value: worldPt[a],
+            bound: ws.box_max_m[a],
+            keepout: false,
+          });
+        }
+      }
+
+      if (typeof ws?.max_reach_m === 'number') {
+        const reach = Math.hypot(wx, wy, wz);
+        const depth = reach - ws.max_reach_m;
+        entries.push({
+          key: `pt${ptIdx}:max_reach`,
+          depth,
+          violated: depth > 1e-6,
+          point: worldPt,
+          limit: 'max_reach_m',
+          value: reach,
+          bound: ws.max_reach_m,
+          keepout: false,
+        });
+      }
+    }
+
+    return { ok: true, entries };
+  }
+
   public planCartesianSync(req: ArmdPlanCartesianRequest): ArmdPlanCartesianResponse {
-    return this.callJson<ArmdPlanCartesianResponse>({
+    const planRes = this.callJson<ArmdPlanCartesianResponse>({
       op: 'plan_cartesian',
       q0_motor: req.q0_motor.slice(0, 6),
       j7: req.j7 ?? 0.0,
@@ -324,6 +667,61 @@ export class ArmdCoreWasm {
       auto_yaw: req.auto_yaw,
       include_tool_tcp: req.include_tool_tcp,
     });
+    if (!planRes?.ok || !planRes.path_id) {
+      return planRes;
+    }
+
+    if (this.legacyCompressedOverflow && this.fullEnvelopePointsEndM.length > 0) {
+      const eval0 = this.evaluateFullEnvelopeConstraints(req.q0_motor);
+      if (!eval0.ok) {
+        return { ok: false, code: 'WORKSPACE_VIOLATION', message: eval0.message };
+      }
+      const minDepths = new Map<string, number>();
+      for (const e of eval0.entries) {
+        minDepths.set(e.key, e.depth);
+      }
+
+      const durationS = typeof planRes.duration_s === 'number' && planRes.duration_s > 0 ? planRes.duration_s : 0;
+      const steps = Math.max(planRes.samples ?? 0, Math.ceil(durationS / 0.02), 8);
+      const sampleQs: number[][] = [];
+      for (let i = 0; i <= steps; i++) {
+        const t = durationS > 0 ? (durationS * i) / steps : 0;
+        const sample = this.samplePathSync(planRes.path_id, t);
+        if (!sample?.ok || !Array.isArray(sample.q_motor)) {
+          return {
+            ok: false,
+            code: 'WORKSPACE_VIOLATION',
+            message: sample?.message || 'Failed to sample planned path for full tool envelope verification',
+          };
+        }
+        sampleQs.push(sample.q_motor);
+      }
+      if (Array.isArray(planRes.last_q) && planRes.last_q.length > 0) {
+        sampleQs.push(planRes.last_q);
+      }
+
+      for (const q of sampleQs) {
+        const evalQ = this.evaluateFullEnvelopeConstraints(q);
+        if (!evalQ.ok) {
+          return { ok: false, code: 'WORKSPACE_VIOLATION', message: evalQ.message };
+        }
+        for (const e of evalQ.entries) {
+          const prevMin = minDepths.get(e.key) ?? -Infinity;
+          if (e.violated && (prevMin < 0 || e.depth > prevMin + 1e-6)) {
+            return {
+              ok: false,
+              code: 'WORKSPACE_VIOLATION',
+              message: `Workspace violation (${e.limit}) on full tool envelope at [${e.point.map((v) => v.toFixed(4)).join(', ')}]`,
+            };
+          }
+          if (e.depth < prevMin) {
+            minDepths.set(e.key, e.depth);
+          }
+        }
+      }
+    }
+
+    return planRes;
   }
 
   public async planCartesian(req: ArmdPlanCartesianRequest): Promise<ArmdPlanCartesianResponse> {
@@ -344,10 +742,39 @@ export class ArmdCoreWasm {
 
   public checkWorkspaceSync(qMotor: number[]): ArmdCheckWorkspaceResponse {
     const q7 = qMotor.length >= 7 ? qMotor.slice(0, 7) : [...qMotor, ...new Array(7 - qMotor.length).fill(0)];
-    return this.callJson<ArmdCheckWorkspaceResponse>({
+    const res = this.callJson<ArmdCheckWorkspaceResponse>({
       op: 'check_workspace',
       q_motor: q7,
     });
+    if (!res?.ok || res.violated) {
+      return res;
+    }
+    if (this.legacyCompressedOverflow && this.fullEnvelopePointsEndM.length > 0) {
+      const evalQ = this.evaluateFullEnvelopeConstraints(q7);
+      if (!evalQ.ok) {
+        return { ok: false, code: 'WORKSPACE_VIOLATION', message: evalQ.message };
+      }
+      const violated = evalQ.entries.filter((e) => e.violated);
+      if (violated.length > 0) {
+        let worst = violated[0];
+        for (const v of violated) {
+          if (v.depth > worst.depth) worst = v;
+        }
+        return {
+          ok: true,
+          violation_total: violated.length,
+          violated: true,
+          worst: {
+            point: worst.point,
+            limit: worst.limit,
+            value: worst.value,
+            bound: worst.bound,
+            keepout: worst.keepout,
+          },
+        };
+      }
+    }
+    return res;
   }
 
   public async checkWorkspace(qMotor: number[]): Promise<ArmdCheckWorkspaceResponse> {

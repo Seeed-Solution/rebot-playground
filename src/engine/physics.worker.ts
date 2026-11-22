@@ -19,6 +19,16 @@ import type {
   VisionPipelineSpec,
 } from '../adapters/types.ts';
 import { ArmdCoreWasm } from './armdCore.ts';
+import {
+  MAX_CHECK_POINT_NORM_M,
+  MAX_EXTRA_CHECK_POINTS,
+  checkVec3,
+  resolveEffectiveToolTcpOffset,
+  validateArmdOverlay,
+  validateReservedDefaultTool,
+  validateToolAttachBody,
+  validateToolKind,
+} from '../adapters/toolDigest.ts';
 import { MAX_KEEPOUT_BOXES, mergeEffectiveKeepoutBoxes } from './realArmDeploy.ts';
 import {
   DIVIDER_WALL_TOP_M,
@@ -1756,6 +1766,14 @@ export class PhysicsEngineWorker {
       toolPreset = cleanToolId;
     }
 
+    if (cleanToolId === 'default') {
+      validateReservedDefaultTool({
+        manifest: toolPack,
+        toolXml: toolXml ?? null,
+        toolPreset: toolPreset ?? null,
+      });
+    }
+
     const sceneXml = sceneWorldXml ? this.ensureObjectCollisions(sceneWorldXml) : undefined;
     if (typeof sceneWorldXml === 'string') {
       validateMjcfXml(sceneWorldXml);
@@ -1764,17 +1782,33 @@ export class PhysicsEngineWorker {
       validateMjcfXml(toolXml);
     }
 
+    let composeToolManifest = toolPack;
+    let resolvedToolTcpOffset: [number, number, number] = [0, 0, 0];
+    if (toolPack && typeof toolPack === 'object' && !Array.isArray(toolPack)) {
+      const kind = validateToolKind(toolPack.kind);
+      validateToolAttachBody(toolPack.attach_body);
+      resolvedToolTcpOffset = resolveEffectiveToolTcpOffset(toolPack, toolXml);
+      if (toolPack.armd !== undefined && toolPack.armd !== null) {
+        validateArmdOverlay(toolPack.armd, { tcpOffset: resolvedToolTcpOffset, kind });
+      }
+      this.getPermanentToolEnvelopePoints(toolPack);
+      composeToolManifest = { ...toolPack, tcp_offset: resolvedToolTcpOffset };
+    }
+
     const composeRes = this.armdCore.composeMjcfSync({
       base_xml: this.currentBundle.base_xml,
       scene_world_xml: sceneXml,
       tool_preset: toolPreset,
       tool_xml: toolXml,
-      tool_manifest: toolPack,
+      tool_manifest: composeToolManifest,
     });
 
     let xml = composeRes.mjcf_xml || composeRes.xml;
     if (!composeRes.ok || !xml) {
       return false;
+    }
+    if (toolPack && toolPack.tcp_offset !== undefined && toolPack.tcp_offset !== null) {
+      xml = this.enforceExplicitTcpSitePos(xml, resolvedToolTcpOffset);
     }
     const mjcfInfo = validateMjcfXml(xml);
     xml = this.ensureObjectCollisions(xml);
@@ -1847,28 +1881,35 @@ export class PhysicsEngineWorker {
       });
     }
 
-    // Commit tool VFS mount ONLY after full combined validation & closure pass
-    if (preparedTool) {
-      candidateToolMount = this.commitPreparedPack(preparedTool);
-    }
-
     const mj = this.mujoco;
-    if (allowBuiltinSo101) {
-      await this.ensureMeshesLoaded(xml);
-    }
-    const staged = this.stageXmlToIsolatedTx(xml, {
-      ...disambig,
-      toolMount: candidateToolMount,
-    });
-
+    const toolWasNew = Boolean(preparedTool && !preparedTool.reusedExisting);
+    let staged: { txId: string; stagingDir: string; stagedXmlPath: string; stagedXml: string } | null = null;
     let newModel: any = null;
     let newData: any = null;
+    const effectiveTm =
+      composeToolManifest && typeof composeToolManifest === 'object'
+        ? composeToolManifest
+        : composeRes.tool_manifest || {};
     try {
+      if (allowBuiltinSo101) {
+        await this.ensureMeshesLoaded(xml);
+      }
+      if (preparedTool) {
+        candidateToolMount = this.commitPreparedPack(preparedTool);
+      }
+      staged = this.stageXmlToIsolatedTx(xml, {
+        ...disambig,
+        toolMount: candidateToolMount,
+      });
       newModel = mj.MjModel.loadFromXML(staged.stagedXmlPath);
       newData = new mj.MjData(newModel);
       mj.mj_forward(newModel, newData);
+      // Stage and validate the WASM tool envelope BEFORE disposing prior model/data or mutating worker state
+      this.syncToolEnvelope(effectiveTm, [], toolXml);
     } catch (err) {
-      this.removeVfsDirRecursive(mj, staged.stagingDir);
+      if (staged) {
+        this.removeVfsDirRecursive(mj, staged.stagingDir);
+      }
       if (newData) {
         try {
           newData.delete();
@@ -1878,6 +1919,14 @@ export class PhysicsEngineWorker {
         try {
           newModel.delete();
         } catch (_) {}
+      }
+      if (toolWasNew && candidateToolMount) {
+        this.rollbackCommittedPack(
+          candidateToolMount.kind,
+          candidateToolMount.id,
+          candidateToolMount.digest,
+          candidateToolMount.mountDir
+        );
       }
       throw err;
     }
@@ -1896,18 +1945,14 @@ export class PhysicsEngineWorker {
     this.data = newData;
 
     this.activeToolId = toolId;
-    if (toolPack) {
-      this.currentBundle.tool_manifest = toolPack;
+    if (composeToolManifest) {
+      this.currentBundle.tool_manifest = composeToolManifest;
     } else {
       this.currentBundle.tool_manifest = composeRes.tool_manifest ?? null;
     }
     this.buildIndexer();
     this.indexSceneAndWelds();
     this.recordBaseBodyPositions();
-
-    const tm = toolPack || composeRes.tool_manifest || {};
-    const tcpOffset = tm.tcp_offset || [0, 0, 0];
-    this.armdCore.setToolEnvelopeSync(tcpOffset, []);
 
     this.resetScene(resetSeed);
     this.extractGeomMetas();
@@ -2097,7 +2142,21 @@ export class PhysicsEngineWorker {
 
     // Contract B.3: Validate pack IDs, XML & pack assets strictly BEFORE VFS mount or MjModel.loadFromXML
     validatePackId(bundle.scene_id, 'scene_id');
-    validatePackId(bundle.tool_id || 'default', 'tool_id');
+    const cleanBundleToolId = validatePackId(bundle.tool_id || 'default', 'tool_id');
+    if (cleanBundleToolId === 'default') {
+      const defPack = bundle.tool_packs?.default;
+      validateReservedDefaultTool({
+        manifest: defPack?.tool_manifest ?? bundle.tool_manifest ?? null,
+        toolXml: defPack?.tool_xml ?? null,
+        toolPreset: defPack?.tool_preset ?? null,
+      });
+    } else if (bundle.tool_packs?.default) {
+      validateReservedDefaultTool({
+        manifest: bundle.tool_packs.default.tool_manifest ?? null,
+        toolXml: bundle.tool_packs.default.tool_xml ?? null,
+        toolPreset: bundle.tool_packs.default.tool_preset ?? null,
+      });
+    }
 
     const mjcfInfo = validateMjcfXml(bundle.mjcf_xml);
     if (typeof bundle.base_xml === 'string' && bundle.base_xml.trim().length > 0) {
@@ -2122,6 +2181,10 @@ export class PhysicsEngineWorker {
 
     let candidateSceneMount: MountedPackRecord | null = null;
     let candidateToolMount: MountedPackRecord | null = null;
+    let sceneWasNew = false;
+    let toolWasNew = false;
+    let preparedScene: PreparedSandboxPack | null = null;
+    let preparedTool: PreparedSandboxPack | null = null;
     let disambigOpts: {
       sceneMount?: MountedPackRecord | null;
       toolMount?: MountedPackRecord | null;
@@ -2139,9 +2202,6 @@ export class PhysicsEngineWorker {
       const toolFiles = [...packPayloads.toolAssets];
       const hasToolMountTarget = Boolean(packPayloads.toolDigest !== undefined || toolFiles.length > 0);
       const hasSceneMountTarget = Boolean(packPayloads.sceneDigest !== undefined || sceneFiles.length > 0);
-
-      let preparedScene: PreparedSandboxPack | null = null;
-      let preparedTool: PreparedSandboxPack | null = null;
 
       if (hasSceneMountTarget) {
         if (sceneFiles.length === 0) {
@@ -2228,22 +2288,8 @@ export class PhysicsEngineWorker {
         disambig: disambigOpts,
       });
 
-      const sceneWasNew = Boolean(preparedScene && !preparedScene.reusedExisting);
-      if (preparedScene) {
-        candidateSceneMount = this.commitPreparedPack(preparedScene);
-      }
-      if (preparedTool) {
-        try {
-          candidateToolMount = this.commitPreparedPack(preparedTool);
-        } catch (err) {
-          if (sceneWasNew && candidateSceneMount) {
-            this.rollbackCommittedPack(candidateSceneMount.kind, candidateSceneMount.id, candidateSceneMount.digest, candidateSceneMount.mountDir);
-          }
-          throw err;
-        }
-      }
-      disambigOpts.sceneMount = candidateSceneMount;
-      disambigOpts.toolMount = candidateToolMount;
+      sceneWasNew = Boolean(preparedScene && !preparedScene.reusedExisting);
+      toolWasNew = Boolean(preparedTool && !preparedTool.reusedExisting);
     } else {
       await validateSandboxPack({
         packId: bundle.scene_id,
@@ -2254,23 +2300,53 @@ export class PhysicsEngineWorker {
       });
     }
 
-    // Ensure STL meshes and compiled MJCF succeed BEFORE touching live handles or releasing policySession
+    // Ensure STL meshes, VFS mounts, XML staging, and compiled MJCF succeed atomically BEFORE touching live handles
     const xmlToLoad = this.ensureObjectCollisions(bundle.mjcf_xml);
-    if (allowBuiltinSo101) {
-      await this.ensureMeshesLoaded(xmlToLoad);
-    }
-
     const mj = this.mujoco;
-    const staged = this.stageXmlToIsolatedTx(xmlToLoad, disambigOpts);
-
+    let staged: { txId: string; stagingDir: string; stagedXmlPath: string; stagedXml: string } | null = null;
     let newModel: any = null;
     let newData: any = null;
+    const rollbackNewMounts = () => {
+      if (toolWasNew && candidateToolMount) {
+        this.rollbackCommittedPack(
+          candidateToolMount.kind,
+          candidateToolMount.id,
+          candidateToolMount.digest,
+          candidateToolMount.mountDir
+        );
+      }
+      if (sceneWasNew && candidateSceneMount) {
+        this.rollbackCommittedPack(
+          candidateSceneMount.kind,
+          candidateSceneMount.id,
+          candidateSceneMount.digest,
+          candidateSceneMount.mountDir
+        );
+      }
+    };
+
     try {
+      if (allowBuiltinSo101) {
+        await this.ensureMeshesLoaded(xmlToLoad);
+      }
+      if (preparedScene) {
+        candidateSceneMount = this.commitPreparedPack(preparedScene);
+      }
+      if (preparedTool) {
+        candidateToolMount = this.commitPreparedPack(preparedTool);
+      }
+      if (packPayloads.hasPackPayload) {
+        disambigOpts.sceneMount = candidateSceneMount;
+        disambigOpts.toolMount = candidateToolMount;
+      }
+      staged = this.stageXmlToIsolatedTx(xmlToLoad, disambigOpts);
       newModel = mj.MjModel.loadFromXML(staged.stagedXmlPath);
       newData = new mj.MjData(newModel);
       mj.mj_forward(newModel, newData);
     } catch (err) {
-      this.removeVfsDirRecursive(mj, staged.stagingDir);
+      if (staged) {
+        this.removeVfsDirRecursive(mj, staged.stagingDir);
+      }
       if (newData) {
         try {
           newData.delete();
@@ -2281,6 +2357,7 @@ export class PhysicsEngineWorker {
           newModel.delete();
         } catch (_) {}
       }
+      rollbackNewMounts();
       throw err;
     }
 
@@ -2298,6 +2375,7 @@ export class PhysicsEngineWorker {
         try {
           newModel.delete();
         } catch (_) {}
+        rollbackNewMounts();
         try {
           this.armdCore.setKeepoutSync(prevKeepouts);
         } catch (_) {}
@@ -2380,8 +2458,9 @@ export class PhysicsEngineWorker {
       } else {
         this.armdCore.setKeepoutSync([]);
       }
-      const tcpOffset = tm.tcp_offset || [0, 0, 0];
-      this.armdCore.setToolEnvelopeSync(tcpOffset, []);
+      const activeToolXml =
+        bundle.tool_packs?.[bundle.tool_id || 'default']?.tool_xml ?? null;
+      this.syncToolEnvelope(tm, [], activeToolXml);
       this.armdCore.resetGuardsSync();
     }
 
@@ -7500,8 +7579,13 @@ export class PhysicsEngineWorker {
     const stagedXmlPath = `${stagingDir}/scene.xml`;
     const mj = this.mujoco;
     if (mj?.FS) {
-      this.ensureVfsDirRecursive(mj, stagingDir);
-      mj.FS.writeFile(stagedXmlPath, rewrittenXml);
+      try {
+        this.ensureVfsDirRecursive(mj, stagingDir);
+        mj.FS.writeFile(stagedXmlPath, rewrittenXml);
+      } catch (err) {
+        this.removeVfsDirRecursive(mj, stagingDir);
+        throw err;
+      }
     }
     return { txId, stagingDir, stagedXmlPath, stagedXml: rewrittenXml };
   }
@@ -8895,6 +8979,13 @@ export class PhysicsEngineWorker {
         const ry = w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2;
         const rz = w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2;
 
+        const activePack = this.currentBundle?.tool_packs?.[this.activeToolId];
+        const activeTm = activePack?.tool_manifest || this.currentBundle?.tool_manifest;
+        const activeXml = typeof activePack?.tool_xml === 'string' ? activePack.tool_xml : null;
+        if (this.armdCore) {
+          this.syncToolEnvelope(activeTm, PCB_CORNER_OFFSETS_END_FRAME, activeXml);
+        }
+
         const eo = eqId * 11;
         m.eq_data[eo] = 0;
         m.eq_data[eo + 1] = 0;
@@ -8911,28 +9002,95 @@ export class PhysicsEngineWorker {
 
         this.attachedObject = obj.name;
         this.io.vacuum_engaged = true;
-
-        if (this.armdCore) {
-          const tcpOffset = this.currentBundle?.tool_manifest?.tcp_offset || [0, 0, 0];
-          this.armdCore.setToolEnvelopeSync(tcpOffset, PCB_CORNER_OFFSETS_END_FRAME);
-        }
         break;
       }
     }
   }
 
+  private enforceExplicitTcpSitePos(xml: string, tcpOffset: [number, number, number]): string {
+    const posStr = `${tcpOffset[0]} ${tcpOffset[1]} ${tcpOffset[2]}`;
+    return xml.replace(/<site\b([^>]*\bname\s*=\s*["']tcp["'][^>]*?)(\/?)>/, (_full, attrs, selfClose) => {
+      if (/\bpos\s*=/.test(attrs)) {
+        const updated = attrs.replace(/\bpos\s*=\s*["'][^"']*["']/, `pos="${posStr}"`);
+        return `<site${updated}${selfClose}>`;
+      }
+      return `<site${attrs} pos="${posStr}"${selfClose}>`;
+    });
+  }
+
+  private validateEnvelopePoints(raw: unknown, label: string): [number, number, number][] {
+    if (raw === undefined || raw === null) return [];
+    if (!Array.isArray(raw)) {
+      throw new Error(`${label} must be an array of [x, y, z] points`);
+    }
+    const pts: [number, number, number][] = [];
+    const seen = new Set<string>();
+    for (let i = 0; i < raw.length; i++) {
+      const pt = checkVec3(raw[i], `${label}[${i}]`, MAX_CHECK_POINT_NORM_M);
+      const key = `${pt[0]},${pt[1]},${pt[2]}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        pts.push(pt);
+      }
+    }
+    return pts;
+  }
+
+  private getPermanentToolEnvelopePoints(toolManifest?: any): [number, number, number][] {
+    const raw = toolManifest?.armd?.extra_check_points_end_m;
+    return this.validateEnvelopePoints(raw, 'armd.extra_check_points_end_m');
+  }
+
+  private syncToolEnvelope(
+    toolManifest?: any,
+    transientPayloadPoints: ReadonlyArray<[number, number, number]> = [],
+    toolXml?: string | null
+  ): void {
+    if (!this.armdCore) return;
+    const tmObj =
+      toolManifest && typeof toolManifest === 'object' && !Array.isArray(toolManifest)
+        ? toolManifest
+        : {};
+    const xmlStr =
+      typeof toolXml === 'string'
+        ? toolXml
+        : typeof this.currentBundle?.tool_packs?.[this.activeToolId]?.tool_xml === 'string'
+          ? this.currentBundle.tool_packs[this.activeToolId].tool_xml
+          : null;
+    const tcpOffset = resolveEffectiveToolTcpOffset(tmObj, xmlStr);
+    const permanentPoints = this.getPermanentToolEnvelopePoints(tmObj);
+    const payloadPoints = this.validateEnvelopePoints(
+      transientPayloadPoints,
+      'transient_payload_check_points_end_m'
+    );
+    const unionKeys = new Set<string>();
+    for (const pt of [...permanentPoints, ...payloadPoints]) {
+      unionKeys.add(`${pt[0]},${pt[1]},${pt[2]}`);
+    }
+    if (unionKeys.size > MAX_EXTRA_CHECK_POINTS) {
+      throw new Error(
+        `Combined tool envelope check points (${unionKeys.size}) exceed max ${MAX_EXTRA_CHECK_POINTS}`
+      );
+    }
+    const res = this.armdCore.setToolEnvelopeSync(tcpOffset, permanentPoints, payloadPoints);
+    if (!res || res.ok !== true) {
+      throw new Error(res?.message || res?.code || 'TOOL_ENVELOPE_REJECTED');
+    }
+  }
+
   private releaseSuction(): void {
     if (!this.data) return;
+    if (this.armdCore) {
+      const activePack = this.currentBundle?.tool_packs?.[this.activeToolId];
+      const activeTm = activePack?.tool_manifest || this.currentBundle?.tool_manifest;
+      const activeXml = typeof activePack?.tool_xml === 'string' ? activePack.tool_xml : null;
+      this.syncToolEnvelope(activeTm, [], activeXml);
+    }
     for (const eq of Object.values(this.suctionWelds)) {
       this.data.eq_active[eq] = 0;
     }
     this.attachedObject = null;
     this.io.vacuum_engaged = false;
-
-    if (this.armdCore) {
-      const tcpOffset = this.currentBundle?.tool_manifest?.tcp_offset || [0, 0, 0];
-      this.armdCore.setToolEnvelopeSync(tcpOffset, []);
-    }
   }
 
   private graspedByContacts(): Set<string> {
