@@ -28,6 +28,7 @@ export interface ImmutableRobotToolBaseline {
     holding_mode: 'torque_and_gap' | 'position_gap' | 'load_and_gap';
     holding_torque_nm: number;
     contact_torque_nm: number | null;
+    settle_ms: number;
     squeeze_rad: number;
     max_close_torque_nm: number | null;
     max_lead_rad: number | null;
@@ -55,6 +56,7 @@ export const IMMUTABLE_ROBOT_TOOL_BASELINES: Readonly<Record<string, ImmutableRo
       holding_mode: 'torque_and_gap',
       holding_torque_nm: 0.0667,
       contact_torque_nm: 0.6,
+      settle_ms: 300,
       squeeze_rad: 0.15,
       max_close_torque_nm: 1.0,
       max_lead_rad: 0.35,
@@ -76,6 +78,7 @@ export const IMMUTABLE_ROBOT_TOOL_BASELINES: Readonly<Record<string, ImmutableRo
       holding_mode: 'load_and_gap',
       holding_torque_nm: 0.0,
       contact_torque_nm: null,
+      settle_ms: 300,
       squeeze_rad: 0.05,
       max_close_torque_nm: null,
       max_lead_rad: null,
@@ -100,6 +103,7 @@ export const IMMUTABLE_ROBOT_TOOL_BASELINES: Readonly<Record<string, ImmutableRo
       holding_mode: 'load_and_gap',
       holding_torque_nm: 0.0,
       contact_torque_nm: null,
+      settle_ms: 300,
       squeeze_rad: 0.05,
       max_close_torque_nm: null,
       max_lead_rad: null,
@@ -456,6 +460,10 @@ function validateEffectiveGripperPolicy(
   const holdingGap = optFiniteNumber(merged.holding_gap_rad, 'gripper_policy.holding_gap_rad');
   const holdingTorque = optFiniteNumber(merged.holding_torque_nm, 'gripper_policy.holding_torque_nm');
   const squeeze = optFiniteNumber(merged.squeeze_rad, 'gripper_policy.squeeze_rad');
+  const settleMs =
+    merged.settle_ms !== undefined && merged.settle_ms !== null
+      ? finiteNumber(merged.settle_ms, 'gripper_policy.settle_ms')
+      : null;
   const holdingLoadFrac = optFiniteNumber(
     merged.holding_load_fraction,
     'gripper_policy.holding_load_fraction'
@@ -485,6 +493,9 @@ function validateEffectiveGripperPolicy(
   }
   if (squeeze !== null && (squeeze < 0 || squeeze > 0.5)) {
     throw new Error('Invalid gripper policy: 0 <= squeeze_rad <= 0.5');
+  }
+  if (settleMs !== null && (!Number.isInteger(settleMs) || settleMs <= 0 || settleMs > 5000)) {
+    throw new Error('Invalid gripper policy: settle_ms must be an integer in [1, 5000]');
   }
   if (holdingLoadFrac !== null && (holdingLoadFrac < 0 || holdingLoadFrac > 1)) {
     throw new Error('Invalid gripper policy: holding_load_fraction must be in 0.0..=1.0');
@@ -794,6 +805,9 @@ function canonicalGripperPolicy(
     holdingMode = normMode;
   }
 
+  const settleMs =
+    merged.settle_ms !== undefined && merged.settle_ms !== null ? merged.settle_ms : 300;
+
   return {
     closed_urad: toMicroOpt(merged.closed_rad, 'gripper_policy.closed_rad'),
     contact_torque_unm: toMicroOpt(merged.contact_torque_nm, 'gripper_policy.contact_torque_nm'),
@@ -808,6 +822,7 @@ function canonicalGripperPolicy(
     max_close_torque_unm: toMicroOpt(merged.max_close_torque_nm, 'gripper_policy.max_close_torque_nm'),
     max_lead_urad: toMicroOpt(merged.max_lead_rad, 'gripper_policy.max_lead_rad'),
     open_urad: toMicroOpt(merged.open_rad, 'gripper_policy.open_rad'),
+    settle_ms: settleMs,
     squeeze_urad: toMicroOpt(merged.squeeze_rad, 'gripper_policy.squeeze_rad'),
     stream_contact_speed_urad_s: toMicroOpt(
       merged.stream_contact_speed_rad_s,

@@ -34,7 +34,7 @@ const COMPANION_TOOLS_DIR = path.resolve(
 );
 
 const FINRAY_EXPECTED_DIGEST =
-  'v1:bc4e643de8bf65ec9537c2b22ddbb1ae230e14a091a169cd4d199b955af49776';
+  'v1:377d453f74a2016a65bd15dfd2a471fc3c6afe9d3cf9c8f0c494fea024d14360';
 
 const FINRAY_EXPECTED_JSON =
   '{"contact_opening_um":3600,' +
@@ -49,7 +49,7 @@ const FINRAY_EXPECTED_JSON =
   '"gripper_policy":{"closed_urad":0,"contact_torque_unm":600000,"holding_gap_urad":300000,' +
   '"holding_load_fraction_um":null,"holding_mode":"torque_and_gap","holding_torque_unm":66700,' +
   '"jaw_opening_nominal":[[-5700000,88600],[0,3600]],' +
-  '"max_close_torque_unm":1000000,"max_lead_urad":350000,"open_urad":-5700000,"squeeze_urad":150000,"stream_contact_speed_urad_s":300000},' +
+  '"max_close_torque_unm":1000000,"max_lead_urad":350000,"open_urad":-5700000,"settle_ms":300,"squeeze_urad":150000,"stream_contact_speed_urad_s":300000},' +
   '"kind":"gripper",' +
   '"max_grasp_width_um":75000,' +
   '"physical_contact_um":[28800,0,0],' +
@@ -59,7 +59,7 @@ const FINRAY_EXPECTED_JSON =
   '"v":1}';
 
 const DEFAULT_EXPECTED_DIGEST =
-  'v1:ac4d69ae16085196687d381a4dbfa89a1940a08522dd088f2459645fd91d1064';
+  'v1:4d9ba4f81085d7ee9cbf2b17ce608f0b6b420d6014789ae22cd109163dac993d';
 
 const DEFAULT_EXPECTED_JSON =
   '{"contact_opening_um":0,' +
@@ -69,7 +69,7 @@ const DEFAULT_EXPECTED_JSON =
   '"grasp_height_um":15000,' +
   '"gripper_policy":{"closed_urad":0,"contact_torque_unm":600000,"holding_gap_urad":300000,' +
   '"holding_load_fraction_um":null,"holding_mode":"torque_and_gap","holding_torque_unm":66700,"jaw_opening_nominal":null,' +
-  '"max_close_torque_unm":1000000,"max_lead_urad":350000,"open_urad":-5700000,"squeeze_urad":150000,"stream_contact_speed_urad_s":300000},' +
+  '"max_close_torque_unm":1000000,"max_lead_urad":350000,"open_urad":-5700000,"settle_ms":300,"squeeze_urad":150000,"stream_contact_speed_urad_s":300000},' +
   '"kind":"gripper",' +
   '"max_grasp_width_um":75000,' +
   '"physical_contact_um":[0,0,0],' +
@@ -79,7 +79,7 @@ const DEFAULT_EXPECTED_JSON =
   '"v":1}';
 
 const SO101_DEFAULT_EXPECTED_DIGEST =
-  'v1:71cfcf4dafaa5a52c2366c3ace757f714628321b761f195f4456a7ae2ba26a42';
+  'v1:4a99263dd305f5bf7e7f0f6a96dc2802b6be9b4255e26b88fcbd53f3112c0ef0';
 
 const SO101_DEFAULT_EXPECTED_JSON =
   '{"contact_opening_um":0,' +
@@ -89,7 +89,7 @@ const SO101_DEFAULT_EXPECTED_JSON =
   '"grasp_height_um":15000,' +
   '"gripper_policy":{"closed_urad":0,"contact_torque_unm":null,"holding_gap_urad":80000,' +
   '"holding_load_fraction_um":180000,"holding_mode":"load_and_gap","holding_torque_unm":0,"jaw_opening_nominal":[[0,0],[1500000,65000]],' +
-  '"max_close_torque_unm":null,"max_lead_urad":null,"open_urad":1500000,"squeeze_urad":50000,"stream_contact_speed_urad_s":null},' +
+  '"max_close_torque_unm":null,"max_lead_urad":null,"open_urad":1500000,"settle_ms":300,"squeeze_urad":50000,"stream_contact_speed_urad_s":null},' +
   '"kind":"gripper",' +
   '"max_grasp_width_um":65000,' +
   '"physical_contact_um":[0,0,0],' +
@@ -99,7 +99,7 @@ const SO101_DEFAULT_EXPECTED_JSON =
   '"v":1}';
 
 const SO100_DEFAULT_EXPECTED_DIGEST =
-  'v1:efbb9e76729b3b748959c032a789412e0ef0224d197079d16f688a32f82463d4';
+  'v1:a6d6472780495b49ed7b4284271d71afe15d9379804c758565dee1fc24a78f7f';
 
 const SO100_DEFAULT_EXPECTED_JSON =
   '{"contact_opening_um":0,' +
@@ -109,7 +109,7 @@ const SO100_DEFAULT_EXPECTED_JSON =
   '"grasp_height_um":15000,' +
   '"gripper_policy":{"closed_urad":0,"contact_torque_unm":null,"holding_gap_urad":80000,' +
   '"holding_load_fraction_um":180000,"holding_mode":"load_and_gap","holding_torque_unm":0,"jaw_opening_nominal":[[0,0],[1500000,65000]],' +
-  '"max_close_torque_unm":null,"max_lead_urad":null,"open_urad":1500000,"squeeze_urad":50000,"stream_contact_speed_urad_s":null},' +
+  '"max_close_torque_unm":null,"max_lead_urad":null,"open_urad":1500000,"settle_ms":300,"squeeze_urad":50000,"stream_contact_speed_urad_s":null},' +
   '"kind":"gripper",' +
   '"max_grasp_width_um":65000,' +
   '"physical_contact_um":[0,0,0],' +
@@ -119,7 +119,7 @@ const SO100_DEFAULT_EXPECTED_JSON =
   '"v":1}';
 
 const SO101_INHERITED_GRIPPER_EXPECTED_DIGEST =
-  'v1:6f50d92eb5709a880819d6ddcce4e2c78dad34986929319cb444db6265087d39';
+  'v1:c756a002814cbf60a16067c3c9e169e5e59249e9637338fbaac85f1e384d957d';
 
 const SO101_INHERITED_GRIPPER_EXPECTED_JSON =
   '{"contact_opening_um":null,' +
@@ -129,7 +129,7 @@ const SO101_INHERITED_GRIPPER_EXPECTED_JSON =
   '"grasp_height_um":15000,' +
   '"gripper_policy":{"closed_urad":0,"contact_torque_unm":null,"holding_gap_urad":80000,' +
   '"holding_load_fraction_um":180000,"holding_mode":"load_and_gap","holding_torque_unm":0,"jaw_opening_nominal":[[0,0],[1500000,70000]],' +
-  '"max_close_torque_unm":null,"max_lead_urad":null,"open_urad":1500000,"squeeze_urad":50000,"stream_contact_speed_urad_s":null},' +
+  '"max_close_torque_unm":null,"max_lead_urad":null,"open_urad":1500000,"settle_ms":300,"squeeze_urad":50000,"stream_contact_speed_urad_s":null},' +
   '"kind":"gripper",' +
   '"max_grasp_width_um":65000,' +
   '"physical_contact_um":null,' +
@@ -140,7 +140,7 @@ const SO101_INHERITED_GRIPPER_EXPECTED_JSON =
 
 // R4 M10: cross-runtime Rust armd --tool-info vector for non-stock gripper inheriting SO-100 defaults
 const SO100_INHERITED_GRIPPER_EXPECTED_DIGEST =
-  'v1:8c624287eb403c89a1efc06db6f37418145dd223c237443c7b3bdc3db5588ef2';
+  'v1:13e2bf25073ca596132d4355c0a0f92fb6c510fc4459b6580965963efdf19fff';
 
 const SO100_INHERITED_GRIPPER_EXPECTED_JSON =
   '{"contact_opening_um":null,' +
@@ -150,7 +150,7 @@ const SO100_INHERITED_GRIPPER_EXPECTED_JSON =
   '"grasp_height_um":15000,' +
   '"gripper_policy":{"closed_urad":0,"contact_torque_unm":null,"holding_gap_urad":80000,' +
   '"holding_load_fraction_um":180000,"holding_mode":"load_and_gap","holding_torque_unm":0,"jaw_opening_nominal":[[0,0],[1500000,70000]],' +
-  '"max_close_torque_unm":null,"max_lead_urad":null,"open_urad":1500000,"squeeze_urad":50000,"stream_contact_speed_urad_s":null},' +
+  '"max_close_torque_unm":null,"max_lead_urad":null,"open_urad":1500000,"settle_ms":300,"squeeze_urad":50000,"stream_contact_speed_urad_s":null},' +
   '"kind":"gripper",' +
   '"max_grasp_width_um":65000,' +
   '"physical_contact_um":null,' +
@@ -527,7 +527,7 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
     expect(computeToolConfigDigestSync({ id: 'default', kind: 'gripper' }, 'b601rs')).toBe(
       B601RS_NO_GRIPPER_EXPECTED_DIGEST
     );
-    // Changing holding_load_fraction MUST change digest (M13)
+    // Changing holding_load_fraction or settle_ms MUST change digest (M13, 5f1cfed)
     expect(
       computeToolConfigDigestSync(
         { id: 'default', kind: 'gripper' },
@@ -535,6 +535,16 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
         { holding_load_fraction: 0.25 }
       )
     ).not.toBe(SO101_DEFAULT_EXPECTED_DIGEST);
+    expect(
+      computeToolConfigDigestSync(
+        { id: 'default', kind: 'gripper' },
+        'b601dm',
+        { settle_ms: 600 }
+      )
+    ).not.toBe(DEFAULT_EXPECTED_DIGEST);
+    expect(() =>
+      computeToolConfigDigestSync({ id: 'default', kind: 'gripper' }, 'b601dm', { settle_ms: 0 })
+    ).toThrow(/settle_ms/);
 
     // M9: exact fractional-part half-away-from-zero tie breaking, -0 normalization, and unified |x| <= 1_000_000_000 bounds
     expect(toMicroInt(0.0000005)).toBe(1);
