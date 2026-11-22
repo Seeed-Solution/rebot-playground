@@ -1787,12 +1787,16 @@ export class PhysicsEngineWorker {
     if (toolPack && typeof toolPack === 'object' && !Array.isArray(toolPack)) {
       const kind = validateToolKind(toolPack.kind);
       validateToolAttachBody(toolPack.attach_body);
-      resolvedToolTcpOffset = resolveEffectiveToolTcpOffset(toolPack, toolXml);
+      resolvedToolTcpOffset = resolveEffectiveToolTcpOffset(toolPack, toolXml, cleanToolId);
       if (toolPack.armd !== undefined && toolPack.armd !== null) {
         validateArmdOverlay(toolPack.armd, { tcpOffset: resolvedToolTcpOffset, kind });
       }
       this.getPermanentToolEnvelopePoints(toolPack);
-      composeToolManifest = { ...toolPack, tcp_offset: resolvedToolTcpOffset };
+      composeToolManifest = {
+        ...toolPack,
+        ...(toolPack.id ? {} : { id: cleanToolId }),
+        tcp_offset: resolvedToolTcpOffset,
+      };
     }
 
     const composeRes = this.armdCore.composeMjcfSync({
@@ -1905,7 +1909,7 @@ export class PhysicsEngineWorker {
       newData = new mj.MjData(newModel);
       mj.mj_forward(newModel, newData);
       // Stage and validate the WASM tool envelope BEFORE disposing prior model/data or mutating worker state
-      this.syncToolEnvelope(effectiveTm, [], toolXml);
+      this.syncToolEnvelope(effectiveTm, [], toolXml, cleanToolId);
     } catch (err) {
       if (staged) {
         this.removeVfsDirRecursive(mj, staged.stagingDir);
@@ -2090,8 +2094,17 @@ export class PhysicsEngineWorker {
       candidatePreprocessSha = actualSha;
     }
 
+    // Contract B.3: Validate pack IDs, XML & pack assets strictly BEFORE VFS mount or MjModel.loadFromXML
+    validatePackId(bundle.scene_id, 'scene_id');
+    const cleanBundleToolId = validatePackId(bundle.tool_id || 'default', 'tool_id');
+    const candidateActiveTm = this.validateAndResolveBundleToolManifest(bundle, cleanBundleToolId);
+    const candidateToolXml =
+      typeof bundle.tool_packs?.[cleanBundleToolId]?.tool_xml === 'string'
+        ? bundle.tool_packs[cleanBundleToolId].tool_xml
+        : null;
+
     const sm = bundle.scene_manifest || {};
-    const tm = bundle.tool_manifest || {};
+    const tm = candidateActiveTm || {};
     const rawKeepoutBoxes = Array.isArray(sm.keepout_boxes) ? sm.keepout_boxes : [];
     if (rawKeepoutBoxes.length > MAX_KEEPOUT_BOXES) {
       throw new Error(
@@ -2138,24 +2151,6 @@ export class PhysicsEngineWorker {
         normCfgScene,
         matchingCustomKeepouts
       );
-    }
-
-    // Contract B.3: Validate pack IDs, XML & pack assets strictly BEFORE VFS mount or MjModel.loadFromXML
-    validatePackId(bundle.scene_id, 'scene_id');
-    const cleanBundleToolId = validatePackId(bundle.tool_id || 'default', 'tool_id');
-    if (cleanBundleToolId === 'default') {
-      const defPack = bundle.tool_packs?.default;
-      validateReservedDefaultTool({
-        manifest: defPack?.tool_manifest ?? bundle.tool_manifest ?? null,
-        toolXml: defPack?.tool_xml ?? null,
-        toolPreset: defPack?.tool_preset ?? null,
-      });
-    } else if (bundle.tool_packs?.default) {
-      validateReservedDefaultTool({
-        manifest: bundle.tool_packs.default.tool_manifest ?? null,
-        toolXml: bundle.tool_packs.default.tool_xml ?? null,
-        toolPreset: bundle.tool_packs.default.tool_preset ?? null,
-      });
     }
 
     const mjcfInfo = validateMjcfXml(bundle.mjcf_xml);
@@ -2361,13 +2356,34 @@ export class PhysicsEngineWorker {
       throw err;
     }
 
-    // Validate candidate keepouts on armdCore BEFORE disposing old handles or releasing policySession
-    if (this.armdCore && rawKeepoutBoxes.length > 0) {
+    // Validate candidate armdCore profile, keepouts & active tool envelope BEFORE releasing old handles/mounts/sessions
+    if (this.armdCore) {
+      const hadPrevBundle = Boolean(this.currentBundle && this.idx);
+      const prevRobot = this.idx?.robot ?? this.currentBundle?.robot ?? 'b601dm';
       const prevKeepouts =
         this.currentConfig?.keepoutActive === false ? [] : this.getEffectiveKeepouts(this.currentConfig);
+      const prevEnv = this.armdCore.getToolEnvelopeState();
+
+      let hasShoulderPan = false;
       try {
-        this.installKeepoutsOrThrow(rawKeepoutBoxes);
-      } catch (keepoutErr) {
+        hasShoulderPan = mj.mj_name2id(newModel, mj.mjtObj.mjOBJ_JOINT.value, 'shoulder_pan') >= 0;
+      } catch (_) {}
+      const candidateRobotRaw = bundle.robot || (hasShoulderPan ? 'so-arm101' : 'b601dm');
+      const candidateRobot =
+        candidateRobotRaw.includes('so101') || candidateRobotRaw.includes('so-arm101')
+          ? 'so-arm101'
+          : candidateRobotRaw;
+
+      try {
+        this.armdCore.initProfileSync(candidateRobot);
+        if (rawKeepoutBoxes.length > 0) {
+          this.installKeepoutsOrThrow(rawKeepoutBoxes);
+        } else {
+          this.armdCore.setKeepoutSync([]);
+        }
+        this.syncToolEnvelope(tm, [], candidateToolXml, cleanBundleToolId);
+        this.armdCore.resetGuardsSync();
+      } catch (armdErr) {
         this.removeVfsDirRecursive(mj, staged.stagingDir);
         try {
           newData.delete();
@@ -2376,10 +2392,21 @@ export class PhysicsEngineWorker {
           newModel.delete();
         } catch (_) {}
         rollbackNewMounts();
-        try {
-          this.armdCore.setKeepoutSync(prevKeepouts);
-        } catch (_) {}
-        throw keepoutErr;
+        if (hadPrevBundle) {
+          try {
+            this.armdCore.initProfileSync(prevRobot);
+            this.armdCore.setKeepoutSync(prevKeepouts);
+            if (prevEnv) {
+              this.armdCore.setToolEnvelopeSync(
+                prevEnv.tcpOffset,
+                prevEnv.permanentPointsEndM,
+                prevEnv.transientPayloadPointsEndM
+              );
+            }
+            this.armdCore.resetGuardsSync();
+          } catch (_) {}
+        }
+        throw armdErr;
       }
     }
 
@@ -2393,7 +2420,7 @@ export class PhysicsEngineWorker {
       this.removeVfsDirRecursive(mj, `/working/staging/${prevTxId}`);
     }
 
-    // Release previous policy & encoder sessions ONLY after candidate scene & keepouts succeed
+    // Release previous policy & encoder sessions ONLY after candidate scene, keepouts & envelope succeed
     if (this.policySession && (this.policyModelKey !== newPolicyKey || !bundle.model_onnx_rel)) {
       try {
         await this.policySession.release?.();
@@ -2419,7 +2446,7 @@ export class PhysicsEngineWorker {
     this.lastResetSeed = seed;
     this.simGeneration++;
     this.currentBundle = bundle;
-    this.activeToolId = bundle.tool_id || 'default';
+    this.activeToolId = cleanBundleToolId;
     this.attachedObject = null;
     this.latched = {};
     this.lastPolicyDebug = null;
@@ -2449,20 +2476,6 @@ export class PhysicsEngineWorker {
     this.indexSceneAndWelds();
     this.recordBaseBodyPositions();
     this.extractGeomMetas();
-
-    // Sync armdCore profile and tool envelope synchronously
-    if (this.armdCore) {
-      this.armdCore.initProfileSync(this.idx.robot);
-      if (rawKeepoutBoxes.length > 0) {
-        this.installKeepoutsOrThrow(rawKeepoutBoxes);
-      } else {
-        this.armdCore.setKeepoutSync([]);
-      }
-      const activeToolXml =
-        bundle.tool_packs?.[bundle.tool_id || 'default']?.tool_xml ?? null;
-      this.syncToolEnvelope(tm, [], activeToolXml);
-      this.armdCore.resetGuardsSync();
-    }
 
     if (this.activeTemplateId) {
       const defaultScene = defaultSandboxSceneForTemplate(this.activeTemplateId);
@@ -2517,9 +2530,9 @@ export class PhysicsEngineWorker {
       }
     }
 
-    // Re-initialize this.io defaults from scene_manifest and tool_manifest so nothing bleeds across batch runs
+    // Re-initialize this.io defaults from scene_manifest and active tool manifest so nothing bleeds across batch runs
     const sm = this.currentBundle?.scene_manifest || {};
-    const tm = this.currentBundle?.tool_manifest || {};
+    const tm = this.resolveActiveToolManifest(this.currentBundle, this.activeToolId) || {};
     this.io = {};
     for (const ioItem of [...(sm.io || []), ...(tm.io || [])]) {
       this.io[String(ioItem.name)] = 'default' in ioItem ? ioItem.default : false;
@@ -8902,7 +8915,7 @@ export class PhysicsEngineWorker {
       }
     }
 
-    const tm = this.currentBundle?.tool_manifest;
+    const tm = this.resolveActiveToolManifest(this.currentBundle, this.activeToolId);
     const isSuction = this.activeToolId === 'suction' || tm?.kind === 'suction';
     if (isSuction) {
       if (this.io.vacuum) {
@@ -8980,10 +8993,10 @@ export class PhysicsEngineWorker {
         const rz = w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2;
 
         const activePack = this.currentBundle?.tool_packs?.[this.activeToolId];
-        const activeTm = activePack?.tool_manifest || this.currentBundle?.tool_manifest;
+        const activeTm = this.resolveActiveToolManifest(this.currentBundle, this.activeToolId);
         const activeXml = typeof activePack?.tool_xml === 'string' ? activePack.tool_xml : null;
         if (this.armdCore) {
-          this.syncToolEnvelope(activeTm, PCB_CORNER_OFFSETS_END_FRAME, activeXml);
+          this.syncToolEnvelope(activeTm, PCB_CORNER_OFFSETS_END_FRAME, activeXml, this.activeToolId);
         }
 
         const eo = eqId * 11;
@@ -9041,12 +9054,103 @@ export class PhysicsEngineWorker {
     return this.validateEnvelopePoints(raw, 'armd.extra_check_points_end_m');
   }
 
+  private resolveActiveToolManifest(
+    bundle: BundleFile | null | undefined,
+    toolId?: string | null
+  ): Record<string, any> | null {
+    if (!bundle) return null;
+    const cleanId = String(toolId ?? bundle.tool_id ?? 'default').trim() || 'default';
+    const packs = bundle.tool_packs;
+    const packEntry =
+      packs &&
+      typeof packs === 'object' &&
+      !Array.isArray(packs) &&
+      Object.prototype.hasOwnProperty.call(packs, cleanId)
+        ? packs[cleanId]
+        : null;
+    const packTm =
+      packEntry?.tool_manifest && isPlainRecord(packEntry.tool_manifest)
+        ? packEntry.tool_manifest
+        : null;
+    if (packTm) return packTm;
+    const topTm = isPlainRecord(bundle.tool_manifest) ? bundle.tool_manifest : null;
+    if (!topTm) return null;
+    const topId = typeof topTm.id === 'string' ? topTm.id.trim() : '';
+    const bundleToolId = String(bundle.tool_id ?? '').trim() || 'default';
+    if (!topId || topId === cleanId || bundleToolId === cleanId) {
+      return topTm;
+    }
+    return null;
+  }
+
+  private validateAndResolveBundleToolManifest(
+    bundle: BundleFile,
+    cleanBundleToolId: string
+  ): Record<string, any> | null {
+    const packs = bundle.tool_packs;
+    const packEntry =
+      packs &&
+      typeof packs === 'object' &&
+      !Array.isArray(packs) &&
+      Object.prototype.hasOwnProperty.call(packs, cleanBundleToolId)
+        ? packs[cleanBundleToolId]
+        : null;
+    const packTm =
+      packEntry?.tool_manifest && isPlainRecord(packEntry.tool_manifest)
+        ? packEntry.tool_manifest
+        : null;
+    const topTm = isPlainRecord(bundle.tool_manifest) ? bundle.tool_manifest : null;
+
+    if (cleanBundleToolId === 'default') {
+      validateReservedDefaultTool({
+        manifest: packTm ?? topTm ?? null,
+        toolXml: packEntry?.tool_xml ?? null,
+        toolPreset: packEntry?.tool_preset ?? null,
+      });
+      if (packTm && topTm) {
+        validateReservedDefaultTool({ manifest: topTm });
+      }
+    } else if (packs && typeof packs === 'object' && !Array.isArray(packs) && packs.default) {
+      validateReservedDefaultTool({
+        manifest: packs.default.tool_manifest ?? null,
+        toolXml: packs.default.tool_xml ?? null,
+        toolPreset: packs.default.tool_preset ?? null,
+      });
+    }
+
+    if (packTm && topTm && Object.keys(topTm).length > 0) {
+      const topId = typeof topTm.id === 'string' ? topTm.id.trim() : '';
+      if (topId && topId !== cleanBundleToolId) {
+        throw new Error(
+          `Conflicting top-level tool_manifest.id '${topId}' for active tool '${cleanBundleToolId}'`
+        );
+      }
+      const stripDigest = (m: Record<string, any>) => {
+        const out: Record<string, any> = {};
+        for (const k of Object.keys(m).sort()) {
+          if (k === 'config_digest') continue;
+          out[k] = m[k];
+        }
+        return out;
+      };
+      if (JSON.stringify(stripDigest(packTm)) !== JSON.stringify(stripDigest(topTm))) {
+        throw new Error(
+          `Conflicting tool_manifest between bundle.tool_manifest and tool_packs['${cleanBundleToolId}'].tool_manifest`
+        );
+      }
+    }
+
+    return packTm ?? topTm ?? null;
+  }
+
   private syncToolEnvelope(
     toolManifest?: any,
     transientPayloadPoints: ReadonlyArray<[number, number, number]> = [],
-    toolXml?: string | null
+    toolXml?: string | null,
+    toolId?: string | null
   ): void {
     if (!this.armdCore) return;
+    const effectiveToolId = String(toolId ?? this.activeToolId ?? 'default').trim() || 'default';
     const tmObj =
       toolManifest && typeof toolManifest === 'object' && !Array.isArray(toolManifest)
         ? toolManifest
@@ -9054,10 +9158,10 @@ export class PhysicsEngineWorker {
     const xmlStr =
       typeof toolXml === 'string'
         ? toolXml
-        : typeof this.currentBundle?.tool_packs?.[this.activeToolId]?.tool_xml === 'string'
-          ? this.currentBundle.tool_packs[this.activeToolId].tool_xml
+        : typeof this.currentBundle?.tool_packs?.[effectiveToolId]?.tool_xml === 'string'
+          ? this.currentBundle.tool_packs[effectiveToolId].tool_xml
           : null;
-    const tcpOffset = resolveEffectiveToolTcpOffset(tmObj, xmlStr);
+    const tcpOffset = resolveEffectiveToolTcpOffset(tmObj, xmlStr, effectiveToolId);
     const permanentPoints = this.getPermanentToolEnvelopePoints(tmObj);
     const payloadPoints = this.validateEnvelopePoints(
       transientPayloadPoints,
@@ -9082,9 +9186,9 @@ export class PhysicsEngineWorker {
     if (!this.data) return;
     if (this.armdCore) {
       const activePack = this.currentBundle?.tool_packs?.[this.activeToolId];
-      const activeTm = activePack?.tool_manifest || this.currentBundle?.tool_manifest;
+      const activeTm = this.resolveActiveToolManifest(this.currentBundle, this.activeToolId);
       const activeXml = typeof activePack?.tool_xml === 'string' ? activePack.tool_xml : null;
-      this.syncToolEnvelope(activeTm, [], activeXml);
+      this.syncToolEnvelope(activeTm, [], activeXml, this.activeToolId);
     }
     for (const eq of Object.values(this.suctionWelds)) {
       this.data.eq_active[eq] = 0;
@@ -9269,8 +9373,7 @@ export class PhysicsEngineWorker {
     const mj = this.mujoco;
     const m = this.model;
     const obj = mj.mjtObj;
-    const activeToolPack = this.currentBundle?.tool_packs?.[this.activeToolId];
-    const tm = activeToolPack?.tool_manifest || this.currentBundle?.tool_manifest;
+    const tm = this.resolveActiveToolManifest(this.currentBundle, this.activeToolId);
 
     const robotRaw =
       this.currentBundle?.robot ||
@@ -9429,8 +9532,7 @@ export class PhysicsEngineWorker {
     this.rightFingerGeoms.clear();
     this.objGeomToName.clear();
 
-    const activeToolPack = this.currentBundle?.tool_packs?.[this.activeToolId];
-    const activeTm = activeToolPack?.tool_manifest || this.currentBundle?.tool_manifest;
+    const activeTm = this.resolveActiveToolManifest(this.currentBundle, this.activeToolId);
     const fGeoms: string[] =
       activeTm?.finger_geoms && activeTm.finger_geoms.length > 0
         ? activeTm.finger_geoms

@@ -1438,6 +1438,7 @@ describe('ArmdLiveAdapter Relative URLs & Lease Logic', () => {
       expectedToolForSchema = 'wide_cup_gripper';
       const coffeeAdapter = new ArmdLiveAdapter();
       await coffeeAdapter.init('./');
+      coffeeAdapter.setToolContext('wide_cup_gripper', { id: 'wide_cup_gripper', kind: 'gripper', tcp_offset: [0, 0, 0] }, 'b601dm');
       await coffeeAdapter.setConfig({
         programId: 'level1_coffee',
         toolId: 'wide_cup_gripper',
@@ -1480,6 +1481,7 @@ describe('ArmdLiveAdapter Relative URLs & Lease Logic', () => {
       expectedToolForSchema = 'screwdriver';
       const screwAdapter = new ArmdLiveAdapter();
       await screwAdapter.init('./');
+      screwAdapter.setToolContext('screwdriver', { id: 'screwdriver', kind: 'screwdriver', tcp_offset: [0, 0, 0] }, 'b601dm');
       await screwAdapter.setConfig({
         programId: 'template_screwdriver',
         toolId: 'screwdriver',
@@ -1502,6 +1504,7 @@ describe('ArmdLiveAdapter Relative URLs & Lease Logic', () => {
       expectedToolForSchema = 'suction';
       const pcbAdapter = new ArmdLiveAdapter();
       await pcbAdapter.init('./');
+      pcbAdapter.setToolContext('suction', { id: 'suction', kind: 'suction', tcp_offset: [0, 0, 0] }, 'b601dm');
       await pcbAdapter.setConfig({
         programId: 'level3_pcb',
         toolId: 'suction',
@@ -1524,6 +1527,7 @@ describe('ArmdLiveAdapter Relative URLs & Lease Logic', () => {
       expectedToolForSchema = 'suction';
       const inspAdapter = new ArmdLiveAdapter();
       await inspAdapter.init('./');
+      inspAdapter.setToolContext('suction', { id: 'suction', kind: 'suction', tcp_offset: [0, 0, 0] }, 'b601dm');
       await inspAdapter.setConfig({
         programId: 'level4_inspection',
         toolId: 'suction',

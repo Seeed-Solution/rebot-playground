@@ -90,7 +90,7 @@ import { recordFunnelEvent } from './telemetry/funnel.ts';
 import { getLang, onLangChange, pick, t } from './i18n/index.ts';
 import { Viewport3D, type KeepoutBox } from './ui/Viewport3D.ts';
 import { Header, type AppMode } from './ui/Header.ts';
-import { ALL_CONTROLS, buildSlotControls, resolveCompatibleBundleTools, TOOL_LABEL_KEYS } from './ui/Controls.ts';
+import { ALL_CONTROLS, buildSlotControls, resolveCompatibleBundleTools, resolveToolDisplayLabel } from './ui/Controls.ts';
 import { LoadoutDeck, SLOT_IDS, slotTitle } from './ui/LoadoutDeck.ts';
 import { visionBadge } from './ui/VisionPanel.ts';
 import { buildSandboxWorkbench, type SandboxWorkbenchTab } from './ui/SandboxWorkbench.ts';
@@ -2946,13 +2946,15 @@ class App {
     const c = this.config;
     const ctl = this.controlsFor();
     const isLevel4Focus = this.mode === 'campaign' && this.spec.id === 'level4_inspection';
-    const toolKey = TOOL_LABEL_KEYS[c.toolId];
-    const packManifest = this.bundle?.tool_packs?.[c.toolId]?.tool_manifest;
-    const toolBadge = toolKey
-      ? t(toolKey)
-      : typeof packManifest?.name === 'string' && packManifest.name.trim()
-        ? packManifest.name.trim()
-        : c.toolId;
+    const packs = this.bundle?.tool_packs;
+    const packManifest =
+      packs &&
+      typeof packs === 'object' &&
+      !Array.isArray(packs) &&
+      Object.prototype.hasOwnProperty.call(packs, c.toolId)
+        ? packs[c.toolId]?.tool_manifest
+        : undefined;
+    const toolBadge = resolveToolDisplayLabel(c.toolId, packManifest);
     const motion: string[] = [];
     if (isLevel4Focus && ctl.dwellSlider) motion.push(`${fmt(c.dwellS ?? 1.0, 1)}s`);
     if (ctl.speedSliders || !(ctl.viaPointZ || ctl.dwellSlider)) motion.push(`${fmt(c.speedScale ?? 0.3, 2)}×`);

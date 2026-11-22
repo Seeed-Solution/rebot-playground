@@ -99,22 +99,35 @@ const bundleNames = fs
   .filter((f) => fs.statSync(path.join(bundlesDir, f)).isDirectory())
   .sort();
 
+const pendingWrites = [];
+
 for (const name of bundleNames) {
   const p = path.join(bundlesDir, name, 'bundle.json');
   if (!fs.existsSync(p)) continue;
   const bundle = JSON.parse(fs.readFileSync(p, 'utf8'));
 
+  if (bundle.tool_packs !== undefined && bundle.tool_packs !== null) {
+    if (typeof bundle.tool_packs !== 'object' || Array.isArray(bundle.tool_packs)) {
+      throw new Error(`Invalid bundle.tool_packs in ${p}: expected plain object`);
+    }
+  }
+
   const isB601 = bundle.robot === 'b601dm' || bundle.robot === 'b601rs';
   if (isB601) {
-    if (!bundle.tool_packs || typeof bundle.tool_packs !== 'object') {
+    if (!bundle.tool_packs) {
       bundle.tool_packs = { default: { tool_preset: 'default' } };
-    } else if (!bundle.tool_packs.default) {
+    } else if (!Object.prototype.hasOwnProperty.call(bundle.tool_packs, 'default') || !bundle.tool_packs.default) {
       bundle.tool_packs.default = { tool_preset: 'default' };
     }
 
     for (const [toolId, pack] of canonicalPacks.entries()) {
       const robots = Array.isArray(pack.manifest.robots) ? pack.manifest.robots : [];
-      if (robots.length > 0 && !robots.includes(bundle.robot)) continue;
+      if (robots.length > 0 && !robots.includes(bundle.robot)) {
+        if (Object.prototype.hasOwnProperty.call(bundle.tool_packs, toolId)) {
+          delete bundle.tool_packs[toolId];
+        }
+        continue;
+      }
       const cacheKey = `${toolId}:${bundle.robot}`;
       const info = toolInfoCache.get(cacheKey) ?? queryArmdToolInfo(pack.manifestPath, toolId, bundle.robot);
       toolInfoCache.set(cacheKey, info);
@@ -129,8 +142,27 @@ for (const name of bundleNames) {
       };
     }
 
+    if (
+      typeof bundle.tool_id === 'string' &&
+      bundle.tool_id !== 'default' &&
+      !Object.prototype.hasOwnProperty.call(bundle.tool_packs, bundle.tool_id)
+    ) {
+      throw new Error(`Bundle ${name} active tool_id '${bundle.tool_id}' is not supported for robot '${bundle.robot}'`);
+    }
+
     if (typeof bundle.tool_id === 'string' && bundle.tool_packs[bundle.tool_id]?.tool_manifest) {
       bundle.tool_manifest = structuredClone(bundle.tool_packs[bundle.tool_id].tool_manifest);
+    }
+  } else if (bundle.tool_packs) {
+    for (const [toolId, pack] of canonicalPacks.entries()) {
+      const robots = Array.isArray(pack.manifest.robots) ? pack.manifest.robots : [];
+      if (
+        robots.length > 0 &&
+        !robots.includes(bundle.robot) &&
+        Object.prototype.hasOwnProperty.call(bundle.tool_packs, toolId)
+      ) {
+        delete bundle.tool_packs[toolId];
+      }
     }
   }
 
@@ -142,6 +174,14 @@ for (const name of bundleNames) {
     }
   }
 
-  fs.writeFileSync(p, JSON.stringify(bundle, null, 2) + '\n');
-  console.log(`Updated bundle ${name} (tools from ${TOOLS_DIR})`);
+  pendingWrites.push({
+    name,
+    path: p,
+    content: JSON.stringify(bundle, null, 2) + '\n',
+  });
+}
+
+for (const w of pendingWrites) {
+  fs.writeFileSync(w.path, w.content);
+  console.log(`Updated bundle ${w.name} (tools from ${TOOLS_DIR})`);
 }

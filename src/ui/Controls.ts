@@ -810,8 +810,10 @@ function logicCard(spec: LogicCardSpec, o: ControlsOptions): HTMLElement {
 
 /* ------------------------------------------------------------- Slot 01: Tools */
 
-function resolveToolDisplayLabel(id: string, manifest?: Record<string, any> | null): string {
-  const key = TOOL_LABEL_KEYS[id];
+export function resolveToolDisplayLabel(id: string, manifest?: Record<string, any> | null): string {
+  const key = Object.prototype.hasOwnProperty.call(TOOL_LABEL_KEYS, id)
+    ? TOOL_LABEL_KEYS[id]
+    : undefined;
   if (key) return t(key);
   if (manifest && typeof manifest.name === 'string' && manifest.name.trim().length > 0) {
     return manifest.name.trim();
@@ -875,7 +877,7 @@ export function resolveCompatibleBundleTools(
       try {
         const kind = validateToolKind(manifest.kind);
         validateToolAttachBody(manifest.attach_body);
-        const effectiveTcp = resolveEffectiveToolTcpOffset(manifest, toolXml);
+        const effectiveTcp = resolveEffectiveToolTcpOffset(manifest, toolXml, cleanId);
         if (cleanId === 'default') {
           if (kind !== 'gripper') continue;
           if (effectiveTcp[0] !== 0 || effectiveTcp[1] !== 0 || effectiveTcp[2] !== 0) continue;
@@ -886,6 +888,7 @@ export function resolveCompatibleBundleTools(
             closedRad: kind === 'gripper' ? (baseline?.gripper_policy.closed_rad ?? null) : null,
             openRad: kind === 'gripper' ? (baseline?.gripper_policy.open_rad ?? null) : null,
             kind,
+            baseGripperPolicy: kind === 'gripper' ? (baseline?.gripper_policy ?? null) : null,
           });
         }
         if (manifest.config_digest !== undefined && manifest.config_digest !== null) {

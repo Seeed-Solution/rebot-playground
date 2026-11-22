@@ -173,6 +173,13 @@ export class ArmdCoreWasm {
   } | null = null;
   private fullEnvelopePointsEndM: [number, number, number][] = [];
   private legacyCompressedOverflow = false;
+  private acceptedPathIds = new Set<number>();
+  private rejectedPathIds = new Set<number>();
+  private lastToolEnvelopeState: {
+    tcpOffset: [number, number, number];
+    permanentPointsEndM: [number, number, number][];
+    transientPayloadPointsEndM: [number, number, number][];
+  } | null = null;
 
   private constructor(instance: WebAssembly.Instance) {
     this.instance = instance;
@@ -293,6 +300,9 @@ export class ArmdCoreWasm {
       this.registeredKeepoutBoxes = [];
       this.fullEnvelopePointsEndM = [];
       this.legacyCompressedOverflow = false;
+      this.acceptedPathIds.clear();
+      this.rejectedPathIds.clear();
+      this.lastToolEnvelopeState = null;
     }
     if (res?.ok && (res.profile as any)?.capabilities?.layered_tool_envelope === true) {
       this.layeredEnvelopeAbi = true;
@@ -420,6 +430,11 @@ export class ArmdCoreWasm {
       if (res?.ok) {
         this.fullEnvelopePointsEndM = merged.map((pt) => [pt[0], pt[1], pt[2]]);
         this.legacyCompressedOverflow = false;
+        this.lastToolEnvelopeState = {
+          tcpOffset: [tcpOffset[0], tcpOffset[1], tcpOffset[2]],
+          permanentPointsEndM: permanentPointsEndM.map((p) => [p[0], p[1], p[2]]),
+          transientPayloadPointsEndM: payloadPoints.map((p) => [p[0], p[1], p[2]]),
+        };
       }
       return res;
     }
@@ -489,8 +504,30 @@ export class ArmdCoreWasm {
     if (res?.ok) {
       this.fullEnvelopePointsEndM = merged.map((pt) => [pt[0], pt[1], pt[2]]);
       this.legacyCompressedOverflow = compressed;
+      this.lastToolEnvelopeState = {
+        tcpOffset: [tcpOffset[0], tcpOffset[1], tcpOffset[2]],
+        permanentPointsEndM: permanentPointsEndM.map((p) => [p[0], p[1], p[2]]),
+        transientPayloadPointsEndM: payloadPoints.map((p) => [p[0], p[1], p[2]]),
+      };
     }
     return res;
+  }
+
+  public getToolEnvelopeState(): {
+    tcpOffset: [number, number, number];
+    permanentPointsEndM: [number, number, number][];
+    transientPayloadPointsEndM: [number, number, number][];
+  } | null {
+    if (!this.lastToolEnvelopeState) return null;
+    return {
+      tcpOffset: [...this.lastToolEnvelopeState.tcpOffset] as [number, number, number],
+      permanentPointsEndM: this.lastToolEnvelopeState.permanentPointsEndM.map(
+        (p) => [...p] as [number, number, number]
+      ),
+      transientPayloadPointsEndM: this.lastToolEnvelopeState.transientPayloadPointsEndM.map(
+        (p) => [...p] as [number, number, number]
+      ),
+    };
   }
 
   public async setToolEnvelope(
@@ -672,9 +709,15 @@ export class ArmdCoreWasm {
     }
 
     if (this.legacyCompressedOverflow && this.fullEnvelopePointsEndM.length > 0) {
+      const rejectPlan = (message: string): ArmdPlanCartesianResponse => {
+        this.acceptedPathIds.delete(planRes.path_id!);
+        this.rejectedPathIds.add(planRes.path_id!);
+        return { ok: false, code: 'WORKSPACE_VIOLATION', message };
+      };
+
       const eval0 = this.evaluateFullEnvelopeConstraints(req.q0_motor);
       if (!eval0.ok) {
-        return { ok: false, code: 'WORKSPACE_VIOLATION', message: eval0.message };
+        return rejectPlan(eval0.message);
       }
       const minDepths = new Map<string, number>();
       for (const e of eval0.entries) {
@@ -686,13 +729,11 @@ export class ArmdCoreWasm {
       const sampleQs: number[][] = [];
       for (let i = 0; i <= steps; i++) {
         const t = durationS > 0 ? (durationS * i) / steps : 0;
-        const sample = this.samplePathSync(planRes.path_id, t);
+        const sample = this.samplePathRawSync(planRes.path_id, t);
         if (!sample?.ok || !Array.isArray(sample.q_motor)) {
-          return {
-            ok: false,
-            code: 'WORKSPACE_VIOLATION',
-            message: sample?.message || 'Failed to sample planned path for full tool envelope verification',
-          };
+          return rejectPlan(
+            sample?.message || 'Failed to sample planned path for full tool envelope verification'
+          );
         }
         sampleQs.push(sample.q_motor);
       }
@@ -703,16 +744,14 @@ export class ArmdCoreWasm {
       for (const q of sampleQs) {
         const evalQ = this.evaluateFullEnvelopeConstraints(q);
         if (!evalQ.ok) {
-          return { ok: false, code: 'WORKSPACE_VIOLATION', message: evalQ.message };
+          return rejectPlan(evalQ.message);
         }
         for (const e of evalQ.entries) {
           const prevMin = minDepths.get(e.key) ?? -Infinity;
           if (e.violated && (prevMin < 0 || e.depth > prevMin + 1e-6)) {
-            return {
-              ok: false,
-              code: 'WORKSPACE_VIOLATION',
-              message: `Workspace violation (${e.limit}) on full tool envelope at [${e.point.map((v) => v.toFixed(4)).join(', ')}]`,
-            };
+            return rejectPlan(
+              `Workspace violation (${e.limit}) on full tool envelope at [${e.point.map((v) => v.toFixed(4)).join(', ')}]`
+            );
           }
           if (e.depth < prevMin) {
             minDepths.set(e.key, e.depth);
@@ -721,6 +760,8 @@ export class ArmdCoreWasm {
       }
     }
 
+    this.rejectedPathIds.delete(planRes.path_id);
+    this.acceptedPathIds.add(planRes.path_id);
     return planRes;
   }
 
@@ -728,12 +769,30 @@ export class ArmdCoreWasm {
     return this.planCartesianSync(req);
   }
 
-  public samplePathSync(pathId: number, tS: number): ArmdSamplePathResponse {
+  private samplePathRawSync(pathId: number, tS: number): ArmdSamplePathResponse {
     return this.callJson<ArmdSamplePathResponse>({
       op: 'sample_path',
       path_id: pathId,
       t_s: tS,
     });
+  }
+
+  public samplePathSync(pathId: number, tS: number): ArmdSamplePathResponse {
+    if (this.rejectedPathIds.has(pathId)) {
+      return {
+        ok: false,
+        code: 'WORKSPACE_VIOLATION',
+        message: `Path ${pathId} was rejected by full tool envelope verification`,
+      };
+    }
+    if (!this.acceptedPathIds.has(pathId)) {
+      return {
+        ok: false,
+        code: 'INVALID_COMMAND',
+        message: `Path ${pathId} is not an accepted planned path`,
+      };
+    }
+    return this.samplePathRawSync(pathId, tS);
   }
 
   public async samplePath(pathId: number, tS: number): Promise<ArmdSamplePathResponse> {

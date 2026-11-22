@@ -1730,6 +1730,7 @@ export function evaluatePreflightChecks(params: {
       });
     } else {
       let expectedDigest: string | null = null;
+      let computedManifestDigest: string | null = null;
       let digestComputeError: string | null = null;
       const explicitDigest =
         typeof params.expectedToolDigest === 'string' && params.expectedToolDigest.trim().length > 0
@@ -1737,25 +1738,46 @@ export function evaluatePreflightChecks(params: {
           : null;
       const digestRobot = probe.robot ?? requirements.robot;
 
-      if (explicitDigest) {
-        if (!TOOL_CONFIG_DIGEST_RE.test(explicitDigest)) {
-          digestComputeError = `Invalid expectedToolDigest '${explicitDigest}'.`;
-        } else {
-          expectedDigest = explicitDigest;
-        }
-      } else if (params.expectedToolManifest || requirements.toolId === 'default') {
+      if (params.expectedToolManifest || requirements.toolId === 'default') {
         const rawManifest = params.expectedToolManifest;
         const effectiveManifest: Record<string, any> =
           rawManifest && Object.keys(rawManifest).length > 0
             ? { ...rawManifest, ...(rawManifest.id ? {} : { id: requirements.toolId }) }
             : { id: 'default', kind: 'gripper' };
         try {
-          expectedDigest = computeToolConfigDigestSync(effectiveManifest, digestRobot, null, {
+          computedManifestDigest = computeToolConfigDigestSync(effectiveManifest, digestRobot, null, {
             toolXml: params.expectedToolXml ?? null,
           });
         } catch (err: any) {
           digestComputeError = String(err?.message ?? err);
         }
+        if (
+          !digestComputeError &&
+          rawManifest &&
+          (rawManifest as any).config_digest !== undefined &&
+          (rawManifest as any).config_digest !== null
+        ) {
+          const advertisedRaw = (rawManifest as any).config_digest;
+          const advertised = typeof advertisedRaw === 'string' ? advertisedRaw.trim() : '';
+          if (
+            !TOOL_CONFIG_DIGEST_RE.test(advertised) ||
+            (computedManifestDigest && advertised !== computedManifestDigest)
+          ) {
+            digestComputeError = `Local manifest config_digest '${String(advertisedRaw)}' does not match recomputed canonical digest '${computedManifestDigest}' for '${requirements.toolId}'.`;
+          }
+        }
+      }
+
+      if (!digestComputeError && explicitDigest) {
+        if (!TOOL_CONFIG_DIGEST_RE.test(explicitDigest)) {
+          digestComputeError = `Invalid expectedToolDigest '${explicitDigest}'.`;
+        } else if (computedManifestDigest && explicitDigest !== computedManifestDigest) {
+          digestComputeError = `Explicit expectedToolDigest '${explicitDigest}' conflicts with recomputed manifest digest '${computedManifestDigest}' for '${requirements.toolId}'.`;
+        } else {
+          expectedDigest = explicitDigest;
+        }
+      } else if (!digestComputeError) {
+        expectedDigest = computedManifestDigest;
       }
 
       if (digestComputeError) {
