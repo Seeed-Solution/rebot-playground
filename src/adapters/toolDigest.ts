@@ -181,6 +181,37 @@ export function getBaseCheckPointsForRobot(robotId: unknown): ReadonlyArray<[num
 }
 
 /**
+ * Deduplicate 3D check points using 32-bit float tolerance (1e-6 m per axis),
+ * matching `ArmConfig::rebuild_effective_check_points` in `rebot-armd-public/src/model.rs`.
+ */
+export function dedupePointsF32Tol(
+  points: ReadonlyArray<ReadonlyArray<number>>
+): Array<[number, number, number]> {
+  const effective: Array<[number, number, number]> = [];
+  const f32Keys: Array<[number, number, number]> = [];
+  for (const pt of points) {
+    const x = Number(pt[0]);
+    const y = Number(pt[1]);
+    const z = Number(pt[2]);
+    const f0 = Math.fround(x);
+    const f1 = Math.fround(y);
+    const f2 = Math.fround(z);
+    if (
+      !f32Keys.some(
+        (e) =>
+          Math.abs(Math.fround(e[0] - f0)) <= 1e-6 &&
+          Math.abs(Math.fround(e[1] - f1)) <= 1e-6 &&
+          Math.abs(Math.fround(e[2] - f2)) <= 1e-6
+      )
+    ) {
+      f32Keys.push([f0, f1, f2]);
+      effective.push([x, y, z]);
+    }
+  }
+  return effective;
+}
+
+/**
  * Compute the deduplicated 5-layer union count (`base + tcp_offset + physical_contact_end_m + extra_check_points_end_m`)
  * identically to `ArmConfig::rebuild_effective_check_points` in `rebot-armd-public/src/model.rs`.
  */
@@ -205,39 +236,24 @@ export function countEffectiveCheckPointsEndM(
   if (basePoints.length === 0 && !hasTcp && !hasPc && extraPoints.length === 0) {
     return 0;
   }
-  const effective: Array<[number, number, number]> = [];
-  const pushUnique = (pt: [number, number, number]) => {
-    const f0 = Math.fround(pt[0]);
-    const f1 = Math.fround(pt[1]);
-    const f2 = Math.fround(pt[2]);
-    if (
-      !effective.some(
-        (e) =>
-          Math.abs(Math.fround(e[0] - f0)) <= 1e-6 &&
-          Math.abs(Math.fround(e[1] - f1)) <= 1e-6 &&
-          Math.abs(Math.fround(e[2] - f2)) <= 1e-6
-      )
-    ) {
-      effective.push([f0, f1, f2]);
-    }
-  };
+  const combined: Array<[number, number, number]> = [];
   for (const p of basePoints) {
-    pushUnique([Number(p[0]), Number(p[1]), Number(p[2])]);
+    combined.push([Number(p[0]), Number(p[1]), Number(p[2])]);
   }
   if (hasTcp) {
-    pushUnique([tx, ty, tz]);
+    combined.push([tx, ty, tz]);
   }
   if (hasPc && physicalContactEndM) {
-    pushUnique([
+    combined.push([
       Number(physicalContactEndM[0]),
       Number(physicalContactEndM[1]),
       Number(physicalContactEndM[2]),
     ]);
   }
   for (const p of extraPoints) {
-    pushUnique([Number(p[0]), Number(p[1]), Number(p[2])]);
+    combined.push([Number(p[0]), Number(p[1]), Number(p[2])]);
   }
-  return effective.length;
+  return dedupePointsF32Tol(combined).length;
 }
 
 const MANIFEST_TOP_KEYS = new Set([

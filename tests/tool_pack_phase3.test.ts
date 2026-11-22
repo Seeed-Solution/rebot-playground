@@ -10,6 +10,7 @@ import {
   computeToolConfigDigest,
   computeToolConfigDigestSync,
   countEffectiveCheckPointsEndM,
+  dedupePointsF32Tol,
   resolveEffectiveToolTcpOffset,
   toMicroInt,
   validateArmdOverlay,
@@ -3751,21 +3752,20 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
     );
     expect(rsTools.map((x) => x.id)).toEqual(['default', 'rs_ok_suction']);
 
-    // m3: Controls toolPanel rejects explicit tool_packs: null or [] with tool-packs-empty-error (no legacy fallback)
-    if (typeof document !== 'undefined') {
-      const slotForNullPacks = buildSlotControls('tool', {
-        bundle: { ...coffeeBundle, tool_packs: null as any },
-        config: { programId: 'level1_coffee', toolId: 'default', speedScale: 0.3, keepoutActive: true },
-        controls: ALL_CONTROLS,
-        availableTools: ['default', 'wide_cup_gripper'],
-        running: false,
-        onConfigChange: () => {},
-        onReset: () => {},
-      } as any);
-      expect(
-        slotForNullPacks.some((elNode) => elNode.outerHTML.includes('tool-packs-empty-error'))
-      ).toBe(true);
-    }
+    // m-1: Controls toolPanel unconditionally executes under withDom and rejects explicit tool_packs: null and [] with tool-packs-empty-error
+    withDom(() => {
+      for (const badToolPacks of [null as any, [] as any]) {
+        const rootForBadPacks = buildSlotControls('tool', {
+          bundle: { ...coffeeBundle, tool_packs: badToolPacks },
+          config: { programId: 'level1_coffee', toolId: 'default', speedScale: 0.3, keepoutActive: true },
+          controls: ALL_CONTROLS,
+          availableTools: ['default', 'wide_cup_gripper'],
+          disabled: false,
+          onChange: () => {},
+        } as any) as unknown as MockNode;
+        expect(collectTestIds(rootForBadPacks)).toContain('tool-packs-empty-error');
+      }
+    });
 
     // --- 3. M10 in ArmdCoreWasm ---
     const publicWasmPath = path.resolve(process.cwd(), 'public/wasm/armd_core.wasm');
@@ -4165,7 +4165,7 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
         wsSentByUrl.filter((s) => s.url.includes('192.168.42.30') && s.msg.type === 'acquire_lease')
       ).toHaveLength(0);
 
-      // B2: emergencyStop captures epGen & targetBaseUrl before stop(); switching A -> B mid-stop sends 0 e_stop to B
+      // B2: emergencyStop captures epGen, targetBaseUrl & auth headers before stop(); switching A -> B mid-stop still sends 1 e_stop to A and 0 to B
       await adapter.init('./', { apiBaseUrl: 'http://192.168.42.40:8765' });
       await adapter.acquireLease(false);
       httpReqs.length = 0;
@@ -4176,6 +4176,9 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
       delayStopAck = false;
       releaseStopAck?.();
       await estopPromise;
+      expect(
+        httpReqs.filter((r) => r.url.includes('192.168.42.40') && r.url.includes('safety/e_stop'))
+      ).toHaveLength(1);
       expect(
         httpReqs.filter((r) => r.url.includes('192.168.42.50') && r.url.includes('safety/e_stop'))
       ).toHaveLength(0);
@@ -4266,5 +4269,465 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  it('enforces Codex R4 B-1, B-2, M-3, M-4, M-5, M-6 in ArmdLiveAdapter', async () => {
+    const coffeeBundle = readBundle('level1_coffee');
+    const pcbBundle = readBundle('level3_pcb');
+    const finrayManifest = SOFT_FINRAY_TOOL_FIXTURE;
+    const finrayDigest = await computeToolConfigDigest(finrayManifest, 'b601dm');
+    const finrayCoffee: BundleFile = {
+      ...coffeeBundle,
+      tool_id: 'soft_finray_gripper',
+      tool_manifest: finrayManifest,
+      tool_packs: {
+        ...(coffeeBundle.tool_packs ?? {}),
+        soft_finray_gripper: {
+          config_digest: finrayDigest,
+          tool_manifest: { ...finrayManifest, config_digest: finrayDigest },
+        },
+      },
+    };
+    const finrayPcb: BundleFile = {
+      ...pcbBundle,
+      tool_id: 'soft_finray_gripper',
+      tool_manifest: finrayManifest,
+      tool_packs: {
+        ...(pcbBundle.tool_packs ?? {}),
+        soft_finray_gripper: {
+          config_digest: finrayDigest,
+          tool_manifest: { ...finrayManifest, config_digest: finrayDigest },
+        },
+      },
+    };
+
+    const origFetch = globalThis.fetch;
+    const origWs = (globalThis as any).WebSocket;
+    const wsSentByUrl: Array<{ url: string; msg: any }> = [];
+    const httpReqs: Array<{ url: string; method: string; headers?: any; body?: string }> = [];
+    let delayActivate = false;
+    let releaseActivate: (() => void) | null = null;
+    let delayLeaseAck = false;
+    let releaseLeaseAck: (() => void) | null = null;
+    let delayStopAck = false;
+    let releaseStopAck: (() => void) | null = null;
+    let delayWsOpen = false;
+    let releaseWsOpen: (() => void) | null = null;
+
+    class R4StubWs {
+      static OPEN = 1;
+      public readyState = 0;
+      public onopen: ((ev?: any) => void) | null = null;
+      public onmessage: ((ev: { data: string }) => void) | null = null;
+      public onclose: (() => void) | null = null;
+      public onerror: ((ev?: any) => void) | null = null;
+      public url: string;
+      private listeners = new Map<string, Array<(ev?: any) => void>>();
+
+      constructor(url: string) {
+        this.url = url;
+        if (!delayWsOpen) {
+          setTimeout(() => {
+            this.readyState = 1;
+            this.fire('open', {});
+          }, 0);
+        } else {
+          releaseWsOpen = () => {
+            this.readyState = 1;
+            this.fire('open', {});
+          };
+        }
+      }
+
+      addEventListener(type: string, fn: (ev?: any) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+
+      removeEventListener(type: string, fn: (ev?: any) => void) {
+        const list = this.listeners.get(type) ?? [];
+        this.listeners.set(type, list.filter((f) => f !== fn));
+      }
+
+      private fire(type: string, ev: any) {
+        if (type === 'open') this.onopen?.(ev);
+        if (type === 'message') this.onmessage?.(ev);
+        if (type === 'close') this.onclose?.(ev);
+        if (type === 'error') this.onerror?.(ev);
+        for (const fn of this.listeners.get(type) ?? []) fn(ev);
+      }
+
+      send(raw: string) {
+        const msg = JSON.parse(raw);
+        wsSentByUrl.push({ url: this.url, msg });
+        if (msg.type === 'auth') {
+          this.fire('message', {
+            data: JSON.stringify({ type: 'auth_ack', seq: msg.seq, ok: true, role: 'operator' }),
+          });
+          return;
+        }
+        if (msg.type === 'acquire_lease') {
+          const emitAck = () =>
+            this.fire('message', {
+              data: JSON.stringify({
+                type: 'lease_granted',
+                seq: msg.seq,
+                generation: 11,
+                client_id: msg.client_id,
+              }),
+            });
+          if (delayLeaseAck) {
+            releaseLeaseAck = emitAck;
+          } else {
+            queueMicrotask(emitAck);
+          }
+          return;
+        }
+        if (msg.type === 'command') {
+          const emitCmdAck = () =>
+            this.fire('message', {
+              data: JSON.stringify({
+                type: 'command_ack',
+                request_id: msg.request_id,
+                ok: true,
+                revision: 1,
+              }),
+            });
+          if (msg.path === '/api/v1/motion/stop' && delayStopAck) {
+            releaseStopAck = emitCmdAck;
+          } else {
+            setTimeout(emitCmdAck, 0);
+          }
+        }
+      }
+
+      close() {
+        this.readyState = 3;
+      }
+    }
+
+    try {
+      (globalThis as any).WebSocket = R4StubWs;
+      globalThis.fetch = (async (input: any, init?: RequestInit) => {
+        const u = String(input);
+        const method = init?.method ?? 'GET';
+        const body = typeof init?.body === 'string' ? init.body : undefined;
+        httpReqs.push({ url: u, method, headers: init?.headers, body });
+        if (u.includes('/api/v1/auth/unlock')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ ok: true, role: 'operator', token: 'tok-endpoint-A', expires_in_s: 1800 }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/safety/describe')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ device: { follower: 'sim' }, limits: {}, hardware: {} }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/activate')) {
+          if (delayActivate) {
+            await new Promise<void>((res) => {
+              releaseActivate = res;
+            });
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/state')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              mode: 'sim',
+              active_scene: 'coffee_kiosk',
+              active_tool: 'soft_finray_gripper',
+              robot: 'b601dm',
+              positions: [0, 0, 0, 0, 0, 1.57, 0],
+              io: {},
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/bundle')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              robot: 'b601dm',
+              active_scene: 'coffee_kiosk',
+              active_tool: 'soft_finray_gripper',
+              tool_manifest: finrayManifest,
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/observation')) {
+          return { ok: true, status: 200, json: async () => ({ epoch_id: 901, io: {} }) } as Response;
+        }
+        if (u.includes('/api/v1/workspace/keepout')) {
+          return { ok: true, status: 200, json: async () => ({ revision: 1, boxes: [] }) } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+      }) as typeof fetch;
+
+      const adapter = new ArmdLiveAdapter();
+      await adapter.init('./', { apiBaseUrl: 'http://192.168.42.61:8765' });
+
+      // B-1: Switching bundle inside runCycle onProgress aborts immediately with PLAN_STALE and emits 0 motion/gripper commands after home
+      await adapter.loadBundle(finrayCoffee, 42);
+      await adapter.setConfig({
+        programId: 'template_coffee',
+        toolId: 'soft_finray_gripper',
+        speedScale: 0.3,
+        keepoutActive: false,
+      });
+      wsSentByUrl.length = 0;
+      const b1CycleRes = await adapter.runCycle(() => {
+        void adapter.loadBundle(finrayPcb, 42, { skipRemoteActivate: true });
+      });
+      expect(b1CycleRes.success).toBe(false);
+      expect(b1CycleRes.code).toBe('PLAN_STALE');
+      const sentCmdPaths = wsSentByUrl
+        .filter((s) => s.msg.type === 'command')
+        .map((s) => s.msg.path);
+      expect(sentCmdPaths).not.toContain('/api/v1/action/gripper');
+      expect(sentCmdPaths).not.toContain('/api/v1/action/move_to_pose');
+      expect(sentCmdPaths).not.toContain('/api/v1/action/place');
+
+      // B-1 + M-4: runSandboxBlocksLive onProgress bundle switch aborts with PLAN_STALE & 0 block motions;
+      // mutating onBlockStart arg or caller's bundle keepout_boxes mid-run does not affect executed poses/keepouts
+      await adapter.loadBundle(finrayCoffee, 42);
+      wsSentByUrl.length = 0;
+      const b1BlocksRes = await adapter.runSandboxBlocksLive(
+        [{ id: 'b1', kind: 'move_pose', pose: 'scan' }],
+        { programId: 'template_coffee', toolId: 'soft_finray_gripper', speedScale: 0.3, keepoutActive: false },
+        {
+          onProgress: () => {
+            void adapter.loadBundle(finrayPcb, 42, { skipRemoteActivate: true });
+          },
+        }
+      );
+      expect(b1BlocksRes.success).toBe(false);
+      expect(b1BlocksRes.code).toBe('PLAN_STALE');
+      expect(
+        wsSentByUrl.filter((s) => s.msg.type === 'command' && s.msg.path === '/api/v1/action/move_to_pose')
+      ).toHaveLength(0);
+
+      const mutableKeepoutBundle: BundleFile = structuredClone(finrayCoffee);
+      mutableKeepoutBundle.scene_manifest = {
+        ...(mutableKeepoutBundle.scene_manifest ?? {}),
+        keepout_boxes: [
+          { name: 'orig_box', min_m: [0.1, 0.1, 0.0], max_m: [0.2, 0.2, 0.2] },
+        ],
+      };
+      await adapter.loadBundle(mutableKeepoutBundle, 42);
+      wsSentByUrl.length = 0;
+      const m4Res = await adapter.runSandboxBlocksLive(
+        [{ id: 'b_keep', kind: 'move_pose', pose: 'scan' }],
+        { programId: 'template_coffee', toolId: 'soft_finray_gripper', speedScale: 0.3, keepoutActive: true },
+        {
+          onBlockStart: (_idx, blkArg) => {
+            (blkArg as any).pose = 'tampered_callback_pose';
+            mutableKeepoutBundle.scene_manifest!.keepout_boxes![0].min_m = [0.99, 0.99, 0.99];
+          },
+        }
+      );
+      expect(m4Res.success).toBe(true);
+      const keepoutWrite = wsSentByUrl.find(
+        (s) => s.msg.type === 'command' && s.msg.path === '/api/v1/workspace/keepout'
+      );
+      expect(keepoutWrite?.msg.body.boxes.some((b: any) => b.name === 'orig_box' && b.min_m[0] === 0.1)).toBe(true);
+      expect(
+        wsSentByUrl.some((s) => s.msg.type === 'command' && s.msg.body?.name === 'tampered_callback_pose')
+      ).toBe(false);
+
+      // M-3: Bundle change mid-acquireLease releases newly acquired lease & clears heartbeat immediately
+      await adapter.loadBundle(finrayCoffee, 42);
+      wsSentByUrl.length = 0;
+      delayLeaseAck = true;
+      const m3CycleP = adapter.runCycle();
+      await new Promise((r) => setTimeout(r, 15));
+      await adapter.loadBundle(finrayPcb, 42, { skipRemoteActivate: true });
+      delayLeaseAck = false;
+      releaseLeaseAck?.();
+      const m3CycleRes = await m3CycleP;
+      expect(m3CycleRes.success).toBe(false);
+      expect(m3CycleRes.code).toBe('PLAN_STALE');
+      expect(adapter.getGeneration()).toBe(0);
+      expect((adapter as any).heartbeatTimer).toBeNull();
+      expect(wsSentByUrl.some((s) => s.msg.type === 'release_lease')).toBe(true);
+
+      // M-6: Out-of-order loadBundle (slow remote activate A followed by fast skipRemoteActivate B) keeps B active
+      await adapter.init('./', { apiBaseUrl: 'http://192.168.42.62:8765' });
+      delayActivate = true;
+      const slowActivateA = adapter.loadBundle(finrayCoffee, 42);
+      await new Promise((r) => setTimeout(r, 10));
+      await adapter.loadBundle(finrayPcb, 42, { skipRemoteActivate: true });
+      delayActivate = false;
+      releaseActivate?.();
+      await slowActivateA;
+      expect(adapter.getCurrentBundle()?.scene_id).toBe(finrayPcb.scene_id);
+      expect(adapter.getConfirmedBundle()).toBeNull();
+
+      // M-5: Default-arg acquireLease() and stop() reject/abort when endpoint changes during ensureWsConnected
+      (adapter as any).ws = null;
+      delayWsOpen = true;
+      const leaseNoArgP = adapter.acquireLease();
+      adapter.configureEndpoint('http://192.168.42.63:8765');
+      delayWsOpen = false;
+      releaseWsOpen?.();
+      await expect(leaseNoArgP).rejects.toMatchObject({ code: 'ENDPOINT_CHANGED' });
+      expect(
+        wsSentByUrl.filter((s) => s.url.includes('192.168.42.63') && s.msg.type === 'acquire_lease')
+      ).toHaveLength(0);
+
+      await adapter.init('./', { apiBaseUrl: 'http://192.168.42.64:8765' });
+      await adapter.acquireLease(false);
+      wsSentByUrl.length = 0;
+      const stopNoArgP = adapter.stop();
+      adapter.configureEndpoint('http://192.168.42.65:8765');
+      await stopNoArgP;
+      expect(
+        wsSentByUrl.filter((s) => s.url.includes('192.168.42.65') && s.msg.path === '/api/v1/motion/stop')
+      ).toHaveLength(0);
+
+      // B-2 with operator token: emergencyStop still POSTs safety/e_stop to captured endpoint A with A's auth token even after A->B mid-stop
+      await adapter.init('./', { apiBaseUrl: 'http://192.168.42.66:8765' });
+      const unlockRes = await adapter.unlockOperator('1234');
+      expect(unlockRes.ok).toBe(true);
+      await adapter.acquireLease(false);
+      httpReqs.length = 0;
+      delayStopAck = true;
+      const estopAuthP = adapter.emergencyStop();
+      await new Promise((r) => setTimeout(r, 15));
+      adapter.configureEndpoint('http://192.168.42.67:8765');
+      delayStopAck = false;
+      releaseStopAck?.();
+      await estopAuthP;
+      const aEstopReqs = httpReqs.filter((r) => r.url.includes('192.168.42.66') && r.url.includes('safety/e_stop'));
+      const bEstopReqs = httpReqs.filter((r) => r.url.includes('192.168.42.67') && r.url.includes('safety/e_stop'));
+      expect(aEstopReqs).toHaveLength(1);
+      expect((aEstopReqs[0].headers as any)?.Authorization).toBe('Bearer tok-endpoint-A');
+      expect(bEstopReqs).toHaveLength(0);
+
+      await adapter.destroy();
+    } finally {
+      globalThis.fetch = origFetch;
+      (globalThis as any).WebSocket = origWs;
+    }
+  });
+
+  it('enforces Codex R4 M-1, M-2, M-7, M-8, M-9 in PhysicsEngineWorker, ArmdCoreWasm, toolDigest, and synced bundles', async () => {
+    const coffeeBundle = readBundle('level1_coffee');
+    const pcbBundle = readBundle('level3_pcb');
+    const wasmBytes = fs.readFileSync(path.resolve(process.cwd(), 'public/wasm/armd_core.wasm'));
+
+    // M-8: All synced bundles have 0 degree-based euler attributes in mjcf_xml
+    for (const dir of fs.readdirSync(BUNDLES_DIR).sort()) {
+      const p = path.join(BUNDLES_DIR, dir, 'bundle.json');
+      if (!fs.existsSync(p)) continue;
+      const b = JSON.parse(fs.readFileSync(p, 'utf8')) as BundleFile;
+      expect(b.mjcf_xml).not.toMatch(/euler="(?:0 90 0|0 0 -?45)"/);
+    }
+
+    // M-7: Raw callJson({ op: 'set_keepout' }) & callJson({ op: 'set_tool_envelope' }) enforce TS full-envelope checkWorkspaceSync
+    const core = await ArmdCoreWasm.loadFromBytes(wasmBytes);
+    core.versionSync();
+    core.initProfileSync('b601dm');
+    const q0 = [0.0, -1.167, -1.565, 1.435, 0.0, Math.PI / 2];
+    const fk = core.fkPoseSync(q0, false);
+    const overflowPts: [number, number, number][] = [
+      [0.03, 0.06, 0.02],
+      [0.03, 0.06, -0.02],
+      [0.03, -0.06, 0.02],
+      [0.03, -0.06, -0.02],
+      [0.05, 0.06, 0.02],
+      [0.05, 0.06, -0.02],
+      [0.05, -0.06, 0.02],
+      [0.05, -0.06, -0.02],
+      [0.04, 0.0, 0.0], // strictly interior to AABB; only caught when TS full-envelope checkWorkspaceSync runs
+    ];
+    const envViaCallJson = core.callJson({
+      op: 'set_tool_envelope',
+      tcp_offset: [0.02, 0, 0],
+      extra_check_points_end_m: overflowPts,
+    });
+    expect(envViaCallJson.ok).toBe(true);
+    const interiorPt = overflowPts[8];
+    const r = fk.rot_mat!;
+    const wx = fk.xyz![0] + r[0][0] * interiorPt[0] + r[0][1] * interiorPt[1] + r[0][2] * interiorPt[2];
+    const wy = fk.xyz![1] + r[1][0] * interiorPt[0] + r[1][1] * interiorPt[1] + r[1][2] * interiorPt[2];
+    const wz = fk.xyz![2] + r[2][0] * interiorPt[0] + r[2][1] * interiorPt[1] + r[2][2] * interiorPt[2];
+    const koViaCallJson = core.callJson({
+      op: 'set_keepout',
+      boxes: [{ name: 'raw_calljson_box', min_m: [wx - 0.005, wy - 0.005, wz - 0.005], max_m: [wx + 0.005, wy + 0.005, wz + 0.005] }],
+    });
+    expect(koViaCallJson.ok).toBe(true);
+    const wsCheck = core.checkWorkspaceSync(q0);
+    expect(wsCheck.ok).toBe(true);
+    expect(wsCheck.violated).toBe(true);
+    expect(wsCheck.worst?.keepout).toBe(true);
+
+    // M-9: f32 tolerance dedupe collapses [-1e-14, 0, 0] and [1e-6, 0, 0] cleanly so 17 points -> 16 (or <= MAX_EXTRA_CHECK_POINTS) consistently
+    const f32DupPoints: [number, number, number][] = [
+      [-1e-14, 0.0, 0.0],
+      [1e-6, 0.0, 0.0],
+    ];
+    for (let i = 1; i <= 15; i++) {
+      f32DupPoints.push([0.05, i * 0.01, 0.0]);
+    }
+    expect(dedupePointsF32Tol(f32DupPoints)).toHaveLength(16);
+    expect(countEffectiveCheckPointsEndM([], [0, 0, 0], f32DupPoints)).toBe(16);
+    expect(core.setToolEnvelopeSync([0, 0, 0], f32DupPoints, []).ok).toBe(true);
+
+    // M-1 & M-2: PhysicsEngineWorker rejects malformed keepout shapes & f32-degenerate bounds BEFORE initProfileSync/hotSwapTool, preserving prior state
+    const worker = new PhysicsEngineWorker();
+    await worker.init('./public');
+    await worker.loadBundle(coffeeBundle, 42);
+    (worker as any).stepSimulation(worker.getSnapshot().positions, 0.02);
+    const tBefore = worker.getSnapshot().simTimeS;
+    expect(tBefore).toBeGreaterThan(0);
+
+    const malformedKeepouts: any[] = [
+      { keepout_boxes: {} }, // non-array
+      { keepout_boxes: [{ name: 'short_vec', min_m: [0.1, 0.2], max_m: [0.2, 0.3, 0.4] }] },
+      { keepout_boxes: [{ name: 'long_vec', min_m: [0.1, 0.2, 0.3, 0.4], max_m: [0.2, 0.3, 0.4] }] },
+      { keepout_boxes: [{ name: 'str_coerce', min_m: ['0.1', 0.2, 0.3], max_m: [0.2, 0.3, 0.4] }] },
+      { keepout_boxes: [{ name: 'missing_max', min_m: [0.1, 0.2, 0.3] }] },
+      { keepout_boxes: [{ name: 'f32_degen', min_m: [1.0, 0.0, 0.0], max_m: [1.000000001, 0.5, 0.5] }] },
+    ];
+    for (const badSm of malformedKeepouts) {
+      await expect(
+        worker.loadBundle(
+          {
+            ...coffeeBundle,
+            scene_manifest: { ...(coffeeBundle.scene_manifest ?? {}), ...badSm },
+          },
+          42
+        )
+      ).rejects.toThrow();
+      (worker as any).stepSimulation(worker.getSnapshot().positions, 0.01);
+      expect(worker.getSnapshot().simTimeS).toBeGreaterThan(tBefore);
+    }
+
+    // M-2 in setConfig: f32-degenerate customKeepoutBoxes rejects BEFORE hotSwapTool
+    const tBeforeCfg = worker.getSnapshot().simTimeS;
+    await expect(
+      worker.setConfig({
+        programId: 'level1_coffee',
+        toolId: 'wide_cup_gripper',
+        speedScale: 0.3,
+        keepoutActive: true,
+        customKeepoutBoxes: [{ name: 'f32_degen_cfg', min: [1.0, 0.0, 0.0], max: [1.000000001, 0.5, 0.5] }],
+      })
+    ).rejects.toThrow();
+    expect((worker as any).activeToolId).toBe('default');
+    (worker as any).stepSimulation(worker.getSnapshot().positions, 0.01);
+    expect(worker.getSnapshot().simTimeS).toBeGreaterThan(tBeforeCfg);
+
+    // M-8 startup loadBundle on level3_pcb keeps zero stale degree-based eulers
+    await worker.loadBundle(pcbBundle, 42);
+    expect((worker as any).activeToolId).toBe('suction');
   });
 });

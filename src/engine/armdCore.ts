@@ -4,7 +4,7 @@
  */
 
 import type { KeepoutBoxSpec } from '../adapters/types.ts';
-import { MAX_CHECK_POINT_NORM_M } from '../adapters/toolDigest.ts';
+import { MAX_CHECK_POINT_NORM_M, dedupePointsF32Tol } from '../adapters/toolDigest.ts';
 
 export interface ArmdVersionResponse {
   ok: boolean;
@@ -177,6 +177,10 @@ export class ArmdCoreWasm {
   private rejectedPathIds = new Set<number>();
   private allowRawSamplePath = false;
   private allowRawPlanCartesian = false;
+  private allowRawInitProfile = false;
+  private allowRawSetKeepout = false;
+  private allowRawSetToolEnvelope = false;
+  private allowRawCheckWorkspace = false;
   private lastToolEnvelopeState: {
     tcpOffset: [number, number, number];
     permanentPointsEndM: [number, number, number][];
@@ -244,12 +248,56 @@ export class ArmdCoreWasm {
    */
   public callJson<T = any>(req: unknown): T {
     if (req && typeof req === 'object') {
-      const op = (req as any).op;
+      const r = req as any;
+      const op = r.op;
+      if (op === 'init_profile' && !this.allowRawInitProfile) {
+        return this.initProfileSync(
+          r.robot ?? 'b601dm',
+          r.config_json ?? undefined,
+          r.urdf_xml ?? undefined
+        ) as T;
+      }
+      if (op === 'set_keepout' && !this.allowRawSetKeepout) {
+        if (!Array.isArray(r.boxes)) {
+          return {
+            ok: false,
+            code: 'INVALID_COMMAND',
+            message: 'boxes must be an array',
+          } as T;
+        }
+        return this.setKeepoutSync(r.boxes) as T;
+      }
+      if (op === 'set_tool_envelope' && !this.allowRawSetToolEnvelope) {
+        const permRaw = r.permanent_tool_check_points_end_m ?? r.extra_check_points_end_m ?? [];
+        const transRaw = r.transient_payload_check_points_end_m ?? [];
+        if (!Array.isArray(permRaw) || !Array.isArray(transRaw)) {
+          return {
+            ok: false,
+            code: 'INVALID_COMMAND',
+            message: 'tool envelope check points must be arrays',
+          } as T;
+        }
+        return this.setToolEnvelopeSync(
+          r.tcp_offset,
+          permRaw as [number, number, number][],
+          transRaw as [number, number, number][]
+        ) as T;
+      }
+      if (op === 'check_workspace' && !this.allowRawCheckWorkspace) {
+        if (!Array.isArray(r.q_motor)) {
+          return {
+            ok: false,
+            code: 'INVALID_COMMAND',
+            message: 'q_motor must be an array',
+          } as T;
+        }
+        return this.checkWorkspaceSync(r.q_motor) as T;
+      }
       if (op === 'plan_cartesian' && !this.allowRawPlanCartesian) {
-        return this.planCartesianSync(req as ArmdPlanCartesianRequest) as T;
+        return this.planCartesianSync(r as ArmdPlanCartesianRequest) as T;
       }
       if (op === 'sample_path' && !this.allowRawSamplePath) {
-        const pid = (req as any).path_id;
+        const pid = r.path_id;
         if (typeof pid === 'number' && this.rejectedPathIds.has(pid)) {
           return {
             ok: false,
@@ -311,12 +359,18 @@ export class ArmdCoreWasm {
   }
 
   public initProfileSync(robot = 'b601dm', configJson?: any, urdfXml?: string): ArmdProfileResponse {
-    const res = this.callJson<ArmdProfileResponse>({
-      op: 'init_profile',
-      robot,
-      config_json: configJson ?? null,
-      urdf_xml: urdfXml ?? null,
-    });
+    this.allowRawInitProfile = true;
+    let res: ArmdProfileResponse;
+    try {
+      res = this.callJson<ArmdProfileResponse>({
+        op: 'init_profile',
+        robot,
+        config_json: configJson ?? null,
+        urdf_xml: urdfXml ?? null,
+      });
+    } finally {
+      this.allowRawInitProfile = false;
+    }
     if (res?.ok && Array.isArray(res.profile?.workspace?.check_points_end_m)) {
       this.baseCheckPointCount = res.profile!.workspace.check_points_end_m.length;
     }
@@ -340,15 +394,24 @@ export class ArmdCoreWasm {
   }
 
   public setKeepoutSync(boxes: KeepoutBoxSpec[]): ArmdKeepoutResponse {
+    if (!Array.isArray(boxes)) {
+      return { ok: false, code: 'INVALID_COMMAND', message: 'boxes must be an array' };
+    }
     const formattedBoxes = boxes.map((b) => ({
-      name: b.name,
-      min_m: b.min_m || b.min,
-      max_m: b.max_m || b.max,
+      name: b?.name,
+      min_m: b?.min_m || b?.min,
+      max_m: b?.max_m || b?.max,
     }));
-    const res = this.callJson<ArmdKeepoutResponse>({
-      op: 'set_keepout',
-      boxes: formattedBoxes,
-    });
+    this.allowRawSetKeepout = true;
+    let res: ArmdKeepoutResponse;
+    try {
+      res = this.callJson<ArmdKeepoutResponse>({
+        op: 'set_keepout',
+        boxes: formattedBoxes,
+      });
+    } finally {
+      this.allowRawSetKeepout = false;
+    }
     if (res?.ok) {
       const rawBoxes = Array.isArray(res.effective_boxes) ? res.effective_boxes : formattedBoxes;
       this.registeredKeepoutBoxes = rawBoxes
@@ -455,15 +518,7 @@ export class ArmdCoreWasm {
       }
     }
 
-    const merged: [number, number, number][] = [];
-    const seen = new Set<string>();
-    for (const pt of [...permanentPointsEndM, ...payloadPoints]) {
-      const key = `${pt[0]},${pt[1]},${pt[2]}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        merged.push(pt);
-      }
-    }
+    const merged = dedupePointsF32Tol([...permanentPointsEndM, ...payloadPoints]);
 
     if (this.layeredEnvelopeAbi) {
       return {
@@ -583,7 +638,13 @@ export class ArmdCoreWasm {
         permanent_tool_check_points_end_m: permanentPointsEndM,
         transient_payload_check_points_end_m: payloadPoints,
       };
-      const res = this.callJson<ArmdEnvelopeResponse>(req);
+      this.allowRawSetToolEnvelope = true;
+      let res: ArmdEnvelopeResponse;
+      try {
+        res = this.callJson<ArmdEnvelopeResponse>(req);
+      } finally {
+        this.allowRawSetToolEnvelope = false;
+      }
       if (res?.ok) {
         this.fullEnvelopePointsEndM = merged.map((pt) => [pt[0], pt[1], pt[2]]);
         this.legacyCompressedOverflow = false;
@@ -596,11 +657,17 @@ export class ArmdCoreWasm {
       return res;
     }
 
-    const res = this.callJson<ArmdEnvelopeResponse>({
-      op: 'set_tool_envelope',
-      tcp_offset: tcpOffset,
-      extra_check_points_end_m: legacyExtra,
-    });
+    this.allowRawSetToolEnvelope = true;
+    let res: ArmdEnvelopeResponse;
+    try {
+      res = this.callJson<ArmdEnvelopeResponse>({
+        op: 'set_tool_envelope',
+        tcp_offset: tcpOffset,
+        extra_check_points_end_m: legacyExtra,
+      });
+    } finally {
+      this.allowRawSetToolEnvelope = false;
+    }
     if (res?.ok) {
       this.fullEnvelopePointsEndM = merged.map((pt) => [pt[0], pt[1], pt[2]]);
       this.legacyCompressedOverflow = compressed;
@@ -912,10 +979,16 @@ export class ArmdCoreWasm {
 
   public checkWorkspaceSync(qMotor: number[]): ArmdCheckWorkspaceResponse {
     const q7 = qMotor.length >= 7 ? qMotor.slice(0, 7) : [...qMotor, ...new Array(7 - qMotor.length).fill(0)];
-    const res = this.callJson<ArmdCheckWorkspaceResponse>({
-      op: 'check_workspace',
-      q_motor: q7,
-    });
+    this.allowRawCheckWorkspace = true;
+    let res: ArmdCheckWorkspaceResponse;
+    try {
+      res = this.callJson<ArmdCheckWorkspaceResponse>({
+        op: 'check_workspace',
+        q_motor: q7,
+      });
+    } finally {
+      this.allowRawCheckWorkspace = false;
+    }
     if (!res?.ok || res.violated) {
       return res;
     }

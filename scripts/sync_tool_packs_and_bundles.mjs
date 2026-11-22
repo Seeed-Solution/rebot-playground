@@ -1,6 +1,41 @@
 import { execFileSync } from 'child_process';
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
+
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const WASM_PATH = path.resolve(SCRIPT_DIR, '../public/wasm/armd_core.wasm');
+
+let cachedCallJson = null;
+async function getArmdWasmCallJson() {
+  if (cachedCallJson) return cachedCallJson;
+  if (!fs.existsSync(WASM_PATH)) {
+    throw new Error(`Missing armd_core.wasm at ${WASM_PATH}`);
+  }
+  const wasmBytes = fs.readFileSync(WASM_PATH);
+  const compiled = await WebAssembly.instantiate(wasmBytes, {});
+  const instance = compiled.instance || compiled;
+  const ex = instance.exports;
+  cachedCallJson = (req) => {
+    const bytes = new TextEncoder().encode(JSON.stringify(req));
+    const ptr = ex.armd_alloc(bytes.length);
+    try {
+      new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
+      const res = ex.armd_call_json(ptr, bytes.length);
+      const rPtr = Number(res >> 32n);
+      const rLen = Number(res & 0xffffffffn);
+      try {
+        const outBytes = new Uint8Array(ex.memory.buffer, rPtr, rLen).slice();
+        return JSON.parse(new TextDecoder().decode(outBytes));
+      } finally {
+        ex.armd_free_result(rPtr, rLen);
+      }
+    } finally {
+      ex.armd_dealloc(ptr, bytes.length);
+    }
+  };
+  return cachedCallJson;
+}
 
 const DEFAULT_TOOLS_DIR = path.resolve('../rebot-companion/rebot_companion/scenes/builtin/tools');
 const TOOLS_DIR = path.resolve(process.env.REBOT_TOOLS_DIR || DEFAULT_TOOLS_DIR);
@@ -197,10 +232,39 @@ for (const name of bundleNames) {
   }
 
   if (name === 'level1_coffee' || name === 'level2_speed' || name === 'template_coffee') {
-    for (const k of ['scene_world_xml', 'mjcf_xml']) {
-      if (bundle[k]) {
-        bundle[k] = stabilizeCoffeeCylinders(bundle[k]);
-      }
+    if (bundle.scene_world_xml) {
+      bundle.scene_world_xml = stabilizeCoffeeCylinders(bundle.scene_world_xml);
+    }
+  }
+
+  const activeToolId = typeof bundle.tool_id === 'string' ? bundle.tool_id.trim() : '';
+  const activePack = activeToolId ? bundle.tool_packs?.[activeToolId] : null;
+  if (
+    bundle.base_xml &&
+    bundle.scene_world_xml &&
+    activeToolId &&
+    activeToolId !== 'default' &&
+    (activePack?.tool_xml || activePack?.tool_preset)
+  ) {
+    const callJson = await getArmdWasmCallJson();
+    const composeRes = callJson({
+      op: 'compose_mjcf',
+      base_xml: bundle.base_xml,
+      scene_world_xml: bundle.scene_world_xml,
+      tool_manifest: activePack.tool_manifest ?? bundle.tool_manifest,
+      tool_xml: activePack.tool_xml,
+      tool_preset: activePack.tool_preset,
+    });
+    const composedXml = composeRes?.mjcf_xml || composeRes?.xml;
+    if (!composeRes?.ok || typeof composedXml !== 'string' || !composedXml.trim()) {
+      throw new Error(
+        `WASM compose_mjcf failed for bundle '${name}' (tool='${activeToolId}'): ${composeRes?.message || composeRes?.code || 'unknown error'}`
+      );
+    }
+    bundle.mjcf_xml = composedXml;
+  } else if (name === 'level1_coffee' || name === 'level2_speed' || name === 'template_coffee') {
+    if (bundle.mjcf_xml) {
+      bundle.mjcf_xml = stabilizeCoffeeCylinders(bundle.mjcf_xml);
     }
   }
 

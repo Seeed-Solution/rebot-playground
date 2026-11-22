@@ -23,6 +23,7 @@ import {
   MAX_CHECK_POINT_NORM_M,
   MAX_EXTRA_CHECK_POINTS,
   checkVec3,
+  dedupePointsF32Tol,
   resolveEffectiveToolTcpOffset,
   validateArmdOverlay,
   validateManifestCollectionTypes,
@@ -1668,17 +1669,20 @@ export class PhysicsEngineWorker {
   }
 
   private cloneKeepoutBoxes(boxes: any): KeepoutBoxSpec[] {
-    if (!Array.isArray(boxes)) return [];
+    if (!Array.isArray(boxes)) {
+      throw new Error('Keep-out boxes must be an array.');
+    }
+    this.validateKeepoutBoxesPure(boxes);
     return boxes.map((b: any) => {
-      const minSrc = b.min ?? b.min_m ?? [0, 0, 0];
-      const maxSrc = b.max ?? b.max_m ?? [0, 0, 0];
+      const minSrc = b.min ?? b.min_m;
+      const maxSrc = b.max ?? b.max_m;
       const out: KeepoutBoxSpec = {
-        name: String(b.name ?? ''),
-        min: [Number(minSrc[0]), Number(minSrc[1]), Number(minSrc[2])],
-        max: [Number(maxSrc[0]), Number(maxSrc[1]), Number(maxSrc[2])],
+        name: String(b.name),
+        min: [minSrc[0], minSrc[1], minSrc[2]],
+        max: [maxSrc[0], maxSrc[1], maxSrc[2]],
       };
-      if (b.min_m) out.min_m = [Number(b.min_m[0]), Number(b.min_m[1]), Number(b.min_m[2])];
-      if (b.max_m) out.max_m = [Number(b.max_m[0]), Number(b.max_m[1]), Number(b.max_m[2])];
+      if (b.min_m !== undefined) out.min_m = [b.min_m[0], b.min_m[1], b.min_m[2]];
+      if (b.max_m !== undefined) out.max_m = [b.max_m[0], b.max_m[1], b.max_m[2]];
       return out;
     });
   }
@@ -1766,13 +1770,10 @@ export class PhysicsEngineWorker {
       transientPayloadPoints,
       'transient_payload_check_points_end_m'
     );
-    const unionKeys = new Set<string>();
-    for (const pt of [...permanentPoints, ...payloadPoints]) {
-      unionKeys.add(`${pt[0]},${pt[1]},${pt[2]}`);
-    }
-    if (unionKeys.size > MAX_EXTRA_CHECK_POINTS) {
+    const combinedPoints = dedupePointsF32Tol([...permanentPoints, ...payloadPoints]);
+    if (combinedPoints.length > MAX_EXTRA_CHECK_POINTS) {
       throw new Error(
-        `Combined tool envelope check points (${unionKeys.size}) exceed max ${MAX_EXTRA_CHECK_POINTS}`
+        `Combined tool envelope check points (${combinedPoints.length}) exceed max ${MAX_EXTRA_CHECK_POINTS}`
       );
     }
     if (this.armdCore) {
@@ -2031,15 +2032,29 @@ export class PhysicsEngineWorker {
     return true;
   }
 
-  private validateKeepoutBoxesPure(boxes: KeepoutBoxSpec[]): void {
+  private validateKeepoutBoxesPure(boxes: unknown): void {
     if (!Array.isArray(boxes)) {
       throw new Error('Keep-out boxes must be an array.');
     }
     if (boxes.length > MAX_KEEPOUT_BOXES) {
       throw new Error(`Keep-out box count (${boxes.length}) exceeds max limit of ${MAX_KEEPOUT_BOXES}.`);
     }
+    const assertVec3 = (vec: unknown, boxLabel: string, field: string): [number, number, number] => {
+      if (!Array.isArray(vec) || vec.length !== 3) {
+        throw new Error(`Keep-out box '${boxLabel}' ${field} must be an exact 3-element array.`);
+      }
+      for (let ax = 0; ax < 3; ax++) {
+        const v = vec[ax];
+        if (typeof v !== 'number' || !Number.isFinite(v)) {
+          throw new Error(
+            `Keep-out box '${boxLabel}' ${field}[${ax}] must be a finite number (got ${String(v)}).`
+          );
+        }
+      }
+      return vec as [number, number, number];
+    };
     for (let idx = 0; idx < boxes.length; idx++) {
-      const b = boxes[idx];
+      const b = boxes[idx] as any;
       if (!b || typeof b !== 'object' || Array.isArray(b)) {
         throw new Error(`Keep-out box [${idx}] must be an object.`);
       }
@@ -2047,23 +2062,35 @@ export class PhysicsEngineWorker {
       if (!name || name.length > 64) {
         throw new Error(`Keep-out box [${idx}] name must be 1..64 characters.`);
       }
+      if (b.min !== undefined) assertVec3(b.min, name, 'min');
+      if (b.min_m !== undefined) assertVec3(b.min_m, name, 'min_m');
+      if (b.max !== undefined) assertVec3(b.max, name, 'max');
+      if (b.max_m !== undefined) assertVec3(b.max_m, name, 'max_m');
       const min = b.min_m ?? b.min;
       const max = b.max_m ?? b.max;
-      if (!Array.isArray(min) || min.length !== 3 || !Array.isArray(max) || max.length !== 3) {
+      if (min === undefined || max === undefined) {
         throw new Error(`Keep-out box '${name}' must specify 3-element min and max bounds.`);
+      }
+      if (b.min !== undefined && b.min_m !== undefined) {
+        for (let ax = 0; ax < 3; ax++) {
+          if (b.min[ax] !== b.min_m[ax]) {
+            throw new Error(`Keep-out box '${name}' has conflicting min and min_m on axis ${ax}.`);
+          }
+        }
+      }
+      if (b.max !== undefined && b.max_m !== undefined) {
+        for (let ax = 0; ax < 3; ax++) {
+          if (b.max[ax] !== b.max_m[ax]) {
+            throw new Error(`Keep-out box '${name}' has conflicting max and max_m on axis ${ax}.`);
+          }
+        }
       }
       for (let ax = 0; ax < 3; ax++) {
         const lo = min[ax];
         const hi = max[ax];
-        if (
-          typeof lo !== 'number' ||
-          typeof hi !== 'number' ||
-          !Number.isFinite(lo) ||
-          !Number.isFinite(hi) ||
-          lo >= hi
-        ) {
+        if (lo >= hi || Math.fround(lo) >= Math.fround(hi)) {
           throw new Error(
-            `Keep-out box '${name}' has invalid bounds on axis ${ax}: require finite min < max (got ${String(lo)} >= ${String(hi)}).`
+            `Keep-out box '${name}' has invalid bounds on axis ${ax}: require finite f32 min < max (got ${String(lo)} >= ${String(hi)}).`
           );
         }
       }
@@ -2206,9 +2233,11 @@ export class PhysicsEngineWorker {
 
     const sm = bundle.scene_manifest || {};
     const tm = candidateActiveTm || {};
+    if (sm.keepout_boxes !== undefined) {
+      this.validateKeepoutBoxesPure(sm.keepout_boxes);
+    }
     const rawKeepoutBoxes = Array.isArray(sm.keepout_boxes) ? sm.keepout_boxes : [];
     const candidateBaseKeepouts = this.cloneKeepoutBoxes(rawKeepoutBoxes);
-    this.validateKeepoutBoxesPure(candidateBaseKeepouts);
     let candidateTemplatePatchedKeepouts = this.cloneKeepoutBoxes(rawKeepoutBoxes);
     const candidateTemplateId = this.resolveActiveTemplateId(bundle, null);
     const newPolicyKey = `${bundle.bundle_id}:${bundle.model_onnx_rel ?? ''}:${candidateVideoEmbedding?.encoderOnnxRel ?? ''}:${bundle.mjcf_xml?.length ?? 0}:${JSON.stringify(bundle.policy_manifest ?? null)}`;
@@ -2307,9 +2336,64 @@ export class PhysicsEngineWorker {
         normCfgScene,
         matchingCustomKeepouts
       );
-    } else if (candidateTemplateId) {
-      const defaultScene = defaultSandboxSceneForTemplate(candidateTemplateId);
-      candidateAppliedSceneKey = this.makeSandboxSceneKey(candidateTemplateId, defaultScene, []);
+    } else {
+      const hasExplicitPackAssets = Boolean(
+        bundleAny?.scene_digest ||
+          bundleAny?.tool_digest ||
+          (Array.isArray(bundleAny?.assets) && bundleAny.assets.length > 0) ||
+          (Array.isArray(bundleAny?.scene_assets) && bundleAny.scene_assets.length > 0) ||
+          (Array.isArray(bundleAny?.tool_assets) && bundleAny.tool_assets.length > 0)
+      );
+      const activePackEntry = bundle.tool_packs?.[cleanBundleToolId];
+      const activePreset =
+        !candidateToolXml && activePackEntry?.tool_preset
+          ? activePackEntry.tool_preset
+          : !candidateToolXml &&
+              (cleanBundleToolId === 'default' ||
+                cleanBundleToolId === 'suction' ||
+                cleanBundleToolId === 'screwdriver')
+            ? cleanBundleToolId
+            : undefined;
+      if (
+        this.armdCore &&
+        !hasExplicitPackAssets &&
+        bundle.base_xml &&
+        bundle.scene_world_xml &&
+        cleanBundleToolId !== 'default' &&
+        (candidateToolXml || activePreset)
+      ) {
+        validateMjcfXml(bundle.mjcf_xml);
+        const composeToolManifest =
+          tm && Object.keys(tm).length > 0
+            ? {
+                ...tm,
+                ...(tm.id ? {} : { id: cleanBundleToolId }),
+                tcp_offset: resolveEffectiveToolTcpOffset(tm, candidateToolXml, cleanBundleToolId),
+              }
+            : undefined;
+        const composeRes = this.armdCore.composeMjcfSync({
+          base_xml: bundle.base_xml,
+          scene_world_xml: this.ensureObjectCollisions(bundle.scene_world_xml),
+          tool_preset: activePreset,
+          tool_xml: candidateToolXml ?? undefined,
+          tool_manifest: composeToolManifest,
+        });
+        let recomposedXml = composeRes?.mjcf_xml || composeRes?.xml;
+        if (!composeRes?.ok || !recomposedXml) {
+          throw new Error(composeRes?.message || 'Failed to compose startup MJCF with active tool.');
+        }
+        if (tm && tm.tcp_offset !== undefined && tm.tcp_offset !== null) {
+          recomposedXml = this.enforceExplicitTcpSitePos(
+            recomposedXml,
+            resolveEffectiveToolTcpOffset(tm, candidateToolXml, cleanBundleToolId)
+          );
+        }
+        candidateEffectiveMjcfXml = recomposedXml;
+      }
+      if (candidateTemplateId) {
+        const defaultScene = defaultSandboxSceneForTemplate(candidateTemplateId);
+        candidateAppliedSceneKey = this.makeSandboxSceneKey(candidateTemplateId, defaultScene, []);
+      }
     }
 
     const mjcfInfo = validateMjcfXml(candidateEffectiveMjcfXml);
@@ -2910,7 +2994,7 @@ export class PhysicsEngineWorker {
     if (config.toolId && config.toolId !== this.activeToolId && this.currentBundle?.base_xml) {
       validatePackId(config.toolId, 'tool_id');
     }
-    if (config.customKeepoutBoxes) {
+    if (config.customKeepoutBoxes !== undefined) {
       this.validateKeepoutBoxesPure(config.customKeepoutBoxes);
     }
     if (nextTemplateId && this.rawSceneWorldXml) {
@@ -9279,17 +9363,11 @@ export class PhysicsEngineWorker {
     if (!Array.isArray(raw)) {
       throw new Error(`${label} must be an array of [x, y, z] points`);
     }
-    const pts: [number, number, number][] = [];
-    const seen = new Set<string>();
+    const validated: [number, number, number][] = [];
     for (let i = 0; i < raw.length; i++) {
-      const pt = checkVec3(raw[i], `${label}[${i}]`, MAX_CHECK_POINT_NORM_M);
-      const key = `${pt[0]},${pt[1]},${pt[2]}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        pts.push(pt);
-      }
+      validated.push(checkVec3(raw[i], `${label}[${i}]`, MAX_CHECK_POINT_NORM_M));
     }
-    return pts;
+    return dedupePointsF32Tol(validated);
   }
 
   private getPermanentToolEnvelopePoints(
@@ -9302,10 +9380,7 @@ export class PhysicsEngineWorker {
     if (pcRaw !== undefined && pcRaw !== null) {
       const pc = checkVec3(pcRaw, 'armd.physical_contact_end_m', MAX_CHECK_POINT_NORM_M);
       if (!isStock || pc[0] !== 0 || pc[1] !== 0 || pc[2] !== 0) {
-        const key = `${pc[0]},${pc[1]},${pc[2]}`;
-        if (!pts.some((p) => `${p[0]},${p[1]},${p[2]}` === key)) {
-          pts.push(pc);
-        }
+        return dedupePointsF32Tol([...pts, pc]);
       }
     }
     return pts;
@@ -9434,13 +9509,10 @@ export class PhysicsEngineWorker {
       transientPayloadPoints,
       'transient_payload_check_points_end_m'
     );
-    const unionKeys = new Set<string>();
-    for (const pt of [...permanentPoints, ...payloadPoints]) {
-      unionKeys.add(`${pt[0]},${pt[1]},${pt[2]}`);
-    }
-    if (unionKeys.size > MAX_EXTRA_CHECK_POINTS) {
+    const combinedPoints = dedupePointsF32Tol([...permanentPoints, ...payloadPoints]);
+    if (combinedPoints.length > MAX_EXTRA_CHECK_POINTS) {
       throw new Error(
-        `Combined tool envelope check points (${unionKeys.size}) exceed max ${MAX_EXTRA_CHECK_POINTS}`
+        `Combined tool envelope check points (${combinedPoints.length}) exceed max ${MAX_EXTRA_CHECK_POINTS}`
       );
     }
     const res = this.armdCore.setToolEnvelopeSync(tcpOffset, permanentPoints, payloadPoints);
