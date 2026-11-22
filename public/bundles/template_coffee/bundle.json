@@ -12,6 +12,7 @@
       "tool_preset": "default"
     },
     "screwdriver": {
+      "config_digest": "v1:aefb51d8f5467427998f38b8f1ce85eb7fd0afdd1c0c5e7ca3535cd08f519359",
       "tool_manifest": {
         "id": "screwdriver",
         "name": "Spindle Electric Screwdriver",
@@ -56,11 +57,13 @@
             "default": 0
           }
         ],
-        "assets": []
+        "assets": [],
+        "config_digest": "v1:aefb51d8f5467427998f38b8f1ce85eb7fd0afdd1c0c5e7ca3535cd08f519359"
       },
-      "tool_xml": "<mujoco model=\"builtin_screwdriver_tool\">\n  <worldbody>\n    <site name=\"driver_tcp\" pos=\"0.05061 -0.068 0\" size=\"0.002\"/>\n    <geom name=\"driver_housing\" type=\"cylinder\" pos=\"-0.035 -0.068 0\" euler=\"0 90 0\" size=\"0.022 0.040\"\n          rgba=\"0.20 0.24 0.28 1\"/>\n    <body name=\"driver_spindle\" pos=\"0.02861 -0.068 0\">\n      <joint name=\"spindle_joint\" type=\"hinge\" axis=\"1 0 0\" damping=\"0.1\"/>\n      <inertial pos=\"0 0 0\" mass=\"0.03\" diaginertia=\"1e-5 1e-5 1e-5\"/>\n      <geom name=\"driver_bit\" type=\"cylinder\" pos=\"0 0 0\" euler=\"0 90 0\" size=\"0.005 0.022\"\n            rgba=\"0.72 0.74 0.78 1\" friction=\"1.0 0.01 0.001\"/>\n    </body>\n  </worldbody>\n  <actuator>\n    <position name=\"m7_spindle\" joint=\"spindle_joint\" kp=\"10\" dampratio=\"1\" forcerange=\"-5 5\"/>\n  </actuator>\n</mujoco>"
+      "tool_xml": "<mujoco model=\"builtin_screwdriver_tool\">\n  <worldbody>\n    <site name=\"driver_tcp\" pos=\"0.05061 -0.068 0\" size=\"0.002\"/>\n    <geom name=\"driver_housing\" type=\"cylinder\" pos=\"-0.035 -0.068 0\" euler=\"0 90 0\" size=\"0.022 0.040\"\n          rgba=\"0.20 0.24 0.28 1\"/>\n    <body name=\"driver_spindle\" pos=\"0.02861 -0.068 0\">\n      <joint name=\"spindle_joint\" type=\"hinge\" axis=\"1 0 0\" damping=\"0.1\"/>\n      <inertial pos=\"0 0 0\" mass=\"0.03\" diaginertia=\"1e-5 1e-5 1e-5\"/>\n      <geom name=\"driver_bit\" type=\"cylinder\" pos=\"0 0 0\" euler=\"0 90 0\" size=\"0.005 0.022\"\n            rgba=\"0.72 0.74 0.78 1\" friction=\"1.0 0.01 0.001\"/>\n    </body>\n  </worldbody>\n  <actuator>\n    <position name=\"m7_spindle\" joint=\"spindle_joint\" kp=\"10\" dampratio=\"1\" forcerange=\"-5 5\"/>\n  </actuator>\n</mujoco>\n"
     },
     "suction": {
+      "config_digest": "v1:dccc56b1decbec1ac6b9615c1fad7f0c88420478e8de158aefa80a0074c1cb8b",
       "tool_manifest": {
         "id": "suction",
         "name": "Vacuum Suction End-Effector",
@@ -111,11 +114,13 @@
             "default": false
           }
         ],
-        "assets": []
+        "assets": [],
+        "config_digest": "v1:dccc56b1decbec1ac6b9615c1fad7f0c88420478e8de158aefa80a0074c1cb8b"
       },
       "tool_xml": "<mujoco model=\"builtin_suction_tool\">\n  <worldbody>\n    <geom name=\"suction_manifold\" type=\"box\" pos=\"-0.080 0 0\" size=\"0.018 0.032 0.032\"\n          rgba=\"0.22 0.25 0.30 1\"/>\n    <geom name=\"suction_stem\" type=\"cylinder\" pos=\"-0.040 0 0\" euler=\"0 90 0\" size=\"0.012 0.025\"\n          rgba=\"0.58 0.62 0.68 1\"/>\n    <geom name=\"suction_cup_bellows\" type=\"cylinder\" pos=\"-0.008 0 0\" euler=\"0 90 0\" size=\"0.016 0.008\"\n          rgba=\"0.14 0.45 0.72 1\" friction=\"1.4 0.01 0.001\"/>\n    <body name=\"suction_valve_body\" pos=\"-0.080 0 0\">\n      <joint name=\"suction_valve\" type=\"slide\" axis=\"0 1 0\" range=\"-0.06 0.06\" damping=\"2\"/>\n      <inertial pos=\"0 0 0\" mass=\"0.01\" diaginertia=\"1e-6 1e-6 1e-6\"/>\n      <geom name=\"suction_valve_dummy\" type=\"sphere\" size=\"0.004\" rgba=\"0.2 0.8 0.9 1\"\n            contype=\"0\" conaffinity=\"0\"/>\n    </body>\n  </worldbody>\n  <actuator>\n    <position name=\"m7_suction\" joint=\"suction_valve\" kp=\"20\" dampratio=\"1\" forcerange=\"-5 5\"/>\n  </actuator>\n</mujoco>\n"
     },
     "wide_cup_gripper": {
+      "config_digest": "v1:b801393bf866bec2d4ece5811a19fcaed0873dd07d4e28b8b15837081d087420",
       "tool_manifest": {
         "id": "wide_cup_gripper",
         "name": "Wide Silicone Cup Gripper",
@@ -162,9 +167,142 @@
           0
         ],
         "io": [],
-        "assets": []
+        "assets": [],
+        "config_digest": "v1:b801393bf866bec2d4ece5811a19fcaed0873dd07d4e28b8b15837081d087420"
       },
-      "tool_xml": "<mujoco model=\"wide_cup_gripper_tool\">\n  <worldbody>\n    <site name=\"cup_tcp\" pos=\"0.022 0 0\" size=\"0.002\"/>\n    <geom name=\"cup_palm\" type=\"box\" pos=\"-0.090 0 0\" size=\"0.016 0.098 0.032\"\n          rgba=\"0.22 0.24 0.28 1\"/>\n    <geom name=\"cup_motor_housing\" type=\"box\" pos=\"-0.130 0 0\" size=\"0.023 0.030 0.030\"\n          rgba=\"0.16 0.18 0.22 1\"/>\n\n    <body name=\"cup_jaw_left\" pos=\"0 0 0\">\n      <joint name=\"cup_jaw_left\" type=\"slide\" axis=\"0 1 0\" range=\"0.0 0.0425\" damping=\"5\"/>\n      <inertial pos=\"-0.035 0.015 0\" mass=\"0.035\" diaginertia=\"1e-5 1e-5 1e-5\"/>\n      <geom name=\"cup_carriage_left\" type=\"box\" pos=\"-0.058 0.01825 0\" size=\"0.007 0.013 0.016\"\n            rgba=\"0.30 0.32 0.36 1\"/>\n      <geom name=\"cup_pad_left\" type=\"box\" pos=\"0.022 0.0245 0\" size=\"0.010 0.0025 0.008\"\n            rgba=\"0.16 0.45 0.58 1\" priority=\"2\" friction=\"2.6 0.05 0.005\" condim=\"4\" contype=\"3\" conaffinity=\"3\"/>\n      <geom name=\"cup_chord_lf\" type=\"box\" pos=\"0.040 0.017 0\" euler=\"0 0 -45\" size=\"0.010 0.0025 0.008\"\n            rgba=\"0.16 0.45 0.58 1\" priority=\"2\" friction=\"2.6 0.05 0.005\" condim=\"4\" contype=\"3\" conaffinity=\"3\"/>\n      <geom name=\"cup_chord_lr\" type=\"box\" pos=\"0.004 0.017 0\" euler=\"0 0 45\" size=\"0.010 0.0025 0.008\"\n            rgba=\"0.16 0.45 0.58 1\" priority=\"2\" friction=\"2.6 0.05 0.005\" condim=\"4\" contype=\"3\" conaffinity=\"3\"/>\n      <geom name=\"cup_nose_left\" type=\"box\" pos=\"0.0485 0.0025 0\" size=\"0.003 0.0025 0.0075\"\n            rgba=\"0.30 0.32 0.36 1\" contype=\"3\" conaffinity=\"3\"/>\n    </body>\n\n    <body name=\"cup_jaw_right\" pos=\"0 0 0\">\n      <joint name=\"cup_jaw_right\" type=\"slide\" axis=\"0 -1 0\" range=\"0.0 0.0425\" damping=\"5\"/>\n      <inertial pos=\"-0.035 -0.015 0\" mass=\"0.035\" diaginertia=\"1e-5 1e-5 1e-5\"/>\n      <geom name=\"cup_carriage_right\" type=\"box\" pos=\"-0.058 -0.01825 0\" size=\"0.007 0.013 0.016\"\n            rgba=\"0.30 0.32 0.36 1\"/>\n      <geom name=\"cup_pad_right\" type=\"box\" pos=\"0.022 -0.0245 0\" size=\"0.010 0.0025 0.008\"\n            rgba=\"0.16 0.45 0.58 1\" priority=\"2\" friction=\"2.6 0.05 0.005\" condim=\"4\" contype=\"3\" conaffinity=\"3\"/>\n      <geom name=\"cup_chord_rf\" type=\"box\" pos=\"0.040 -0.017 0\" euler=\"0 0 45\" size=\"0.010 0.0025 0.008\"\n            rgba=\"0.16 0.45 0.58 1\" priority=\"2\" friction=\"2.6 0.05 0.005\" condim=\"4\" contype=\"3\" conaffinity=\"3\"/>\n      <geom name=\"cup_chord_rr\" type=\"box\" pos=\"0.004 -0.017 0\" euler=\"0 0 -45\" size=\"0.010 0.0025 0.008\"\n            rgba=\"0.16 0.45 0.58 1\" priority=\"2\" friction=\"2.6 0.05 0.005\" condim=\"4\" contype=\"3\" conaffinity=\"3\"/>\n      <geom name=\"cup_nose_right\" type=\"box\" pos=\"0.0485 -0.0025 0\" size=\"0.003 0.0025 0.0075\"\n            rgba=\"0.30 0.32 0.36 1\" contype=\"3\" conaffinity=\"3\"/>\n    </body>\n  </worldbody>\n\n  <equality>\n    <joint name=\"cup_jaw_coupling\" joint1=\"cup_jaw_left\" joint2=\"cup_jaw_right\"\n           polycoef=\"0 1 0 0 0\" solimp=\"0.99 0.999 0.0001\" solref=\"0.002 1\"/>\n  </equality>\n\n  <actuator>\n    <position name=\"m7_cup\" joint=\"cup_jaw_left\" kp=\"100\" dampratio=\"1\" forcerange=\"-20 20\"/>\n  </actuator>\n</mujoco>"
+      "tool_xml": "<mujoco model=\"wide_cup_gripper_tool\">\n  <worldbody>\n    <site name=\"cup_tcp\" pos=\"0.022 0 0\" size=\"0.002\"/>\n    <geom name=\"cup_palm\" type=\"box\" pos=\"-0.090 0 0\" size=\"0.016 0.098 0.032\"\n          rgba=\"0.22 0.24 0.28 1\"/>\n    <geom name=\"cup_motor_housing\" type=\"box\" pos=\"-0.130 0 0\" size=\"0.023 0.030 0.030\"\n          rgba=\"0.16 0.18 0.22 1\"/>\n\n    <body name=\"cup_jaw_left\" pos=\"0 0 0\">\n      <joint name=\"cup_jaw_left\" type=\"slide\" axis=\"0 1 0\" range=\"0.0 0.0425\" damping=\"5\"/>\n      <inertial pos=\"-0.035 0.015 0\" mass=\"0.035\" diaginertia=\"1e-5 1e-5 1e-5\"/>\n      <geom name=\"cup_carriage_left\" type=\"box\" pos=\"-0.058 0.01825 0\" size=\"0.007 0.013 0.016\"\n            rgba=\"0.30 0.32 0.36 1\"/>\n      <geom name=\"cup_pad_left\" type=\"box\" pos=\"0.022 0.0245 0\" size=\"0.010 0.0025 0.008\"\n            rgba=\"0.16 0.45 0.58 1\" priority=\"2\" friction=\"2.6 0.05 0.005\" condim=\"4\" contype=\"3\" conaffinity=\"3\"/>\n      <geom name=\"cup_chord_lf\" type=\"box\" pos=\"0.040 0.017 0\" euler=\"0 0 -45\" size=\"0.010 0.0025 0.008\"\n            rgba=\"0.16 0.45 0.58 1\" priority=\"2\" friction=\"2.6 0.05 0.005\" condim=\"4\" contype=\"3\" conaffinity=\"3\"/>\n      <geom name=\"cup_chord_lr\" type=\"box\" pos=\"0.004 0.017 0\" euler=\"0 0 45\" size=\"0.010 0.0025 0.008\"\n            rgba=\"0.16 0.45 0.58 1\" priority=\"2\" friction=\"2.6 0.05 0.005\" condim=\"4\" contype=\"3\" conaffinity=\"3\"/>\n      <geom name=\"cup_nose_left\" type=\"box\" pos=\"0.0485 0.0025 0\" size=\"0.003 0.0025 0.0075\"\n            rgba=\"0.30 0.32 0.36 1\" contype=\"3\" conaffinity=\"3\"/>\n    </body>\n\n    <body name=\"cup_jaw_right\" pos=\"0 0 0\">\n      <joint name=\"cup_jaw_right\" type=\"slide\" axis=\"0 -1 0\" range=\"0.0 0.0425\" damping=\"5\"/>\n      <inertial pos=\"-0.035 -0.015 0\" mass=\"0.035\" diaginertia=\"1e-5 1e-5 1e-5\"/>\n      <geom name=\"cup_carriage_right\" type=\"box\" pos=\"-0.058 -0.01825 0\" size=\"0.007 0.013 0.016\"\n            rgba=\"0.30 0.32 0.36 1\"/>\n      <geom name=\"cup_pad_right\" type=\"box\" pos=\"0.022 -0.0245 0\" size=\"0.010 0.0025 0.008\"\n            rgba=\"0.16 0.45 0.58 1\" priority=\"2\" friction=\"2.6 0.05 0.005\" condim=\"4\" contype=\"3\" conaffinity=\"3\"/>\n      <geom name=\"cup_chord_rf\" type=\"box\" pos=\"0.040 -0.017 0\" euler=\"0 0 45\" size=\"0.010 0.0025 0.008\"\n            rgba=\"0.16 0.45 0.58 1\" priority=\"2\" friction=\"2.6 0.05 0.005\" condim=\"4\" contype=\"3\" conaffinity=\"3\"/>\n      <geom name=\"cup_chord_rr\" type=\"box\" pos=\"0.004 -0.017 0\" euler=\"0 0 -45\" size=\"0.010 0.0025 0.008\"\n            rgba=\"0.16 0.45 0.58 1\" priority=\"2\" friction=\"2.6 0.05 0.005\" condim=\"4\" contype=\"3\" conaffinity=\"3\"/>\n      <geom name=\"cup_nose_right\" type=\"box\" pos=\"0.0485 -0.0025 0\" size=\"0.003 0.0025 0.0075\"\n            rgba=\"0.30 0.32 0.36 1\" contype=\"3\" conaffinity=\"3\"/>\n    </body>\n  </worldbody>\n\n  <equality>\n    <joint name=\"cup_jaw_coupling\" joint1=\"cup_jaw_left\" joint2=\"cup_jaw_right\"\n           polycoef=\"0 1 0 0 0\" solimp=\"0.99 0.999 0.0001\" solref=\"0.002 1\"/>\n  </equality>\n\n  <actuator>\n    <position name=\"m7_cup\" joint=\"cup_jaw_left\" kp=\"100\" dampratio=\"1\" forcerange=\"-20 20\"/>\n  </actuator>\n</mujoco>\n"
+    },
+    "soft_finray_gripper": {
+      "config_digest": "v1:f9c8d5027b44c3a8083d8975e3e2bedd7e17cf06fb31f6dd887fc31931797289",
+      "tool_manifest": {
+        "id": "soft_finray_gripper",
+        "name": "Soft FinRay Parallel Gripper (Plan A)",
+        "kind": "gripper",
+        "version": "1.0.0",
+        "description": "FinRay compliant fingers (332000195) on rigid mounts (332000196) bolted to stock B601-DM 2-SLIDER-FIX (10x15mm M3). +28.8mm tip extension, 3.6mm closed gap.",
+        "tool_xml": "tool.xml",
+        "robots": [
+          "b601dm"
+        ],
+        "attach_body": "end_link",
+        "replace_bodies": [
+          "finger_left",
+          "finger_right"
+        ],
+        "replace_geoms": [],
+        "replace_equalities": [
+          "jaw_coupling"
+        ],
+        "replace_actuators": [
+          "m7"
+        ],
+        "driven_joint": "finray_jaw_left",
+        "coupled_joint": "finray_jaw_right",
+        "actuator": "m7_finray",
+        "motor_to_joint_scale": -0.007456140350877194,
+        "finger_geoms": [
+          "finray_left_tip",
+          "finray_left_body",
+          "finray_right_tip",
+          "finray_right_body"
+        ],
+        "tcp_site": "finray_tcp",
+        "tcp_offset": [
+          0.0288,
+          0,
+          0
+        ],
+        "io": [],
+        "assets": [],
+        "armd": {
+          "extra_check_points_end_m": [
+            [
+              0.032,
+              0.082,
+              0.022
+            ],
+            [
+              0.032,
+              0.082,
+              -0.022
+            ],
+            [
+              0.032,
+              -0.082,
+              0.022
+            ],
+            [
+              0.032,
+              -0.082,
+              -0.022
+            ],
+            [
+              0.032,
+              0,
+              0.022
+            ],
+            [
+              0.032,
+              0,
+              -0.022
+            ],
+            [
+              0,
+              0.082,
+              0.022
+            ],
+            [
+              0,
+              0.082,
+              -0.022
+            ],
+            [
+              0,
+              -0.082,
+              0.022
+            ],
+            [
+              0,
+              -0.082,
+              -0.022
+            ]
+          ],
+          "physical_contact_end_m": [
+            0.0288,
+            0,
+            0
+          ],
+          "contact_opening_m": 0.0036,
+          "dynamics": {
+            "mass_delta_kg": 0.035,
+            "com_moment_delta_nm": 0.018
+          },
+          "gripper_policy": {
+            "jaw_opening_nominal": [
+              [
+                -5.7,
+                0.0886
+              ],
+              [
+                0,
+                0.0036
+              ]
+            ],
+            "holding_gap_rad": 0.3,
+            "holding_torque_nm": 0.0667,
+            "contact_torque_nm": 0.6,
+            "squeeze_rad": 0.15,
+            "max_close_torque_nm": 1
+          },
+          "grasp": {
+            "max_grasp_width_m": 0.075,
+            "grasp_height_m": 0.015,
+            "edge_to_low_m": null
+          }
+        },
+        "config_digest": "v1:f9c8d5027b44c3a8083d8975e3e2bedd7e17cf06fb31f6dd887fc31931797289"
+      },
+      "tool_xml": "<mujoco model=\"soft_finray_gripper_tool\">\n  <worldbody>\n    <site name=\"finray_tcp\" pos=\"0.0288 0 0\" size=\"0.004\" rgba=\"0.2 0.85 0.5 1\"/>\n\n    <body name=\"finray_jaw_left\" pos=\"0 0 0\">\n      <joint name=\"finray_jaw_left\" type=\"slide\" axis=\"0 1 0\" range=\"0.0 0.0425\" damping=\"2\" armature=\"16.2\" frictionloss=\"0.2\"/>\n      <inertial pos=\"-0.015 0.020 0\" mass=\"0.0175\" diaginertia=\"1e-5 1e-5 1e-5\"/>\n      <geom name=\"finray_left_mount\" type=\"box\" pos=\"-0.045 0.022 0\" size=\"0.025 0.016 0.017\"\n            rgba=\"0.24 0.26 0.30 1\"/>\n      <geom name=\"finray_left_body\" type=\"box\" pos=\"0.000 0.0108 0\" size=\"0.020 0.009 0.012\"\n            rgba=\"0.14 0.62 0.45 1\" friction=\"1.6 0.02 0.002\" condim=\"4\"/>\n      <geom name=\"finray_left_tip\" type=\"box\" pos=\"0.020 0.0068 0\" size=\"0.0088 0.005 0.010\"\n            rgba=\"0.14 0.62 0.45 1\" priority=\"2\" friction=\"1.8 0.02 0.002\" condim=\"4\"/>\n    </body>\n\n    <body name=\"finray_jaw_right\" pos=\"0 0 0\">\n      <joint name=\"finray_jaw_right\" type=\"slide\" axis=\"0 -1 0\" range=\"0.0 0.0425\" damping=\"2\" armature=\"16.2\" frictionloss=\"0.2\"/>\n      <inertial pos=\"-0.015 -0.020 0\" mass=\"0.0175\" diaginertia=\"1e-5 1e-5 1e-5\"/>\n      <geom name=\"finray_right_mount\" type=\"box\" pos=\"-0.045 -0.022 0\" size=\"0.025 0.016 0.017\"\n            rgba=\"0.24 0.26 0.30 1\"/>\n      <geom name=\"finray_right_body\" type=\"box\" pos=\"0.000 -0.0108 0\" size=\"0.020 0.009 0.012\"\n            rgba=\"0.14 0.62 0.45 1\" friction=\"1.6 0.02 0.002\" condim=\"4\"/>\n      <geom name=\"finray_right_tip\" type=\"box\" pos=\"0.020 -0.0068 0\" size=\"0.0088 0.005 0.010\"\n            rgba=\"0.14 0.62 0.45 1\" priority=\"2\" friction=\"1.8 0.02 0.002\" condim=\"4\"/>\n    </body>\n  </worldbody>\n\n  <equality>\n    <joint name=\"finray_jaw_coupling\" joint1=\"finray_jaw_right\" joint2=\"finray_jaw_left\"\n           polycoef=\"0 1 0 0 0\" solimp=\"0.99 0.995 0.001\" solref=\"0.002 1\"/>\n  </equality>\n\n  <actuator>\n    <position name=\"m7_finray\" joint=\"finray_jaw_left\" kp=\"100\" dampratio=\"1\" forcerange=\"-20 20\"/>\n  </actuator>\n</mujoco>\n"
     }
   },
   "scene_manifest": {
@@ -459,7 +597,8 @@
       0
     ],
     "io": [],
-    "assets": []
+    "assets": [],
+    "config_digest": "v1:b801393bf866bec2d4ece5811a19fcaed0873dd07d4e28b8b15837081d087420"
   },
   "policy_manifest": null,
   "model_onnx_rel": null
