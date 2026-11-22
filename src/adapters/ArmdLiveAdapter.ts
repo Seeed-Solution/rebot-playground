@@ -199,6 +199,9 @@ export class ArmdLiveAdapter implements SimAdapter {
   private endpointGeneration = 0;
   private bundleGeneration = 0;
   private activationSeq = 0;
+  private remoteActivationQueue: Promise<void> = Promise.resolve();
+  private nextRunOwnerId = 0;
+  private activeRunOwnerId = 0;
   private keepoutRevision: number | null = null;
   private posesRevision: number | null = null;
   private latestSnapshot: SimSnapshot | null = null;
@@ -448,6 +451,7 @@ export class ArmdLiveAdapter implements SimAdapter {
     this.endpointGeneration += 1;
     this.bundleGeneration += 1;
     this.activationSeq += 1;
+    this.activeRunOwnerId = ++this.nextRunOwnerId;
 
     // Capture (oldEndpoint, oldToken) BEFORE mutating state
     const oldEndpoint = this.apiBaseUrl;
@@ -533,6 +537,7 @@ export class ArmdLiveAdapter implements SimAdapter {
     this.endpointGeneration += 1;
     this.bundleGeneration += 1;
     this.activationSeq += 1;
+    this.activeRunOwnerId = ++this.nextRunOwnerId;
     const gen = this.endpointGeneration;
     const oldEndpoint = this.apiBaseUrl;
     const oldToken = this.operatorToken;
@@ -1000,16 +1005,32 @@ export class ArmdLiveAdapter implements SimAdapter {
         }
 
         case 'lease_granted': {
-          this.generation = Number(data.generation) || 0;
+          const seq = data.seq;
+          const grantedGen = Number(data.generation) || 0;
+          if (!seq || !this.pendingLease.has(seq)) {
+            if (
+              grantedGen > 0 &&
+              this.ws &&
+              (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === 1)
+            ) {
+              try {
+                this.ws.send(
+                  JSON.stringify({
+                    type: 'release_lease',
+                    generation: grantedGen,
+                  })
+                );
+              } catch (_) {}
+            }
+            return;
+          }
+          const { resolve } = this.pendingLease.get(seq)!;
+          this.pendingLease.delete(seq);
+          this.generation = grantedGen;
           this.leaseBusy = false;
           this.leaseHolder = data.client_id || this.clientId;
           this.startHeartbeat();
-          const seq = data.seq;
-          if (seq && this.pendingLease.has(seq)) {
-            const { resolve } = this.pendingLease.get(seq)!;
-            this.pendingLease.delete(seq);
-            resolve({ ok: true, generation: this.generation });
-          }
+          resolve({ ok: true, generation: this.generation });
           return;
         }
 
@@ -1166,8 +1187,13 @@ export class ArmdLiveAdapter implements SimAdapter {
     const seq = this.nextSeq++;
     const leaseGen = epGen;
     return new Promise((resolve, reject) => {
+      let timer: any = null;
       this.pendingLease.set(seq, {
         resolve: (val) => {
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
           if (leaseGen !== this.endpointGeneration) {
             const err: any = new Error('Endpoint changed during lease acquisition.');
             err.code = 'ENDPOINT_CHANGED';
@@ -1179,7 +1205,13 @@ export class ArmdLiveAdapter implements SimAdapter {
           }
           resolve(val);
         },
-        reject,
+        reject: (err) => {
+          if (timer) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          reject(err);
+        },
       });
       if (leaseGen !== this.endpointGeneration) {
         this.pendingLease.delete(seq);
@@ -1196,7 +1228,8 @@ export class ArmdLiveAdapter implements SimAdapter {
           force: Boolean(force),
         })
       );
-      setTimeout(() => {
+      timer = setTimeout(() => {
+        timer = null;
         if (this.pendingLease.has(seq)) {
           this.pendingLease.delete(seq);
           resolve({ ok: false, holder: 'timeout' });
@@ -1446,19 +1479,7 @@ export class ArmdLiveAdapter implements SimAdapter {
       body.seed = seed;
     }
 
-    const res = await this.fetchNoCookies(this.toFetchUrl(url), {
-      method: 'POST',
-      headers: this.withAuthHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify(body),
-    });
-    if (gen !== this.endpointGeneration) {
-      const err: any = new Error('Endpoint changed during sandbox activate');
-      err.code = 'ENDPOINT_CHANGED';
-      throw err;
-    }
-    if (!res.ok) {
-      const errData =
-        typeof (res as any).json === 'function' ? await res.json().catch(() => null) : null;
+    const runQueuedActivate = async () => {
       if (gen !== this.endpointGeneration) {
         const err: any = new Error('Endpoint changed during sandbox activate');
         err.code = 'ENDPOINT_CHANGED';
@@ -1467,22 +1488,51 @@ export class ArmdLiveAdapter implements SimAdapter {
       if (actSeq !== this.activationSeq) {
         return;
       }
-      const detail = errData?.error || errData?.message || res.statusText || `HTTP ${res.status}`;
-      const err = new Error(`Failed to activate sim sandbox (${res.status}): ${detail}`);
-      (err as any).code = errData?.code || 'CONNECTION';
-      throw err;
-    }
-    if (actSeq !== this.activationSeq) {
-      return;
-    }
+      const res = await this.fetchNoCookies(this.toFetchUrl(url), {
+        method: 'POST',
+        headers: this.withAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(body),
+      });
+      if (gen !== this.endpointGeneration) {
+        const err: any = new Error('Endpoint changed during sandbox activate');
+        err.code = 'ENDPOINT_CHANGED';
+        throw err;
+      }
+      if (!res.ok) {
+        const errData =
+          typeof (res as any).json === 'function' ? await res.json().catch(() => null) : null;
+        if (gen !== this.endpointGeneration) {
+          const err: any = new Error('Endpoint changed during sandbox activate');
+          err.code = 'ENDPOINT_CHANGED';
+          throw err;
+        }
+        if (actSeq !== this.activationSeq) {
+          return;
+        }
+        const detail = errData?.error || errData?.message || res.statusText || `HTTP ${res.status}`;
+        const err = new Error(`Failed to activate sim sandbox (${res.status}): ${detail}`);
+        (err as any).code = errData?.code || 'CONNECTION';
+        throw err;
+      }
+      if (actSeq !== this.activationSeq) {
+        return;
+      }
 
-    this.confirmedToolIdentity = null;
-    this.confirmedSimIdentity = null;
-    this.toolContext = null;
-    this.bundleGeneration += 1;
-    this.currentBundle = bundle;
-    this.confirmedBundle = bundle;
-    this.remoteBundleNeedsSync = false;
+      this.confirmedToolIdentity = null;
+      this.confirmedSimIdentity = null;
+      this.toolContext = null;
+      this.bundleGeneration += 1;
+      this.currentBundle = bundle;
+      this.confirmedBundle = bundle;
+      this.remoteBundleNeedsSync = false;
+    };
+
+    const opPromise = this.remoteActivationQueue.then(runQueuedActivate, runQueuedActivate);
+    this.remoteActivationQueue = opPromise.then(
+      () => undefined,
+      () => undefined
+    );
+    await opPromise;
   }
 
   public async reset(_seed?: number): Promise<void> {
@@ -2728,6 +2778,8 @@ export class ArmdLiveAdapter implements SimAdapter {
     const startTime = Date.now();
     const epGen = this.endpointGeneration;
     const bundleGen = this.bundleGeneration;
+    const myRunId = ++this.nextRunOwnerId;
+    this.activeRunOwnerId = myRunId;
     const stagesCompleted: Record<string, boolean> = {};
     let finalIo: Record<string, any> = {};
 
@@ -2768,11 +2820,14 @@ export class ArmdLiveAdapter implements SimAdapter {
     if (epGen !== this.endpointGeneration) {
       return this.endpointChangedRunResult('preflight verification');
     }
-    if (bundleGen !== this.bundleGeneration) {
+    if (bundleGen !== this.bundleGeneration || this.activeRunOwnerId !== myRunId) {
       return {
         success: false,
         code: 'PLAN_STALE',
-        message: 'Loaded bundle changed during preflight verification.',
+        message:
+          this.activeRunOwnerId !== myRunId
+            ? 'Run superseded by newer execution during preflight verification.'
+            : 'Loaded bundle changed during preflight verification.',
         cycleTimeS: 0,
         simTimeS: 0,
         stagesCompleted: {},
@@ -2808,8 +2863,8 @@ export class ArmdLiveAdapter implements SimAdapter {
       if (epGen !== this.endpointGeneration) {
         return this.endpointChangedRunResult('lease acquisition');
       }
-      if (bundleGen !== this.bundleGeneration) {
-        if (epGen === this.endpointGeneration) {
+      if (bundleGen !== this.bundleGeneration || this.activeRunOwnerId !== myRunId) {
+        if (epGen === this.endpointGeneration && this.activeRunOwnerId === myRunId) {
           if (this.generation > 0) {
             await this.releaseLease().catch(() => {});
           }
@@ -2819,7 +2874,10 @@ export class ArmdLiveAdapter implements SimAdapter {
         return {
           success: false,
           code: 'PLAN_STALE',
-          message: 'Loaded bundle changed during lease acquisition.',
+          message:
+            this.activeRunOwnerId !== myRunId
+              ? 'Run superseded by newer execution during lease acquisition.'
+              : 'Loaded bundle changed during lease acquisition.',
           cycleTimeS: 0,
           simTimeS: 0,
           stagesCompleted: {},
@@ -2849,6 +2907,11 @@ export class ArmdLiveAdapter implements SimAdapter {
     const assertCycleContext = () => {
       this.assertEndpointGeneration(epGen, 'runCycle');
       this.assertBundleGeneration(bundleGen, 'runCycle');
+      if (this.activeRunOwnerId !== myRunId) {
+        const err: any = new Error('Run superseded by a newer execution.');
+        err.code = 'PLAN_STALE';
+        throw err;
+      }
     };
 
     try {
@@ -3174,7 +3237,10 @@ export class ArmdLiveAdapter implements SimAdapter {
 
       const finalSnap = await this.getSnapshot(epGen, bundleGen);
       assertCycleContext();
-      if (finalSnap && onProgress) onProgress(finalSnap);
+      if (finalSnap && onProgress) {
+        onProgress(finalSnap);
+        assertCycleContext();
+      }
       if (finalSnap?.io) {
         finalIo = { ...finalIo, ...finalSnap.io };
       }
@@ -3191,7 +3257,7 @@ export class ArmdLiveAdapter implements SimAdapter {
         finalIo,
       };
     } catch (err: any) {
-      if (epGen === this.endpointGeneration) {
+      if (epGen === this.endpointGeneration && this.activeRunOwnerId === myRunId) {
         await this.stop(epGen).catch(() => {});
       }
       const elapsedS = (Date.now() - startTime) / 1000;
@@ -3228,10 +3294,10 @@ export class ArmdLiveAdapter implements SimAdapter {
       }
       return failRes;
     } finally {
-      if (epGen === this.endpointGeneration && this.generation > 0) {
-        await this.releaseLease().catch(() => {});
-      }
-      if (epGen === this.endpointGeneration) {
+      if (epGen === this.endpointGeneration && this.activeRunOwnerId === myRunId) {
+        if (this.generation > 0) {
+          await this.releaseLease().catch(() => {});
+        }
         this.leaseHolder = null;
         this.stopHeartbeat();
       }
@@ -3257,11 +3323,32 @@ export class ArmdLiveAdapter implements SimAdapter {
     const base = targetBaseUrl.endsWith('/') ? targetBaseUrl : `${targetBaseUrl}/`;
     const estopUrl = this.toFetchUrl(new URL('api/v1/safety/e_stop', base).href);
     const stopPromise = this.stop(epGen).catch(() => {});
-    const estopPromise = this.fetchNoCookies(
-      estopUrl,
-      capturedHeaders ? { method: 'POST', headers: capturedHeaders } : { method: 'POST' }
-    ).catch(() => {});
-    await Promise.allSettled([stopPromise, estopPromise]);
+    const estopPromise = (async () => {
+      const res = await this.fetchNoCookies(
+        estopUrl,
+        capturedHeaders ? { method: 'POST', headers: capturedHeaders } : { method: 'POST' }
+      );
+      if (!res || !res.ok) {
+        let detail = res ? `HTTP ${res.status}` : 'Empty response';
+        let code = 'ESTOP_FAILED';
+        if (res && typeof (res as any).json === 'function') {
+          const data = await (res as any).json().catch(() => null);
+          if (data?.message || data?.error) detail = String(data.message || data.error);
+          if (data?.code) code = String(data.code);
+          else if (res.status === 401 || res.status === 403) code = 'OPERATOR_REQUIRED';
+        }
+        const err: any = new Error(`Emergency stop failed: ${detail}`);
+        err.code = code;
+        if (res && typeof res.status === 'number') {
+          err.status = res.status;
+        }
+        throw err;
+      }
+    })();
+    const [, estopResult] = await Promise.allSettled([stopPromise, estopPromise]);
+    if (estopResult.status === 'rejected') {
+      throw estopResult.reason;
+    }
   }
 
   private async fetchJsonSafe(relPath: string, timeoutMs = 4000): Promise<{ ok: boolean; status: number; data: any }> {
@@ -4317,6 +4404,8 @@ export class ArmdLiveAdapter implements SimAdapter {
     }
     const epGen = this.endpointGeneration;
     const bundleGen = this.bundleGeneration;
+    const myRunId = ++this.nextRunOwnerId;
+    this.activeRunOwnerId = myRunId;
     const runBundle = this.cloneBundleSnapshot(this.currentBundle);
     const preflight = await this.runLiveExecutionPreflight({
       expectedToolId: opts?.expectedToolId ?? this.currentConfig?.toolId ?? runBundle?.tool_id,
@@ -4329,8 +4418,12 @@ export class ArmdLiveAdapter implements SimAdapter {
       bundleGen,
     });
     this.assertEndpointGeneration(epGen, 'moveToPose preflight');
-    if (bundleGen !== this.bundleGeneration) {
-      const err: any = new Error('Loaded bundle changed during moveToPose preflight.');
+    if (bundleGen !== this.bundleGeneration || this.activeRunOwnerId !== myRunId) {
+      const err: any = new Error(
+        this.activeRunOwnerId !== myRunId
+          ? 'moveToPose superseded by newer execution.'
+          : 'Loaded bundle changed during moveToPose preflight.'
+      );
       err.code = 'PLAN_STALE';
       throw err;
     }
@@ -4343,20 +4436,28 @@ export class ArmdLiveAdapter implements SimAdapter {
     const hadLeaseBefore = this.generation > 0 && !this.leaseBusy;
     await this.requireLease(false, epGen);
     this.assertEndpointGeneration(epGen, 'moveToPose lease');
-    if (bundleGen !== this.bundleGeneration) {
-      if (!hadLeaseBefore && epGen === this.endpointGeneration) {
+    if (bundleGen !== this.bundleGeneration || this.activeRunOwnerId !== myRunId) {
+      if (!hadLeaseBefore && epGen === this.endpointGeneration && this.activeRunOwnerId === myRunId) {
         if (this.generation > 0) await this.releaseLease().catch(() => {});
         this.leaseHolder = null;
         this.stopHeartbeat();
       }
-      const err: any = new Error('Loaded bundle changed during moveToPose lease acquisition.');
+      const err: any = new Error(
+        this.activeRunOwnerId !== myRunId
+          ? 'moveToPose superseded by newer execution.'
+          : 'Loaded bundle changed during moveToPose lease acquisition.'
+      );
       err.code = 'PLAN_STALE';
       throw err;
     }
     await this.sendCommand('/api/v1/torque', { enable: true }, epGen, bundleGen);
     this.assertEndpointGeneration(epGen, 'moveToPose torque');
-    if (bundleGen !== this.bundleGeneration) {
-      const err: any = new Error('Loaded bundle changed during moveToPose torque enable.');
+    if (bundleGen !== this.bundleGeneration || this.activeRunOwnerId !== myRunId) {
+      const err: any = new Error(
+        this.activeRunOwnerId !== myRunId
+          ? 'moveToPose superseded by newer execution.'
+          : 'Loaded bundle changed during moveToPose torque enable.'
+      );
       err.code = 'PLAN_STALE';
       throw err;
     }
@@ -4562,9 +4663,15 @@ export class ArmdLiveAdapter implements SimAdapter {
     const startTime = Date.now();
     const epGen = this.endpointGeneration;
     const bundleGen = this.bundleGeneration;
+    const myRunId = ++this.nextRunOwnerId;
+    this.activeRunOwnerId = myRunId;
     const runBundle = this.cloneBundleSnapshot(this.currentBundle);
-    // Snapshot blocks, config, and explicit keepouts at entry so caller/callback mutations mid-flight cannot alter behavior.
-    const runBlocks = blocks.map((b) => ({ ...b })) as ExtendedSandboxBlock[];
+    // Snapshot blocks, config, explicit keepouts, and opts refs at entry so caller/callback mutations mid-flight cannot alter behavior.
+    const entryTargetLabel = opts?.targetLabel ?? null;
+    const entrySignal = opts?.signal;
+    const entryExpectedToolManifest = opts?.expectedToolManifest;
+    const entryExpectedToolXml = opts?.expectedToolXml;
+    const runBlocks = blocks.map((b) => structuredClone(b)) as ExtendedSandboxBlock[];
     const runCfg: JobRunConfig = {
       ...config,
       customKeepoutBoxes: config.customKeepoutBoxes
@@ -4631,8 +4738,8 @@ export class ArmdLiveAdapter implements SimAdapter {
 
     const preflight = await this.runLiveExecutionPreflight({
       expectedToolId: runCfg.toolId,
-      expectedToolManifest: opts?.expectedToolManifest,
-      expectedToolXml: opts?.expectedToolXml,
+      expectedToolManifest: entryExpectedToolManifest,
+      expectedToolXml: entryExpectedToolXml,
       robotId: runCfg.robot,
       requiredIo: [],
       endpointGen: epGen,
@@ -4642,11 +4749,14 @@ export class ArmdLiveAdapter implements SimAdapter {
     if (epGen !== this.endpointGeneration) {
       return this.endpointChangedRunResult('preflight verification');
     }
-    if (bundleGen !== this.bundleGeneration) {
+    if (bundleGen !== this.bundleGeneration || this.activeRunOwnerId !== myRunId) {
       return {
         success: false,
         code: 'PLAN_STALE',
-        message: 'Loaded bundle changed during preflight verification.',
+        message:
+          this.activeRunOwnerId !== myRunId
+            ? 'Run superseded by newer execution during preflight verification.'
+            : 'Loaded bundle changed during preflight verification.',
         cycleTimeS: 0,
         simTimeS: 0,
         stagesCompleted: {},
@@ -4678,8 +4788,8 @@ export class ArmdLiveAdapter implements SimAdapter {
     if (epGen !== this.endpointGeneration) {
       return this.endpointChangedRunResult('lease acquisition');
     }
-    if (bundleGen !== this.bundleGeneration) {
-      if (epGen === this.endpointGeneration) {
+    if (bundleGen !== this.bundleGeneration || this.activeRunOwnerId !== myRunId) {
+      if (epGen === this.endpointGeneration && this.activeRunOwnerId === myRunId) {
         if (this.generation > 0) {
           await this.releaseLease().catch(() => {});
         }
@@ -4689,7 +4799,10 @@ export class ArmdLiveAdapter implements SimAdapter {
       return {
         success: false,
         code: 'PLAN_STALE',
-        message: 'Loaded bundle changed during lease acquisition.',
+        message:
+          this.activeRunOwnerId !== myRunId
+            ? 'Run superseded by newer execution during lease acquisition.'
+            : 'Loaded bundle changed during lease acquisition.',
         cycleTimeS: 0,
         simTimeS: 0,
         stagesCompleted: {},
@@ -4724,7 +4837,12 @@ export class ArmdLiveAdapter implements SimAdapter {
         err.code = 'PLAN_STALE';
         throw err;
       }
-      if (opts?.signal?.aborted) {
+      if (this.activeRunOwnerId !== myRunId) {
+        const err: any = new Error('Run superseded by a newer execution.');
+        err.code = 'PLAN_STALE';
+        throw err;
+      }
+      if (entrySignal?.aborted) {
         const err: any = new Error('Execution aborted by user.');
         err.code = 'CANCELLED';
         throw err;
@@ -4828,10 +4946,10 @@ export class ArmdLiveAdapter implements SimAdapter {
               stagesCompleted.scan = true;
               checkAbort();
               const detRes = await this.triggerDetection({
-                label: blk.targetLabel?.trim() || opts?.targetLabel || null,
+                label: blk.targetLabel?.trim() || entryTargetLabel || null,
                 minScore: 0.35,
                 waitMs: 2500,
-                signal: opts?.signal,
+                signal: entrySignal,
                 endpointGen: epGen,
                 bundleGen,
               });
@@ -4887,7 +5005,7 @@ export class ArmdLiveAdapter implements SimAdapter {
                   method: 'POST',
                   headers: this.withAuthHeaders({ 'Content-Type': 'application/json' }),
                   body: JSON.stringify(dryBody),
-                  ...(opts?.signal ? { signal: opts.signal } : {}),
+                  ...(entrySignal ? { signal: entrySignal } : {}),
                 });
               } catch (fetchErr) {
                 checkAbort();
@@ -5086,7 +5204,10 @@ export class ArmdLiveAdapter implements SimAdapter {
 
       const finalSnap = await this.getSnapshot(epGen, bundleGen);
       checkAbort();
-      if (finalSnap && opts?.onProgress) opts.onProgress(finalSnap);
+      if (finalSnap && opts?.onProgress) {
+        opts.onProgress(finalSnap);
+        checkAbort();
+      }
 
       const elapsedS = (Date.now() - startTime) / 1000;
       return {
@@ -5100,7 +5221,7 @@ export class ArmdLiveAdapter implements SimAdapter {
         finalIo: finalSnap?.io ?? {},
       };
     } catch (err: any) {
-      if (epGen === this.endpointGeneration) {
+      if (epGen === this.endpointGeneration && this.activeRunOwnerId === myRunId) {
         await this.stop(epGen).catch(() => {});
       }
       const elapsedS = (Date.now() - startTime) / 1000;
@@ -5128,10 +5249,10 @@ export class ArmdLiveAdapter implements SimAdapter {
       }
       return failRes;
     } finally {
-      if (epGen === this.endpointGeneration && this.generation > 0) {
-        await this.releaseLease().catch(() => {});
-      }
-      if (epGen === this.endpointGeneration) {
+      if (epGen === this.endpointGeneration && this.activeRunOwnerId === myRunId) {
+        if (this.generation > 0) {
+          await this.releaseLease().catch(() => {});
+        }
         this.leaseHolder = null;
         this.stopHeartbeat();
       }
@@ -5143,6 +5264,7 @@ export class ArmdLiveAdapter implements SimAdapter {
     expectedBundleGen?: number
   ): Promise<SimSnapshot | null> {
     const gen = expectedEndpointGen ?? this.endpointGeneration;
+    const entryBundleGen = expectedBundleGen ?? this.bundleGeneration;
     const endpoint = this.apiBaseUrl;
     if (expectedEndpointGen !== undefined) {
       this.assertEndpointGeneration(expectedEndpointGen, 'getSnapshot');
@@ -5162,6 +5284,8 @@ export class ArmdLiveAdapter implements SimAdapter {
       }
       if (expectedBundleGen !== undefined) {
         this.assertBundleGeneration(expectedBundleGen, 'getSnapshot');
+      } else if (entryBundleGen !== this.bundleGeneration) {
+        return null;
       }
       if (res.ok) {
         const data = await res.json();
@@ -5172,6 +5296,8 @@ export class ArmdLiveAdapter implements SimAdapter {
         }
         if (expectedBundleGen !== undefined) {
           this.assertBundleGeneration(expectedBundleGen, 'getSnapshot');
+        } else if (entryBundleGen !== this.bundleGeneration) {
+          return null;
         }
         this.latestSnapshot = {
           seq: data.seq || 0,
@@ -5202,6 +5328,8 @@ export class ArmdLiveAdapter implements SimAdapter {
       }
       if (expectedBundleGen !== undefined) {
         this.assertBundleGeneration(expectedBundleGen, 'getSnapshot');
+      } else if (entryBundleGen !== this.bundleGeneration) {
+        return null;
       }
       if (obsRes.ok) {
         const data = await obsRes.json();
@@ -5212,6 +5340,8 @@ export class ArmdLiveAdapter implements SimAdapter {
         }
         if (expectedBundleGen !== undefined) {
           this.assertBundleGeneration(expectedBundleGen, 'getSnapshot');
+        } else if (entryBundleGen !== this.bundleGeneration) {
+          return null;
         }
         if (typeof data.epoch_id === 'number' && Number.isFinite(data.epoch_id)) {
           this.epochId = data.epoch_id;
@@ -5256,6 +5386,8 @@ export class ArmdLiveAdapter implements SimAdapter {
     }
     if (expectedBundleGen !== undefined) {
       this.assertBundleGeneration(expectedBundleGen, 'getSnapshot');
+    } else if (entryBundleGen !== this.bundleGeneration) {
+      return null;
     }
     return this.latestSnapshot;
   }
@@ -5268,6 +5400,7 @@ export class ArmdLiveAdapter implements SimAdapter {
     this.endpointGeneration += 1;
     this.bundleGeneration += 1;
     this.activationSeq += 1;
+    this.activeRunOwnerId = ++this.nextRunOwnerId;
     const oldEndpoint = this.apiBaseUrl;
     const oldToken = this.operatorToken;
     this.stopHeartbeat();

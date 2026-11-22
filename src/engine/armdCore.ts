@@ -297,21 +297,7 @@ export class ArmdCoreWasm {
         return this.planCartesianSync(r as ArmdPlanCartesianRequest) as T;
       }
       if (op === 'sample_path' && !this.allowRawSamplePath) {
-        const pid = r.path_id;
-        if (typeof pid === 'number' && this.rejectedPathIds.has(pid)) {
-          return {
-            ok: false,
-            code: 'WORKSPACE_VIOLATION',
-            message: `Path ${pid} was rejected by full tool envelope verification`,
-          } as T;
-        }
-        if (typeof pid !== 'number' || !this.acceptedPathIds.has(pid)) {
-          return {
-            ok: false,
-            code: 'INVALID_COMMAND',
-            message: `Path ${String(pid)} has not passed full tool envelope verification`,
-          } as T;
-        }
+        return this.samplePathSync(r.path_id, r.t_s) as T;
       }
     }
     const reqStr = JSON.stringify(req);
@@ -956,18 +942,18 @@ export class ArmdCoreWasm {
   }
 
   public samplePathSync(pathId: number, tS: number): ArmdSamplePathResponse {
-    if (this.rejectedPathIds.has(pathId)) {
+    if (typeof pathId === 'number' && this.rejectedPathIds.has(pathId)) {
       return {
         ok: false,
         code: 'WORKSPACE_VIOLATION',
         message: `Path ${pathId} was rejected by full tool envelope verification`,
       };
     }
-    if (!this.acceptedPathIds.has(pathId)) {
+    if (typeof pathId !== 'number' || !this.acceptedPathIds.has(pathId)) {
       return {
         ok: false,
         code: 'INVALID_COMMAND',
-        message: `Path ${pathId} is not an accepted planned path`,
+        message: `Path ${String(pathId)} is not an accepted planned path`,
       };
     }
     return this.samplePathRawSync(pathId, tS);

@@ -2088,7 +2088,9 @@ export class PhysicsEngineWorker {
       for (let ax = 0; ax < 3; ax++) {
         const lo = min[ax];
         const hi = max[ax];
-        if (lo >= hi || Math.fround(lo) >= Math.fround(hi)) {
+        const flo = Math.fround(lo);
+        const fhi = Math.fround(hi);
+        if (!Number.isFinite(flo) || !Number.isFinite(fhi) || lo >= hi || flo >= fhi) {
           throw new Error(
             `Keep-out box '${name}' has invalid bounds on axis ${ax}: require finite f32 min < max (got ${String(lo)} >= ${String(hi)}).`
           );

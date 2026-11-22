@@ -4729,5 +4729,421 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
     // M-8 startup loadBundle on level3_pcb keeps zero stale degree-based eulers
     await worker.loadBundle(pcbBundle, 42);
     expect((worker as any).activeToolId).toBe('suction');
+
+    // R5-1: validateKeepoutBoxesPure rejects fround -> Infinity ([0,0,0] vs [1e100,1,1]) BEFORE initProfileSync
+    const tBeforeR5 = worker.getSnapshot().simTimeS;
+    await expect(
+      worker.loadBundle(
+        {
+          ...coffeeBundle,
+          scene_manifest: {
+            ...(coffeeBundle.scene_manifest ?? {}),
+            keepout_boxes: [{ name: 'inf_f32', min_m: [0, 0, 0], max_m: [1e100, 1, 1] }],
+          },
+        },
+        42
+      )
+    ).rejects.toThrow();
+    expect((worker as any).activeToolId).toBe('suction');
+    (worker as any).stepSimulation(worker.getSnapshot().positions, 0.01);
+    expect(worker.getSnapshot().simTimeS).toBeGreaterThan(tBeforeR5);
+
+    // R5-9: callJson({ op: 'sample_path' }) delegates directly to samplePathSync for rejected, invalid, and non-numeric path IDs
+    expect(core.callJson({ op: 'sample_path', path_id: 'bad' as any, t_s: 0.01 })).toMatchObject({
+      ok: false,
+      code: 'INVALID_COMMAND',
+    });
+    expect(core.callJson({ op: 'sample_path', path_id: 987654, t_s: 0.01 })).toMatchObject({
+      ok: false,
+      code: 'INVALID_COMMAND',
+    });
+  });
+
+  it('enforces Codex R5 R5-2..R5-8 in ArmdLiveAdapter', async () => {
+    const coffeeBundle = readBundle('level1_coffee');
+    const pcbBundle = readBundle('level3_pcb');
+    const finrayManifest = SOFT_FINRAY_TOOL_FIXTURE;
+    const finrayDigest = await computeToolConfigDigest(finrayManifest, 'b601dm');
+    const finrayCoffee: BundleFile = {
+      ...coffeeBundle,
+      tool_id: 'soft_finray_gripper',
+      tool_manifest: finrayManifest,
+      tool_packs: {
+        ...(coffeeBundle.tool_packs ?? {}),
+        soft_finray_gripper: {
+          config_digest: finrayDigest,
+          tool_manifest: { ...finrayManifest, config_digest: finrayDigest },
+        },
+      },
+    };
+    const finrayPcb: BundleFile = {
+      ...pcbBundle,
+      tool_id: 'soft_finray_gripper',
+      tool_manifest: finrayManifest,
+      tool_packs: {
+        ...(pcbBundle.tool_packs ?? {}),
+        soft_finray_gripper: {
+          config_digest: finrayDigest,
+          tool_manifest: { ...finrayManifest, config_digest: finrayDigest },
+        },
+      },
+    };
+    const finrayPcbInspect: BundleFile = {
+      ...readBundle('level4_inspection'),
+      tool_id: 'soft_finray_gripper',
+      tool_manifest: finrayManifest,
+      tool_packs: {
+        ...(readBundle('level4_inspection').tool_packs ?? {}),
+        soft_finray_gripper: {
+          config_digest: finrayDigest,
+          tool_manifest: { ...finrayManifest, config_digest: finrayDigest },
+        },
+      },
+    };
+
+    const origFetch = globalThis.fetch;
+    const origWs = (globalThis as any).WebSocket;
+    const wsSent: any[] = [];
+    const activateOrder: Array<{ scene: string; phase: 'start' | 'end' }> = [];
+    const detectLabelsSeen: Array<string | null> = [];
+    let activeWsInstance: any = null;
+    let holdFirstActivate = false;
+    let releaseFirstActivate: (() => void) | null = null;
+    let holdFirstSnap = false;
+    let releaseFirstSnap: (() => void) | null = null;
+    let holdFirstMove = false;
+    let releaseFirstMove: (() => void) | null = null;
+    let estopMode: 'ok' | '403' | '500' | 'reject' = 'ok';
+    let snapCounter = 0;
+
+    class R5StubWs {
+      static OPEN = 1;
+      public readyState = 1;
+      public onopen: ((ev?: any) => void) | null = null;
+      public onmessage: ((ev: { data: string }) => void) | null = null;
+      public onclose: (() => void) | null = null;
+      public onerror: ((ev?: any) => void) | null = null;
+      private listeners = new Map<string, Array<(ev?: any) => void>>();
+
+      constructor(_url: string) {
+        activeWsInstance = this;
+        queueMicrotask(() => this.fire('open', {}));
+      }
+
+      addEventListener(type: string, fn: (ev?: any) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+
+      removeEventListener(type: string, fn: (ev?: any) => void) {
+        const list = this.listeners.get(type) ?? [];
+        this.listeners.set(type, list.filter((f) => f !== fn));
+      }
+
+      fire(type: string, ev: any) {
+        if (type === 'open') this.onopen?.(ev);
+        if (type === 'message') this.onmessage?.(ev);
+        if (type === 'close') this.onclose?.(ev);
+        if (type === 'error') this.onerror?.(ev);
+        for (const fn of this.listeners.get(type) ?? []) fn(ev);
+      }
+
+      send(raw: string) {
+        const msg = JSON.parse(raw);
+        wsSent.push(msg);
+        if (msg.type === 'acquire_lease') {
+          queueMicrotask(() =>
+            this.fire('message', {
+              data: JSON.stringify({
+                type: 'lease_granted',
+                seq: msg.seq,
+                generation: 20 + msg.seq,
+                client_id: msg.client_id,
+              }),
+            })
+          );
+          return;
+        }
+        if (msg.type === 'command') {
+          const emitAck = () =>
+            this.fire('message', {
+              data: JSON.stringify({ type: 'command_ack', request_id: msg.request_id, ok: true, revision: 1 }),
+            });
+          if (msg.path === '/api/v1/action/move_to_pose' && holdFirstMove) {
+            holdFirstMove = false;
+            releaseFirstMove = emitAck;
+          } else {
+            queueMicrotask(emitAck);
+          }
+        }
+      }
+
+      close() {
+        this.readyState = 3;
+      }
+    }
+
+    let currentSceneOnServer = 'coffee_kiosk';
+    try {
+      (globalThis as any).WebSocket = R5StubWs;
+      globalThis.fetch = (async (input: any, init?: RequestInit) => {
+        const u = String(input);
+        if (u.includes('/api/v1/safety/describe')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ device: { follower: 'sim' }, limits: {}, hardware: {} }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/activate')) {
+          const parsed = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
+          const scene = String(parsed.scene || '');
+          activateOrder.push({ scene, phase: 'start' });
+          if (holdFirstActivate) {
+            holdFirstActivate = false;
+            await new Promise<void>((res) => {
+              releaseFirstActivate = res;
+            });
+          }
+          currentSceneOnServer = scene;
+          activateOrder.push({ scene, phase: 'end' });
+          return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/state')) {
+          if (holdFirstSnap) {
+            holdFirstSnap = false;
+            await new Promise<void>((res) => {
+              releaseFirstSnap = res;
+            });
+          }
+          snapCounter += 1;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              mode: 'sim',
+              active_scene: currentSceneOnServer,
+              active_tool: 'soft_finray_gripper',
+              robot: 'b601dm',
+              seq: snapCounter,
+              positions: [0, 0, 0, 0, 0, 1.57, 0],
+              io: { fixture_test_pass: true },
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/bundle')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              robot: 'b601dm',
+              active_scene: currentSceneOnServer,
+              active_tool: 'soft_finray_gripper',
+              tool_manifest: finrayManifest,
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/observation')) {
+          return { ok: true, status: 200, json: async () => ({ epoch_id: 950, io: {} }) } as Response;
+        }
+        if (u.includes('/api/v1/detection/trigger')) {
+          const urlObj = new URL(u);
+          // Read trigger pipeline; ArmdLiveAdapter filters hits client-side, verify label via trigger/latest or hits
+          void urlObj;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              detections: [
+                { label: 'cup_original', score: 0.92, box_norm: [0.4, 0.4, 0.5, 0.5] },
+                { label: 'cup_tampered', score: 0.99, box_norm: [0.1, 0.1, 0.2, 0.2] },
+              ],
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/action/grasp')) {
+          const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
+          detectLabelsSeen.push(body.label ?? null);
+          return { ok: true, status: 200, json: async () => ({ reachable: true }) } as Response;
+        }
+        if (u.includes('/api/v1/safety/e_stop')) {
+          if (estopMode === 'reject') {
+            throw new Error('ECONNREFUSED');
+          }
+          if (estopMode === '403') {
+            return {
+              ok: false,
+              status: 403,
+              json: async () => ({ code: 'OPERATOR_REQUIRED', message: 'Operator PIN required' }),
+            } as Response;
+          }
+          if (estopMode === '500') {
+            return {
+              ok: false,
+              status: 500,
+              json: async () => ({ message: 'Internal fault' }),
+            } as Response;
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+      }) as typeof fetch;
+
+      const adapter = new ArmdLiveAdapter();
+      await adapter.init('./', { apiBaseUrl: 'http://192.168.42.71:8765' });
+
+      // R5-2: Late lease_granted arriving after pendingLease removal/timeout must release_lease immediately and NOT set generation/heartbeat
+      wsSent.length = 0;
+      activeWsInstance.fire('message', {
+        data: JSON.stringify({
+          type: 'lease_granted',
+          seq: 999999,
+          generation: 777,
+          client_id: 'late_ghost',
+        }),
+      });
+      expect(adapter.getGeneration()).toBe(0);
+      expect((adapter as any).heartbeatTimer).toBeNull();
+      expect(wsSent.some((m) => m.type === 'release_lease' && m.generation === 777)).toBe(true);
+
+      // R5-4: Concurrent loadBundle(A), loadBundle(B), loadBundle(C) serializes POSTs: A completes first, stale B is skipped, C runs last and wins
+      activateOrder.length = 0;
+      holdFirstActivate = true;
+      const pA = adapter.loadBundle(finrayCoffee, 42);
+      await new Promise((r) => setTimeout(r, 10));
+      const pB = adapter.loadBundle(finrayPcb, 42);
+      const pC = adapter.loadBundle(finrayPcbInspect, 42);
+      releaseFirstActivate?.();
+      await Promise.all([pA, pB, pC]);
+      expect(activateOrder).toEqual([
+        { scene: finrayCoffee.scene_id, phase: 'start' },
+        { scene: finrayCoffee.scene_id, phase: 'end' },
+        { scene: finrayPcbInspect.scene_id, phase: 'start' },
+        { scene: finrayPcbInspect.scene_id, phase: 'end' },
+      ]);
+      expect(adapter.getCurrentBundle()?.scene_id).toBe(finrayPcbInspect.scene_id);
+      expect(adapter.getConfirmedBundle()?.scene_id).toBe(finrayPcbInspect.scene_id);
+
+      // R5-5: emergencyStop rejects on 403, 500, and fetch reject (never resolves silently)
+      estopMode = '403';
+      await expect(adapter.emergencyStop()).rejects.toMatchObject({ code: 'OPERATOR_REQUIRED' });
+      estopMode = '500';
+      await expect(adapter.emergencyStop()).rejects.toThrow(/Internal fault|HTTP 500/);
+      estopMode = 'reject';
+      await expect(adapter.emergencyStop()).rejects.toThrow(/ECONNREFUSED/);
+      estopMode = 'ok';
+
+      // R5-7: Default-arg getSnapshot() discards response and does NOT write latestSnapshot if bundleGeneration changes mid-flight
+      await adapter.loadBundle(finrayCoffee, 42);
+      const freshSnap = await adapter.getSnapshot();
+      expect(freshSnap).not.toBeNull();
+      const keptSeq = freshSnap!.seq;
+      holdFirstSnap = true;
+      const staleSnapP = adapter.getSnapshot();
+      await new Promise((r) => setTimeout(r, 10));
+      await adapter.loadBundle(finrayPcb, 42, { skipRemoteActivate: true });
+      releaseFirstSnap?.();
+      const staleSnapOut = await staleSnapP;
+      expect(staleSnapOut).toBeNull();
+      expect((adapter as any).latestSnapshot?.seq).toBe(keptSeq);
+
+      // R5-8: Final onProgress bundle switch returns PLAN_STALE in BOTH runCycle and runSandboxBlocksLive
+      await adapter.loadBundle(finrayCoffee, 42);
+      await adapter.setConfig({
+        programId: 'template_coffee',
+        toolId: 'soft_finray_gripper',
+        speedScale: 0.3,
+        keepoutActive: false,
+      });
+      let cycleSnaps = 0;
+      const r58Cycle = await adapter.runCycle(() => {
+        cycleSnaps += 1;
+        if (cycleSnaps === 2) {
+          void adapter.loadBundle(finrayPcb, 42, { skipRemoteActivate: true });
+        }
+      });
+      expect(r58Cycle.success).toBe(false);
+      expect(r58Cycle.code).toBe('PLAN_STALE');
+
+      await adapter.loadBundle(finrayCoffee, 42);
+      let blockSnaps = 0;
+      const r58Blocks = await adapter.runSandboxBlocksLive(
+        [{ id: 'b1', kind: 'move_pose', pose: 'scan' }],
+        { programId: 'template_coffee', toolId: 'soft_finray_gripper', speedScale: 0.3, keepoutActive: false },
+        {
+          onProgress: () => {
+            blockSnaps += 1;
+            if (blockSnaps === 3) {
+              void adapter.loadBundle(finrayPcb, 42, { skipRemoteActivate: true });
+            }
+          },
+        }
+      );
+      expect(r58Blocks.success).toBe(false);
+      expect(r58Blocks.code).toBe('PLAN_STALE');
+
+      // R5-6: runSandboxBlocksLive snapshots opts.targetLabel & opts.signal at entry (onBlockStart mutations ignored)
+      await adapter.loadBundle(finrayCoffee, 42);
+      detectLabelsSeen.length = 0;
+      const entrySigCtl = new AbortController();
+      const swappedAbortedCtl = new AbortController();
+      swappedAbortedCtl.abort();
+      const mutableOpts: any = {
+        targetLabel: 'cup_original',
+        signal: entrySigCtl.signal,
+        onBlockStart: () => {
+          mutableOpts.targetLabel = 'cup_tampered';
+          mutableOpts.signal = swappedAbortedCtl.signal;
+        },
+      };
+      const r56Res = await adapter.runSandboxBlocksLive(
+        [
+          { id: 'd1', kind: 'detect', vision: 'yolo' },
+          { id: 'p1', kind: 'pick' },
+        ],
+        { programId: 'template_coffee', toolId: 'soft_finray_gripper', speedScale: 0.3, keepoutActive: false },
+        mutableOpts
+      );
+      expect(r56Res.success).toBe(true);
+      expect(detectLabelsSeen).toEqual(['cup_original']);
+
+      // R5-3: Overlapping run1 exiting stale/late must NOT stop/release run2's active lease & heartbeat
+      await adapter.loadBundle(finrayCoffee, 42);
+      holdFirstMove = true;
+      const run1P = adapter.runSandboxBlocksLive(
+        [{ id: 'r1', kind: 'move_pose', pose: 'scan' }],
+        { programId: 'template_coffee', toolId: 'soft_finray_gripper', speedScale: 0.3, keepoutActive: false }
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      const releaseRun1Move = releaseFirstMove;
+      // Start run2 while run1 is paused in move_to_pose, and pause run2 in its move_to_pose
+      holdFirstMove = true;
+      const run2P = adapter.runSandboxBlocksLive(
+        [{ id: 'r2', kind: 'move_pose', pose: 'scan' }],
+        { programId: 'template_coffee', toolId: 'soft_finray_gripper', speedScale: 0.3, keepoutActive: false }
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      const releaseRun2Move = releaseFirstMove;
+      wsSent.length = 0;
+      // Unblock run1 while run2 is still active -> run1 detects supersession, exits stale, and MUST NOT stop or release run2's lease/heartbeat
+      releaseRun1Move?.();
+      const run1Res = await run1P;
+      expect(run1Res.success).toBe(false);
+      expect(run1Res.code).toBe('PLAN_STALE');
+      expect(wsSent.some((m) => m.type === 'release_lease')).toBe(false);
+      expect(wsSent.some((m) => m.type === 'command' && m.path === '/api/v1/motion/stop')).toBe(false);
+      expect((adapter as any).heartbeatTimer).not.toBeNull();
+      expect(adapter.getGeneration()).toBeGreaterThan(0);
+      // Finish run2 cleanly
+      releaseRun2Move?.();
+      const run2Res = await run2P;
+      expect(run2Res.success).toBe(true);
+
+      await adapter.destroy();
+    } finally {
+      globalThis.fetch = origFetch;
+      (globalThis as any).WebSocket = origWs;
+    }
   });
 });

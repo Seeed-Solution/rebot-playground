@@ -1181,6 +1181,38 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
       expect(estopCount).toBe(1);
 
       wizard.close();
+
+      // R5-5: RealArmWizardModal shows real error banner (never "Emergency stop triggered by operator.") when emergencyStop() rejects
+      const failEstops: Array<{ err: any; expectText: string }> = [
+        { err: Object.assign(new Error('Emergency stop failed: Unauthorized'), { code: 'OPERATOR_REQUIRED' }), expectText: 'OPERATOR_REQUIRED' },
+        { err: Object.assign(new Error('Emergency stop failed: HTTP 500'), { code: 'ESTOP_FAILED' }), expectText: 'ESTOP_FAILED' },
+      ];
+      for (const tc of failEstops) {
+        const errAdapter = {
+          ...fakeAdapter,
+          emergencyStop: async () => {
+            throw tc.err;
+          },
+        } as unknown as ArmdLiveAdapter;
+        const errWiz = openRealArmWizardModal({
+          templateId: 'template_coffee',
+          config: { ...tpl.initialConfig, toolId: 'default', keepoutActive: true },
+          scene: { dividerHeightMm: 50, aoiColumnEnabled: false, shuttleMode: 'off', jitterMm: 0, ngRatePct: 0 },
+          blocks: [{ id: 'd1', kind: 'detect', vision: 'yolo', targetLabel: 'cup' }],
+          baseKeepoutBoxes: baseBoxes,
+          sandboxPassed: true,
+          createAdapter: () => errAdapter,
+          onExportZip: () => {},
+        });
+        const errModal = body.querySelector('[data-testid="real-arm-wizard-modal"]')!;
+        errModal.querySelector('[data-testid="wizard-estop-btn"]')!.click();
+        await new Promise((r) => setTimeout(r, 15));
+        const banner = errModal.querySelector('[data-testid="wizard-action-error"]');
+        expect(banner).not.toBeNull();
+        expect(banner!.textContent).toContain(tc.expectText);
+        expect(banner!.textContent).not.toContain('Emergency stop triggered by operator');
+        errWiz.close();
+      }
     });
   });
 

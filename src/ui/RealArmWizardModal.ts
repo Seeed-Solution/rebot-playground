@@ -1746,13 +1746,27 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
 
   estopBtn.addEventListener('click', () => {
     runAbortCtl?.abort();
-    void adapter.emergencyStop().finally(() => {
-      if (!closed) {
-        runningFirstCycle = false;
-        actionError = { code: 'ESTOP', message: 'Emergency stop triggered by operator.' };
-        render();
+    void adapter.emergencyStop().then(
+      () => {
+        if (!closed) {
+          runningFirstCycle = false;
+          actionError = { code: 'ESTOP', message: 'Emergency stop triggered by operator.' };
+          render();
+        }
+      },
+      (err: any) => {
+        if (!closed) {
+          runningFirstCycle = false;
+          actionError = {
+            code: String(err?.code || 'ESTOP_FAILED'),
+            message:
+              err?.message ||
+              'Emergency stop command failed — check connection or cut physical power immediately.',
+          };
+          render();
+        }
       }
-    });
+    );
   });
 
   const unsubRevision = opts.registerRevisionInvalidator?.(() => {
