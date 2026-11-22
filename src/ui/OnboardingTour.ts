@@ -265,14 +265,6 @@ export class OnboardingTour {
       hidden: '',
     }, [head, this.titleEl, this.bodyEl, this.hintEl, this.dotsRow, footer]);
 
-    // Non-blocking floating card anchored bottom-right above dock
-    this.root.style.position = 'fixed';
-    this.root.style.right = '16px';
-    this.root.style.bottom = '86px';
-    this.root.style.width = 'min(360px, calc(100vw - 24px))';
-    this.root.style.zIndex = '18';
-    this.root.style.pointerEvents = 'auto';
-
     this.root.addEventListener('keydown', (ev: Event) => {
       const ke = ev as KeyboardEvent;
       if (ke.key === 'Escape') {

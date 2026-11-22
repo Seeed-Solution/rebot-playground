@@ -9,6 +9,7 @@ import {
   resolveCanonicalPoseName,
   type ArmdPoseBinding,
 } from '../src/adapters/ArmdLiveAdapter.ts';
+import { computeToolConfigDigestSync } from '../src/adapters/toolDigest.ts';
 import type {
   ArmdDetectionResult,
   ArmdProbeResult,
@@ -627,6 +628,114 @@ describe('Real-Arm Requirements & Preflight Foolproofing Engine', () => {
     const cmds = buildCliDeployCommands('template_coffee', '192.168.42.1');
     expect(cmds.applyProfile).toContain('rebot-scene apply-profile deploy_profile.json --yes');
     expect(cmds.runPc).toContain('REBOT_HOST=192.168.42.1 python3 main.py');
+
+    // m02: Missing activeTool exposes unresolved status; Active Tool Verified requires matching digest;
+    // commissioning prompt directs to POST /api/v1/tool/commissioning/confirm (not cockpit button).
+    const unresolvedItem = passEval.items.find((i) => i.id === 'tool_match');
+    expect(unresolvedItem?.status).toBe('warn');
+    expect(unresolvedItem?.titleEn).toContain('Unresolved');
+
+    const stockDigest = computeToolConfigDigestSync({ id: 'default', kind: 'gripper' }, 'b601dm');
+    const verifiedEval = evaluatePreflightChecks({
+      requirements: req,
+      probe: {
+        ...healthyProbe,
+        activeTool: {
+          schema_version: 1,
+          id: 'default',
+          is_stock: true,
+          kind: 'gripper',
+          tcp_offset_m: [0, 0, 0],
+          config_digest: stockDigest,
+          pack_digest: null,
+          commissioning_required: false,
+        },
+      },
+      sandboxPassed: true,
+      safetyAck: true,
+      profileSynced: true,
+      visionTestResult: okVision,
+    });
+    expect(verifiedEval.items.find((i) => i.id === 'tool_match')).toMatchObject({
+      status: 'pass',
+      titleEn: 'Active Tool Verified',
+    });
+
+    const digestMismatchEval = evaluatePreflightChecks({
+      requirements: req,
+      probe: {
+        ...healthyProbe,
+        activeTool: {
+          schema_version: 1,
+          id: 'default',
+          is_stock: true,
+          kind: 'gripper',
+          tcp_offset_m: [0, 0, 0],
+          config_digest: 'v1:' + '0'.repeat(64),
+          pack_digest: null,
+          commissioning_required: false,
+        },
+      },
+      sandboxPassed: true,
+      safetyAck: true,
+      profileSynced: true,
+      visionTestResult: okVision,
+    });
+    expect(digestMismatchEval.canTeachPoses).toBe(false);
+    expect(digestMismatchEval.blockers.find((i) => i.id === 'tool_match')?.titleEn).toBe(
+      'Active Tool Digest Mismatch'
+    );
+
+    const nonStockNoBundleDigest = evaluatePreflightChecks({
+      requirements: { ...req, toolId: 'custom_jaw' },
+      probe: {
+        ...healthyProbe,
+        activeTool: {
+          schema_version: 1,
+          id: 'custom_jaw',
+          is_stock: false,
+          kind: 'gripper',
+          tcp_offset_m: [0.02, 0, 0],
+          config_digest: 'v1:' + 'a'.repeat(64),
+          pack_digest: null,
+          commissioning_required: false,
+        },
+      },
+      sandboxPassed: true,
+      safetyAck: true,
+      profileSynced: true,
+      visionTestResult: okVision,
+    });
+    const unverifiedItem = nonStockNoBundleDigest.items.find((i) => i.id === 'tool_match');
+    expect(unverifiedItem?.status).toBe('warn');
+    expect(unverifiedItem?.titleEn).not.toBe('Active Tool Verified');
+    expect(unverifiedItem?.titleEn).toContain('Unverified');
+
+    const commissioningEval = evaluatePreflightChecks({
+      requirements: { ...req, toolId: 'custom_jaw' },
+      probe: {
+        ...healthyProbe,
+        activeTool: {
+          schema_version: 1,
+          id: 'custom_jaw',
+          is_stock: false,
+          kind: 'gripper',
+          tcp_offset_m: [0.02, 0, 0],
+          config_digest: 'v1:' + 'a'.repeat(64),
+          pack_digest: null,
+          commissioning_required: true,
+        },
+      },
+      sandboxPassed: true,
+      safetyAck: true,
+      profileSynced: true,
+      visionTestResult: okVision,
+    });
+    const commItem = commissioningEval.items.find((i) => i.id === 'tool_commissioning');
+    expect(commItem?.status).toBe('block');
+    expect(commItem?.detailEn).toContain('/api/v1/tool/commissioning/confirm');
+    expect(commItem?.detailEn).not.toContain('cockpit');
+    expect(commItem?.fixEn).toContain('/api/v1/tool/commissioning/confirm');
   });
 });
 
@@ -712,6 +821,16 @@ describe('ArmdLiveAdapter Device Probe, Pose Teaching, Detection & Live Block Ru
             robot: 'b601dm',
             dof: 7,
             capabilities: { poses: true, place: true, grasp: true, keepout: true },
+            active_tool: {
+              schema_version: 1,
+              id: 'default',
+              is_stock: true,
+              kind: 'gripper',
+              tcp_offset_m: [0, 0, 0],
+              config_digest: computeToolConfigDigestSync({ id: 'default', kind: 'gripper' }, 'b601dm'),
+              pack_digest: null,
+              commissioning_required: false,
+            },
           }),
         } as any;
       }
@@ -1062,6 +1181,300 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
       expect(estopCount).toBe(1);
 
       wizard.close();
+
+      // R5-5: RealArmWizardModal shows real error banner (never "Emergency stop triggered by operator.") when emergencyStop() rejects
+      const failEstops: Array<{ err: any; expectText: string }> = [
+        { err: Object.assign(new Error('Emergency stop failed: Unauthorized'), { code: 'OPERATOR_REQUIRED' }), expectText: 'OPERATOR_REQUIRED' },
+        { err: Object.assign(new Error('Emergency stop failed: HTTP 500'), { code: 'ESTOP_FAILED' }), expectText: 'ESTOP_FAILED' },
+      ];
+      for (const tc of failEstops) {
+        const errAdapter = {
+          ...fakeAdapter,
+          emergencyStop: async () => {
+            throw tc.err;
+          },
+        } as unknown as ArmdLiveAdapter;
+        const errWiz = openRealArmWizardModal({
+          templateId: 'template_coffee',
+          config: { ...tpl.initialConfig, toolId: 'default', keepoutActive: true },
+          scene: { dividerHeightMm: 50, aoiColumnEnabled: false, shuttleMode: 'off', jitterMm: 0, ngRatePct: 0 },
+          blocks: [{ id: 'd1', kind: 'detect', vision: 'yolo', targetLabel: 'cup' }],
+          baseKeepoutBoxes: baseBoxes,
+          sandboxPassed: true,
+          createAdapter: () => errAdapter,
+          onExportZip: () => {},
+        });
+        const errModal = body.querySelector('[data-testid="real-arm-wizard-modal"]')!;
+        errModal.querySelector('[data-testid="wizard-estop-btn"]')!.click();
+        await new Promise((r) => setTimeout(r, 15));
+        const banner = errModal.querySelector('[data-testid="wizard-action-error"]');
+        expect(banner).not.toBeNull();
+        expect(banner!.textContent).toContain(tc.expectText);
+        expect(banner!.textContent).not.toContain('Emergency stop triggered by operator');
+        errWiz.close();
+      }
+
+      // R6 M6: Aborted run finishing with CANCELLED after E-stop failure MUST NOT overwrite E-stop failure banner
+      let releaseAbortedCycle: (() => void) | null = null;
+      const raceAdapter = {
+        ...fakeAdapter,
+        runSandboxBlocksLive: async (_blocks: any, _cfg: any, runOpts: any) => {
+          await new Promise<void>((res) => {
+            releaseAbortedCycle = res;
+          });
+          expect(runOpts?.signal?.aborted).toBe(true);
+          return {
+            success: false,
+            code: 'CANCELLED',
+            message: 'Execution aborted by user.',
+            cycleTimeS: 0.1,
+            simTimeS: 0.1,
+            stagesCompleted: {},
+            collisionOccurred: false,
+            torqueHoldOccurred: false,
+            finalIo: {},
+          };
+        },
+        emergencyStop: async () => {
+          throw Object.assign(new Error('Emergency stop failed: HTTP 500'), { code: 'ESTOP_FAILED' });
+        },
+      } as unknown as ArmdLiveAdapter;
+      const raceWiz = openRealArmWizardModal({
+        templateId: 'template_coffee',
+        config: { ...tpl.initialConfig, toolId: 'default', keepoutActive: true },
+        scene: { dividerHeightMm: 50, aoiColumnEnabled: false, shuttleMode: 'off', jitterMm: 0, ngRatePct: 0 },
+        blocks: [{ id: 'd1', kind: 'detect', vision: 'yolo', targetLabel: 'cup' }],
+        baseKeepoutBoxes: baseBoxes,
+        sandboxPassed: true,
+        createAdapter: () => raceAdapter,
+        onExportZip: () => {},
+      });
+      const raceModal = body.querySelector('[data-testid="real-arm-wizard-modal"]')!;
+      raceModal.querySelector('[data-testid="wizard-step-1"]')!.click();
+      raceModal.querySelector('[data-testid="wizard-probe-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      raceModal.querySelector('[data-testid="wizard-step-2"]')!.click();
+      raceModal.querySelector('[data-testid="wizard-sync-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      raceModal.querySelector('[data-testid="wizard-step-3"]')!.click();
+      raceModal.querySelector('[data-testid="wizard-pose-save-scan"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      raceModal.querySelector('[data-testid="wizard-step-4"]')!.click();
+      const raceAck = raceModal.querySelector('[data-testid="wizard-safety-ack"]')!;
+      raceAck.checked = true;
+      raceAck.dispatchEvent({ type: 'change' });
+      raceModal.querySelector('[data-testid="wizard-run-first-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      raceModal.querySelector('[data-testid="wizard-estop-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      releaseAbortedCycle?.();
+      await new Promise((r) => setTimeout(r, 15));
+      const raceBanner = raceModal.querySelector('[data-testid="wizard-action-error"]');
+      expect(raceBanner).not.toBeNull();
+      expect(raceBanner!.textContent).toContain('ESTOP_FAILED');
+      expect(raceBanner!.textContent).not.toContain('CANCELLED');
+      raceWiz.close();
+
+      // R7 M4 + B2: Pending E-stop from run A MUST NOT clear runningFirstCycle after run B starts;
+      // and E-stop aborts an active pose preview (moveToPose receives signal.aborted === true).
+      let releaseEstopM4: (() => void) | null = null;
+      let releaseRunB: (() => void) | null = null;
+      let runCountM4 = 0;
+      let capturedPoseSignal: AbortSignal | undefined;
+      let releasePosePreview: (() => void) | null = null;
+      const r7Adapter = {
+        ...fakeAdapter,
+        moveToPose: async (_name: string, _speed?: number, mOpts?: any) => {
+          capturedPoseSignal = mOpts?.signal;
+          await new Promise<void>((res) => {
+            releasePosePreview = res;
+          });
+          return { ok: true };
+        },
+        runSandboxBlocksLive: async () => {
+          runCountM4 += 1;
+          if (runCountM4 === 1) {
+            return {
+              success: false,
+              code: 'CANCELLED',
+              message: 'Execution aborted by user.',
+              cycleTimeS: 0.05,
+              simTimeS: 0.05,
+              stagesCompleted: {},
+              collisionOccurred: false,
+              torqueHoldOccurred: false,
+              finalIo: {},
+            };
+          }
+          await new Promise<void>((res) => {
+            releaseRunB = res;
+          });
+          return {
+            success: true,
+            code: null,
+            cycleTimeS: 0.1,
+            simTimeS: 0.1,
+            stagesCompleted: { returned_home: true },
+            collisionOccurred: false,
+            torqueHoldOccurred: false,
+            finalIo: {},
+          };
+        },
+        emergencyStop: async () => {
+          await new Promise<void>((res) => {
+            releaseEstopM4 = res;
+          });
+        },
+      } as unknown as ArmdLiveAdapter;
+      const r7Wiz = openRealArmWizardModal({
+        templateId: 'template_coffee',
+        config: { ...tpl.initialConfig, toolId: 'default', keepoutActive: true },
+        scene: { dividerHeightMm: 50, aoiColumnEnabled: false, shuttleMode: 'off', jitterMm: 0, ngRatePct: 0 },
+        blocks: [{ id: 'd1', kind: 'detect', vision: 'yolo', targetLabel: 'cup' }],
+        baseKeepoutBoxes: baseBoxes,
+        sandboxPassed: true,
+        createAdapter: () => r7Adapter,
+        onExportZip: () => {},
+      });
+      const r7Modal = body.querySelector('[data-testid="real-arm-wizard-modal"]')!;
+      r7Modal.querySelector('[data-testid="wizard-step-1"]')!.click();
+      r7Modal.querySelector('[data-testid="wizard-probe-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      r7Modal.querySelector('[data-testid="wizard-step-2"]')!.click();
+      r7Modal.querySelector('[data-testid="wizard-sync-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      r7Modal.querySelector('[data-testid="wizard-step-3"]')!.click();
+      r7Modal.querySelector('[data-testid="wizard-pose-save-scan"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      r7Modal.querySelector('[data-testid="wizard-pose-save-home"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+
+      // B2 UI: Pose preview passes AbortSignal that E-stop aborts immediately
+      r7Modal.querySelector('[data-testid="wizard-pose-move-scan"]')!.click();
+      await new Promise((r) => setTimeout(r, 10));
+      expect(capturedPoseSignal).toBeDefined();
+      expect(capturedPoseSignal?.aborted).toBe(false);
+      r7Modal.querySelector('[data-testid="wizard-estop-btn"]')!.click();
+      expect(capturedPoseSignal?.aborted).toBe(true);
+      releaseEstopM4?.();
+      releasePosePreview?.();
+      await new Promise((r) => setTimeout(r, 15));
+
+      // M4 UI: Run A -> click E-stop (held) -> Run A settles & user starts Run B -> E-stop A resolves -> Run B stays runningFirstCycle=true!
+      r7Modal.querySelector('[data-testid="wizard-step-4"]')!.click();
+      const r7Ack = r7Modal.querySelector('[data-testid="wizard-safety-ack"]')!;
+      r7Ack.checked = true;
+      r7Ack.dispatchEvent({ type: 'change' });
+      expect((r7Modal.querySelector('[data-testid="wizard-run-first-btn"]') as any).disabled).toBe(false);
+      r7Modal.querySelector('[data-testid="wizard-run-first-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(runCountM4).toBe(1);
+      r7Modal.querySelector('[data-testid="wizard-estop-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      // Run A resolved CANCELLED, so button is enabled to start Run B while E-stop A HTTP is still pending
+      expect((r7Modal.querySelector('[data-testid="wizard-run-first-btn"]') as any).disabled).toBe(false);
+      r7Modal.querySelector('[data-testid="wizard-run-first-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(runCountM4).toBe(2);
+      expect((r7Modal.querySelector('[data-testid="wizard-run-first-btn"]') as any).disabled).toBe(true);
+      // Delayed E-stop A HTTP completes -> MUST NOT clear runningFirstCycle for active Run B
+      releaseEstopM4?.();
+      await new Promise((r) => setTimeout(r, 15));
+      expect((r7Modal.querySelector('[data-testid="wizard-run-first-btn"]') as any).disabled).toBe(true);
+      releaseRunB?.();
+      await new Promise((r) => setTimeout(r, 15));
+      expect((r7Modal.querySelector('[data-testid="wizard-run-first-btn"]') as any).disabled).toBe(false);
+
+      // R8 M3: Stale E-stop callback after newer Run B starts or after newer E-stop click MUST NOT overwrite actionError/estopErrorSeq/runningFirstCycle
+      let estopModeM3: 'hold_fail_a' | 'ok_b' = 'hold_fail_a';
+      let releaseEstopA: ((err: any) => void) | null = null;
+      let runFailB = false;
+      const m3Adapter = {
+        ...fakeAdapter,
+        runSandboxBlocksLive: async () => {
+          if (runFailB) {
+            return {
+              success: false,
+              code: 'TARGET_LOST',
+              message: 'Run B failed with TARGET_LOST',
+              cycleTimeS: 0.05,
+              simTimeS: 0.05,
+              stagesCompleted: {},
+              collisionOccurred: false,
+              torqueHoldOccurred: false,
+              finalIo: {},
+            };
+          }
+          await new Promise<void>(() => {
+            // stays active while E-stop is tested
+          });
+          return {} as any;
+        },
+        emergencyStop: async () => {
+          if (estopModeM3 === 'hold_fail_a') {
+            await new Promise<void>((_res, rej) => {
+              releaseEstopA = rej;
+            });
+          }
+        },
+      } as unknown as ArmdLiveAdapter;
+      const m3Wiz = openRealArmWizardModal({
+        templateId: 'template_coffee',
+        config: { ...tpl.initialConfig, toolId: 'default', keepoutActive: true },
+        scene: { dividerHeightMm: 50, aoiColumnEnabled: false, shuttleMode: 'off', jitterMm: 0, ngRatePct: 0 },
+        blocks: [{ id: 'd1', kind: 'detect', vision: 'yolo', targetLabel: 'cup' }],
+        baseKeepoutBoxes: baseBoxes,
+        sandboxPassed: true,
+        createAdapter: () => m3Adapter,
+        onExportZip: () => {},
+      });
+      const m3Modal = body.querySelector('[data-testid="real-arm-wizard-modal"]')!;
+      m3Modal.querySelector('[data-testid="wizard-step-1"]')!.click();
+      m3Modal.querySelector('[data-testid="wizard-probe-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      m3Modal.querySelector('[data-testid="wizard-step-2"]')!.click();
+      m3Modal.querySelector('[data-testid="wizard-sync-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      m3Modal.querySelector('[data-testid="wizard-step-3"]')!.click();
+      m3Modal.querySelector('[data-testid="wizard-pose-save-scan"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      m3Modal.querySelector('[data-testid="wizard-pose-save-home"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      m3Modal.querySelector('[data-testid="wizard-step-4"]')!.click();
+      const m3Ack = m3Modal.querySelector('[data-testid="wizard-safety-ack"]')!;
+      m3Ack.checked = true;
+      m3Ack.dispatchEvent({ type: 'change' });
+
+      // Case A: Click E-stop 1 (held/rejected) -> click E-stop 2 (succeeds immediately) -> delayed E-stop 1 MUST NOT overwrite ESTOP banner!
+      m3Modal.querySelector('[data-testid="wizard-estop-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 10));
+      const rejectClick1 = releaseEstopA;
+      releaseEstopA = null;
+      estopModeM3 = 'ok_b';
+      m3Modal.querySelector('[data-testid="wizard-estop-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(m3Modal.querySelector('[data-testid="wizard-action-error"]')?.textContent).toContain('ESTOP');
+      rejectClick1?.(Object.assign(new Error('Stale E-stop 1 failed'), { code: 'ESTOP_FAILED' }));
+      await new Promise((r) => setTimeout(r, 15));
+      expect(m3Modal.querySelector('[data-testid="wizard-action-error"]')?.textContent).toContain('ESTOP');
+      expect(m3Modal.querySelector('[data-testid="wizard-action-error"]')?.textContent).not.toContain('ESTOP_FAILED');
+
+      // Case B: Start Run A -> click E-stop (held) -> start failing Run B -> delayed E-stop A MUST NOT overwrite Run B's TARGET_LOST!
+      estopModeM3 = 'hold_fail_a';
+      m3Modal.querySelector('[data-testid="wizard-estop-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 10));
+      const rejectStaleEstop = releaseEstopA;
+      runFailB = true;
+      m3Modal.querySelector('[data-testid="wizard-run-first-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(m3Modal.querySelector('[data-testid="wizard-action-error"]')?.textContent).toContain('TARGET_LOST');
+      rejectStaleEstop?.(Object.assign(new Error('Old E-stop rejected late'), { code: 'ESTOP_FAILED' }));
+      await new Promise((r) => setTimeout(r, 15));
+      expect(m3Modal.querySelector('[data-testid="wizard-action-error"]')?.textContent).toContain('TARGET_LOST');
+      expect(m3Modal.querySelector('[data-testid="wizard-action-error"]')?.textContent).not.toContain('ESTOP_FAILED');
+
+      m3Wiz.close();
+      r7Wiz.close();
     });
   });
 
@@ -2034,6 +2447,13 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
       (globalThis as any).WebSocket = KeepoutOrderWs;
       globalThis.fetch = (async (url: RequestInfo | URL) => {
         const u = String(url);
+        if (u.includes('/api/v1/safety/describe')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ device: { follower: 'sim', dof: 7 } }),
+          } as Response;
+        }
         if (u.includes('/api/v1/sandbox/state')) {
           return {
             ok: true,
@@ -2406,6 +2826,26 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
           if (u.includes('/api/v1/action/grasp')) {
             return await dryRunPromise;
           }
+          if (u.includes('/api/v1/observation/schema')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                robot: 'b601dm',
+                dof: 7,
+                active_tool: {
+                  schema_version: 1,
+                  id: 'default',
+                  is_stock: true,
+                  kind: 'gripper',
+                  tcp_offset_m: [0, 0, 0],
+                  config_digest: computeToolConfigDigestSync({ id: 'default', kind: 'gripper' }, 'b601dm'),
+                  pack_digest: null,
+                  commissioning_required: false,
+                },
+              }),
+            } as Response;
+          }
           if (u.includes('/api/v1/sandbox/state') || u.includes('/api/v1/observation')) {
             return { ok: true, status: 200, json: async () => ({ epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }) } as Response;
           }
@@ -2549,8 +2989,15 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
         });
         globalThis.fetch = (async (url: RequestInfo | URL) => {
           const u = String(url);
+          if (u.includes('/api/v1/safety/describe')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({ device: { follower: 'sim', dof: 7 } }),
+            } as Response;
+          }
           if (u.includes('/api/v1/sandbox/state') || u.includes('/api/v1/observation')) {
-            return { ok: true, status: 200, json: async () => ({ mode: 'sim', epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }) } as Response;
+            return { ok: true, status: 200, json: async () => ({ mode: 'sim', active_tool: 'default', epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }) } as Response;
           }
           if (u.includes('/api/v1/workspace/keepout')) {
             return { ok: true, status: 200, json: async () => ({ boxes: [], revision: 1 }) } as Response;
@@ -2672,6 +3119,26 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
           if (u.includes('/api/v1/action/grasp')) {
             dryBodies.push(JSON.parse(String(init?.body || '{}')));
             return { ok: true, status: 200, json: async () => ({ reachable: true }) } as Response;
+          }
+          if (u.includes('/api/v1/observation/schema')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                robot: 'b601dm',
+                dof: 7,
+                active_tool: {
+                  schema_version: 1,
+                  id: 'default',
+                  is_stock: true,
+                  kind: 'gripper',
+                  tcp_offset_m: [0, 0, 0],
+                  config_digest: computeToolConfigDigestSync({ id: 'default', kind: 'gripper' }, 'b601dm'),
+                  pack_digest: null,
+                  commissioning_required: false,
+                },
+              }),
+            } as Response;
           }
           if (u.includes('/api/v1/sandbox/state') || u.includes('/api/v1/observation')) {
             return { ok: true, status: 200, json: async () => ({ epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }) } as Response;
@@ -2947,6 +3414,26 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
                 active_tool: 'default',
                 epoch_id: 1,
                 positions: [0, 0, 0, 0, 0, 0, 0],
+              }),
+            } as Response;
+          }
+          if (u.includes('/api/v1/observation/schema')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                robot: 'b601dm',
+                dof: 7,
+                active_tool: {
+                  schema_version: 1,
+                  id: 'default',
+                  is_stock: true,
+                  kind: 'gripper',
+                  tcp_offset_m: [0, 0, 0],
+                  config_digest: computeToolConfigDigestSync({ id: 'default', kind: 'gripper' }, 'b601dm'),
+                  pack_digest: null,
+                  commissioning_required: false,
+                },
               }),
             } as Response;
           }
@@ -4043,6 +4530,26 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
           }
           if (u.includes('api/v1/poses')) {
             return { ok: false, status: 503, json: async () => ({ error: 'HTTP 503' }) } as Response;
+          }
+          if (u.includes('api/v1/observation/schema')) {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                robot: 'b601dm',
+                dof: 7,
+                active_tool: {
+                  schema_version: 1,
+                  id: 'default',
+                  is_stock: true,
+                  kind: 'gripper',
+                  tcp_offset_m: [0, 0, 0],
+                  config_digest: computeToolConfigDigestSync({ id: 'default', kind: 'gripper' }, 'b601dm'),
+                  pack_digest: null,
+                  commissioning_required: false,
+                },
+              }),
+            } as Response;
           }
           if (u.includes('api/v1/observation')) {
             return { ok: true, status: 200, json: async () => ({ epoch_id: 1, positions: [0, 0, 0, 0, 0, 0, 0] }) } as Response;
@@ -5874,6 +6381,7 @@ finally:
               tool_manifest: {
                 id: 'custom_jaw_tool',
                 name: 'Custom Jaw',
+                tcp_offset: [0, 0, 0],
                 io: [],
               },
               scene_assets: [{ path: 'meshes/workpiece.stl', sha256: sceneMeshSha }],
@@ -6655,7 +7163,21 @@ describe('P1-3: move_pose & branch_ng Workflow Blocks (Spec, UI, WASM, Live, Pyt
           return {
             ok: true,
             status: 200,
-            json: async () => ({ robot: 'b601dm', dof: 7, capabilities: { poses: true, place: true, grasp: true } }),
+            json: async () => ({
+              robot: 'b601dm',
+              dof: 7,
+              capabilities: { poses: true, place: true, grasp: true },
+              active_tool: {
+                schema_version: 1,
+                id: 'default',
+                is_stock: true,
+                kind: 'gripper',
+                tcp_offset_m: [0, 0, 0],
+                config_digest: computeToolConfigDigestSync({ id: 'default', kind: 'gripper' }, 'b601dm'),
+                pack_digest: null,
+                commissioning_required: false,
+              },
+            }),
           } as any;
         }
         if (u.includes('/api/v1/observation')) {
@@ -7051,6 +7573,27 @@ describe('P1-4: L1 3-Step Interactive OnboardingTour', () => {
       }
     });
   });
+
+  it('anchors .onboarding-tour via CSS top-right without inline bottom: 86px overlap on .slot-popover', async () => {
+    await withTestDom(({ body }) => {
+      const storage = makeMemoryStorage();
+      const tour = new OnboardingTour({ storage, autoOpen: true });
+      body.append(tour.root);
+
+      expect(tour.root.classList.contains('onboarding-tour')).toBe(true);
+      expect(tour.root.getAttribute('class')).toContain('onboarding-tour');
+      expect(tour.root.style.bottom).not.toBe('86px');
+      expect(tour.root.style.bottom ?? '').toBe('');
+
+      const cssPath = path.resolve(process.cwd(), 'src/styles/main.css');
+      const cssText = fs.readFileSync(cssPath, 'utf8');
+      const tourBlockMatch = cssText.match(/\.onboarding-tour\s*\{([^}]*)\}/);
+      expect(tourBlockMatch).not.toBeNull();
+      const tourBlock = tourBlockMatch![1];
+      expect(tourBlock).toMatch(/bottom:\s*auto\b/);
+      expect(tourBlock).toMatch(/top:\s*calc\(var\(--edge-t,\s*12px\)\s*\+\s*58px\)/);
+    });
+  });
 });
 
 describe('P1-4: Campaign Levels L6 (SO-ARM101) & L7 (Real-Arm Safety Rehearsal)', () => {
@@ -7371,7 +7914,25 @@ describe('Codex R1 Regression Fixes (B1-B4, M6, m1, M10-M12, M14, m4)', () => {
     globalThis.fetch = (async (url: string) => {
       const u = String(url);
       if (u.includes('/api/v1/observation/schema')) {
-        return { ok: true, status: 200, json: async () => ({ robot: 'b601dm', dof: 7, capabilities: { poses: true, place: true, grasp: true } }) } as any;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            robot: 'b601dm',
+            dof: 7,
+            capabilities: { poses: true, place: true, grasp: true },
+            active_tool: {
+              schema_version: 1,
+              id: 'default',
+              is_stock: true,
+              kind: 'gripper',
+              tcp_offset_m: [0, 0, 0],
+              config_digest: computeToolConfigDigestSync({ id: 'default', kind: 'gripper' }, 'b601dm'),
+              pack_digest: null,
+              commissioning_required: false,
+            },
+          }),
+        } as any;
       }
       if (u.includes('/api/v1/observation')) {
         return { ok: true, status: 200, json: async () => ({ epoch_id: 1, safety_state: 'idle', positions: [0, 0, 0, 0, 0, 1.57, 0], io: {} }) } as any;
@@ -7634,7 +8195,25 @@ describe('Codex R1 Regression Fixes (B1-B4, M6, m1, M10-M12, M14, m4)', () => {
     globalThis.fetch = (async (url: string) => {
       const u = String(url);
       if (u.includes('/api/v1/observation/schema')) {
-        return { ok: true, status: 200, json: async () => ({ robot: 'b601dm', dof: 7, capabilities: { poses: true, place: true, grasp: true } }) } as any;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            robot: 'b601dm',
+            dof: 7,
+            capabilities: { poses: true, place: true, grasp: true },
+            active_tool: {
+              schema_version: 1,
+              id: 'default',
+              is_stock: true,
+              kind: 'gripper',
+              tcp_offset_m: [0, 0, 0],
+              config_digest: computeToolConfigDigestSync({ id: 'default', kind: 'gripper' }, 'b601dm'),
+              pack_digest: null,
+              commissioning_required: false,
+            },
+          }),
+        } as any;
       }
       if (u.includes('/api/v1/observation')) {
         return { ok: true, status: 200, json: async () => ({ epoch_id: 1, safety_state: 'idle', positions: [0, 0, 0, 0, 0, 1.57, 0], io: {} }) } as any;

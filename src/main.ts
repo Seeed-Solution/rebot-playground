@@ -90,7 +90,7 @@ import { recordFunnelEvent } from './telemetry/funnel.ts';
 import { getLang, onLangChange, pick, t } from './i18n/index.ts';
 import { Viewport3D, type KeepoutBox } from './ui/Viewport3D.ts';
 import { Header, type AppMode } from './ui/Header.ts';
-import { ALL_CONTROLS, buildSlotControls } from './ui/Controls.ts';
+import { ALL_CONTROLS, buildSlotControls, resolveCompatibleBundleTools, resolveToolDisplayLabel } from './ui/Controls.ts';
 import { LoadoutDeck, SLOT_IDS, slotTitle } from './ui/LoadoutDeck.ts';
 import { visionBadge } from './ui/VisionPanel.ts';
 import { buildSandboxWorkbench, type SandboxWorkbenchTab } from './ui/SandboxWorkbench.ts';
@@ -1796,9 +1796,38 @@ class App {
     this.viewport.setKeepoutBoxes(this.keepoutBoxes, this.config.keepoutActive, showInactiveGhost);
   }
 
+  private hasInvalidToolPacksDeclaration(): boolean {
+    return Boolean(
+      this.bundle &&
+        Object.prototype.hasOwnProperty.call(this.bundle, 'tool_packs') &&
+        (!this.bundle.tool_packs ||
+          typeof this.bundle.tool_packs !== 'object' ||
+          Array.isArray(this.bundle.tool_packs))
+    );
+  }
+
+  private hasDeclaredToolPacks(): boolean {
+    return Boolean(
+      this.bundle?.tool_packs &&
+        typeof this.bundle.tool_packs === 'object' &&
+        !Array.isArray(this.bundle.tool_packs)
+    );
+  }
+
+  private hasInvalidToolSelection(): boolean {
+    if (this.hasInvalidToolPacksDeclaration()) return true;
+    if (!this.hasDeclaredToolPacks()) return false;
+    const tools = this.availableTools();
+    return tools.length === 0 || !tools.includes(this.config.toolId);
+  }
+
   private availableTools(): string[] {
-    const packs = this.bundle?.tool_packs ? Object.keys(this.bundle.tool_packs) : [];
-    if (packs.length > 0) return packs;
+    if (this.hasInvalidToolPacksDeclaration()) {
+      return [];
+    }
+    if (this.hasDeclaredToolPacks()) {
+      return resolveCompatibleBundleTools(this.bundle, this.config.robot).map((entry) => entry.id);
+    }
     if (!this.bundle && this.previewToolIds.length > 0) return this.previewToolIds;
     return [this.bundle?.tool_id ?? this.config.toolId];
   }
@@ -2146,6 +2175,25 @@ class App {
 
   private async runCycle(seed = 42): Promise<EpisodeRunResult | null> {
     if (this.running || this.loading || this.applyingAsset) return null;
+    if (this.hasInvalidToolSelection()) {
+      const blockedRes: EpisodeRunResult = {
+        success: false,
+        code: 'INVALID_COMMAND',
+        message: pick(
+          '当前包未包含有效的兼容工具配置，已禁用运行。',
+          'Execution disabled: bundle declared tool_packs with no valid compatible tool.'
+        ),
+        cycleTimeS: 0,
+        simTimeS: 0,
+        stagesCompleted: {},
+        collisionOccurred: false,
+        torqueHoldOccurred: false,
+        finalIo: {},
+      };
+      this.result = blockedRes;
+      this.afterResult(blockedRes);
+      return blockedRes;
+    }
     if (this.isLiveHardwareBlockedForSpec()) {
       const blockedRes: EpisodeRunResult = {
         success: false,
@@ -2224,7 +2272,7 @@ class App {
 
   private async runBatch(count = BATCH_RUNS): Promise<void> {
     if (this.running || this.loading || this.applyingAsset || !this.adapter.runBatch) return;
-    if (this.isLiveHardwareBlockedForSpec()) return;
+    if (this.hasInvalidToolSelection() || this.isLiveHardwareBlockedForSpec()) return;
     const safeCount = typeof count === 'number' && Number.isFinite(count) ? count : BATCH_RUNS;
     const totalRuns = Math.min(50, Math.max(1, Math.round(safeCount)));
     this.running = true;
@@ -2810,6 +2858,7 @@ class App {
     openRealArmWizardModal({
       templateId: this.spec.id,
       config: this.config,
+      bundle: this.bundle,
       scene: this.sandboxScene,
       blocks: this.sandboxBlocks as BaseSandboxBlock[],
       customAsset: cloneCustomSandboxAsset(this.customSandboxAsset),
@@ -2911,9 +2960,15 @@ class App {
     const c = this.config;
     const ctl = this.controlsFor();
     const isLevel4Focus = this.mode === 'campaign' && this.spec.id === 'level4_inspection';
-    const toolKey = ({ default: 'toolDefault', wide_cup_gripper: 'toolWide', suction: 'toolSuction', screwdriver: 'toolScrewdriver' } as const)[
-      c.toolId as 'default'
-    ];
+    const packs = this.bundle?.tool_packs;
+    const packManifest =
+      packs &&
+      typeof packs === 'object' &&
+      !Array.isArray(packs) &&
+      Object.prototype.hasOwnProperty.call(packs, c.toolId)
+        ? packs[c.toolId]?.tool_manifest
+        : undefined;
+    const toolBadge = resolveToolDisplayLabel(c.toolId, packManifest);
     const motion: string[] = [];
     if (isLevel4Focus && ctl.dwellSlider) motion.push(`${fmt(c.dwellS ?? 1.0, 1)}s`);
     if (ctl.speedSliders || !(ctl.viaPointZ || ctl.dwellSlider)) motion.push(`${fmt(c.speedScale ?? 0.3, 2)}×`);
@@ -2927,7 +2982,7 @@ class App {
     if (!isLevel4Focus && ctl.ngSorting) safety.push(`${t('badgeNg')}${mark(c.ngSorting)}`);
     if (ctl.policyToggle) safety.push(`${t('badgePolicy')}${mark(c.policyEnabled)}`);
     return {
-      tool: toolKey ? t(toolKey) : c.toolId,
+      tool: toolBadge,
       vision: visionBadge(c),
       motion: motion.join(' · '),
       safety: safety.join(' '),
@@ -3001,6 +3056,7 @@ class App {
         config: this.config,
         controls,
         availableTools: tools,
+        bundle: this.bundle,
         disabled,
         sceneId: this.spec.id,
         isCampaign: this.mode === 'campaign',
@@ -3714,13 +3770,14 @@ class App {
     const ready = this.reportReady();
     const runLabel = this.running ? t('running') : nextOffered ? t('runAgain') : t('runCycle');
     const liveBlocked = this.isLiveHardwareBlockedForSpec();
+    const toolBlocked = this.hasInvalidToolSelection();
     this.dockBar.setAttribute('aria-label', t('dockAria'));
     this.dockBar.replaceChildren(
-      btn('run-cycle-btn', this.running ? '◌' : '▶', runLabel, nextOffered ? 'btn-run' : 'btn-primary btn-run', () => this.track(this.runCycle().then(() => {})), busy || !!this.loadError || liveBlocked),
+      btn('run-cycle-btn', this.running ? '◌' : '▶', runLabel, nextOffered ? 'btn-run' : 'btn-primary btn-run', () => this.track(this.runCycle().then(() => {})), busy || !!this.loadError || liveBlocked || toolBlocked),
       btn('stop-btn', '■', t('stop'), 'btn-danger-ghost btn-icon-sm', () => void this.stop(), !this.running),
       btn('reset-btn', '↺', t('reset'), 'btn-icon-sm', () => void this.reset(), this.loading),
       btn('apply-recommended-btn', '⚡', t('applyRecommended'), 'btn-apply', () => this.applyRecommended(), busy),
-      btn('run-batch-btn', '⧉', t('runBatch'), 'btn-batch', () => this.track(this.runBatch()), busy || !!this.loadError || !this.adapter.runBatch, isLevel(s)),
+      btn('run-batch-btn', '⧉', t('runBatch'), 'btn-batch', () => this.track(this.runBatch()), busy || !!this.loadError || !this.adapter.runBatch || toolBlocked, isLevel(s)),
       btn('open-bom-btn', '¥', t('openBom'), 'btn-report', () => this.openBom(), !ready, !ready),
       btn('export-zip-btn', '⇩', t('exportZip'), 'btn-report btn-accent', () => this.exportZip(), !ready, !ready)
     );

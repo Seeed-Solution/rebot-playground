@@ -7,7 +7,92 @@ export type SimMode = 'game' | 'armd';
 
 export type RobotId = 'b601dm' | 'so-arm101';
 
-export type ToolId = 'default' | 'wide_cup_gripper' | 'suction' | 'screwdriver' | string;
+export type ToolId =
+  | 'default'
+  | 'wide_cup_gripper'
+  | 'suction'
+  | 'screwdriver'
+  | 'soft_finray_gripper'
+  | string;
+
+export interface ToolArmdDynamicsSpec {
+  mass_delta_kg?: number | null;
+  com_moment_delta_nm?: number | null;
+}
+
+export interface ToolArmdGripperPolicySpec {
+  closed_rad?: number | null;
+  open_rad?: number | null;
+  jaw_opening_nominal?: Array<[number, number]> | null;
+  holding_gap_rad?: number | null;
+  holding_torque_nm?: number | null;
+  contact_torque_nm?: number | null;
+  squeeze_rad?: number | null;
+  max_close_torque_nm?: number | null;
+}
+
+export interface ToolArmdGraspSpec {
+  max_grasp_width_m?: number | null;
+  grasp_height_m?: number | null;
+  edge_to_low_m?: number | null;
+}
+
+export interface ToolArmdOverlay {
+  extra_check_points_end_m?: Array<[number, number, number]> | null;
+  physical_contact_end_m?: [number, number, number] | null;
+  contact_opening_m?: number | null;
+  dynamics?: ToolArmdDynamicsSpec | null;
+  gripper_policy?: ToolArmdGripperPolicySpec | null;
+  grasp?: ToolArmdGraspSpec | null;
+}
+
+export interface ToolManifest {
+  id: string;
+  name?: string;
+  kind?: string;
+  version?: string;
+  description?: string;
+  tool_xml?: string;
+  robots?: string[];
+  attach_body?: string;
+  replace_bodies?: string[];
+  replace_geoms?: string[];
+  replace_equalities?: string[];
+  replace_actuators?: string[];
+  driven_joint?: string | null;
+  coupled_joint?: string | null;
+  actuator?: string | null;
+  motor_to_joint_scale?: number;
+  finger_geoms?: string[];
+  tcp_site?: string;
+  tcp_offset?: [number, number, number];
+  config_digest?: string;
+  io?: Array<{ name: string; kind?: string; direction?: string; default?: boolean | number }>;
+  assets?: unknown[];
+  armd?: ToolArmdOverlay | null;
+  [key: string]: unknown;
+}
+
+export interface ActiveToolInfo {
+  schema_version: number;
+  id: string;
+  is_stock: boolean;
+  kind: string;
+  tcp_offset_m: [number, number, number];
+  config_digest: string;
+  pack_digest?: string | null;
+  commissioning_required: boolean;
+}
+
+export interface ObservationSchema {
+  robot?: string;
+  profile_id?: string;
+  dof?: number;
+  arm_dof?: number;
+  capabilities?: Record<string, any>;
+  active_tool?: ActiveToolInfo | null;
+  [key: string]: unknown;
+}
 
 export type FailureCode =
   | 'IK_UNREACHABLE'
@@ -25,7 +110,8 @@ export type FailureCode =
   | 'TIMEOUT'
   | 'TASK_UNSUPPORTED'
   | 'ION_BUDGET_EXCEEDED'
-  | 'KEEPOUT_SYNC_FAILED';
+  | 'KEEPOUT_SYNC_FAILED'
+  | 'COMMISSIONING_REQUIRED';
 
 export type FailureArchetype =
   | 'crush_spill'
@@ -281,6 +367,7 @@ export interface ArmdProbeResult {
   dof?: number;
   armDof?: number;
   capabilities: Record<string, any>;
+  activeTool?: ActiveToolInfo | null;
   safety?: {
     physical_estop: boolean;
     limits?: any;
@@ -611,12 +698,12 @@ export interface BundleFile {
   tool_id: string;
   mjcf_xml: string;
   scene_manifest: any;
-  tool_manifest: any;
+  tool_manifest: ToolManifest | Record<string, any> | null;
   policy_manifest?: any;
   model_onnx_rel?: string;
   base_xml?: string;
   scene_world_xml?: string | null;
-  tool_packs?: Record<string, { tool_manifest?: any; tool_xml?: string; tool_preset?: string }>;
+  tool_packs?: Record<string, { config_digest?: string; tool_manifest?: ToolManifest | Record<string, any>; tool_xml?: string; tool_preset?: string }>;
   mesh_files?: string[];
   bundle_url?: string;
 }

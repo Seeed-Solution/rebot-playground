@@ -13,6 +13,7 @@ import type {
   ArmdDetectionResult,
   ArmdProbeResult,
   ArmdSandboxCatalogResult,
+  BundleFile,
   CustomSandboxAssetV1,
   EpisodeRunResult,
   JobRunConfig,
@@ -20,6 +21,7 @@ import type {
   PreflightCheckItem,
   SandboxBlock,
   SandboxSceneSpec,
+  ToolManifest,
 } from '../adapters/types.ts';
 import {
   SAMPLE_WORKSHOP_ASSET_JSON,
@@ -45,6 +47,7 @@ export interface CustomAssetImportOptions {
 export interface RealArmWizardOptions {
   templateId: string;
   config: JobRunConfig;
+  bundle?: BundleFile | null;
   scene: SandboxSceneSpec;
   blocks: SandboxBlock[];
   customAsset?: CustomSandboxAssetV1 | null;
@@ -548,6 +551,10 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
   let leasePreemptHolder: string | null = null;
   let preemptConfirmOpen = false;
   let runAbortCtl: AbortController | null = null;
+  let poseAbortCtl: AbortController | null = null;
+  let activeRunSeq = 0;
+  let estopClickSeq = 0;
+  let estopErrorSeq = 0;
   let closed = false;
   const poseBindings = new Map<string, ArmdPoseBinding>();
   let poseVerificationError: string | null = null;
@@ -628,6 +635,30 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
     class: 'modal-backdrop',
     'data-testid': 'real-arm-wizard-modal',
   }, [dialog]);
+
+  const resolveWizardToolPack = (
+    toolId: string
+  ): {
+    manifest: ToolManifest | Record<string, any> | null;
+    xml: string | null;
+  } => {
+    const b = opts.bundle;
+    if (!b) return { manifest: null, xml: null };
+    const pack = b.tool_packs?.[toolId];
+    const packManifest =
+      pack?.tool_manifest && typeof pack.tool_manifest === 'object' && !Array.isArray(pack.tool_manifest)
+        ? pack.tool_manifest
+        : null;
+    const topManifest =
+      b.tool_manifest &&
+      typeof b.tool_manifest === 'object' &&
+      !Array.isArray(b.tool_manifest) &&
+      (String(b.tool_manifest.id ?? '').trim() === toolId || String(b.tool_id ?? '').trim() === toolId)
+        ? b.tool_manifest
+        : null;
+    const xml = typeof pack?.tool_xml === 'string' && pack.tool_xml.trim() ? pack.tool_xml : null;
+    return { manifest: packManifest ?? topManifest, xml };
+  };
 
   const currentRequirements = () =>
     deriveRealArmRequirements({
@@ -773,13 +804,22 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
     );
 
   const currentEvaluation = () => {
+    const req = currentRequirements();
+    const toolPack = opts.bundle?.tool_packs?.[req.toolId];
+    const expectedToolManifest =
+      toolPack?.tool_manifest ??
+      (opts.bundle?.tool_id === req.toolId ? opts.bundle?.tool_manifest : null) ??
+      null;
+    const expectedToolXml = toolPack?.tool_xml ?? null;
     const baseEval = evaluatePreflightChecks({
-      requirements: currentRequirements(),
+      requirements: req,
       probe,
       sandboxPassed: opts.sandboxPassed,
       safetyAck,
       profileSynced: isProfileSynced(),
       visionTestResult,
+      expectedToolManifest,
+      expectedToolXml,
     });
     if (!isStaleWorkspace()) {
       return baseEval;
@@ -1212,12 +1252,27 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
         void (async () => {
           busyPoseName = poseName;
           actionError = null;
+          const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+          poseAbortCtl = ctrl;
+          const startEstopSeq = estopErrorSeq;
           render();
           try {
-            await adapter.moveToPose(poseName, req.firstRunSpeedScale);
+            const toolPack = resolveWizardToolPack(req.toolId);
+            await adapter.moveToPose(poseName, req.firstRunSpeedScale, {
+              expectedToolId: req.toolId,
+              expectedToolManifest: toolPack.manifest,
+              expectedToolXml: toolPack.xml,
+              robotId: req.robot,
+              signal: ctrl?.signal,
+            });
           } catch (err) {
-            handleLeaseOrActionError(err);
+            if (estopErrorSeq === startEstopSeq) {
+              handleLeaseOrActionError(err);
+            }
           } finally {
+            if (poseAbortCtl === ctrl) {
+              poseAbortCtl = null;
+            }
             busyPoseName = null;
             if (!closed) render();
           }
@@ -1507,14 +1562,18 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
         return;
       }
       void (async () => {
+        const myRunSeq = ++activeRunSeq;
         runningFirstCycle = true;
         activeRunBlockIdx = 0;
         firstRunResult = null;
         actionError = null;
         leasePreemptHolder = null;
-        runAbortCtl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        runAbortCtl = ctrl;
+        const startEstopSeq = estopErrorSeq;
         render();
         try {
+          const toolPack = resolveWizardToolPack(reqNow.toolId);
           const res = await adapter.runSandboxBlocksLive(
             blocks,
             {
@@ -1527,7 +1586,9 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
               targetLabel: req.targetLabel,
               customAsset: opts.customAsset,
               keepoutBoxes: req.keepoutBoxes,
-              signal: runAbortCtl?.signal,
+              expectedToolManifest: toolPack.manifest,
+              expectedToolXml: toolPack.xml,
+              signal: ctrl?.signal,
               onBlockStart: (idx) => {
                 activeRunBlockIdx = idx;
                 if (!closed) render();
@@ -1536,16 +1597,22 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
           );
           firstRunResult = res;
           if (!res.success) {
-            actionError = { code: res.code || 'FAILED', message: res.message || 'First cycle failed.' };
+            if (estopErrorSeq === startEstopSeq) {
+              actionError = { code: res.code || 'FAILED', message: res.message || 'First cycle failed.' };
+            }
           } else {
             opts.onFirstRunPassed?.(res);
           }
         } catch (err) {
-          handleLeaseOrActionError(err);
+          if (estopErrorSeq === startEstopSeq) {
+            handleLeaseOrActionError(err);
+          }
         } finally {
-          runningFirstCycle = false;
-          activeRunBlockIdx = null;
-          runAbortCtl = null;
+          if (runAbortCtl === ctrl && myRunSeq === activeRunSeq) {
+            runningFirstCycle = false;
+            activeRunBlockIdx = null;
+            runAbortCtl = null;
+          }
           if (!closed) render();
         }
       })();
@@ -1700,14 +1767,33 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
   };
 
   estopBtn.addEventListener('click', () => {
+    const estopRunSeq = activeRunSeq;
+    const myEstopClickSeq = ++estopClickSeq;
     runAbortCtl?.abort();
-    void adapter.emergencyStop().finally(() => {
-      if (!closed) {
-        runningFirstCycle = false;
-        actionError = { code: 'ESTOP', message: 'Emergency stop triggered by operator.' };
-        render();
+    poseAbortCtl?.abort();
+    void adapter.emergencyStop().then(
+      () => {
+        if (!closed && estopRunSeq === activeRunSeq && myEstopClickSeq === estopClickSeq) {
+          estopErrorSeq += 1;
+          runningFirstCycle = false;
+          actionError = { code: 'ESTOP', message: 'Emergency stop triggered by operator.' };
+          render();
+        }
+      },
+      (err: any) => {
+        if (!closed && estopRunSeq === activeRunSeq && myEstopClickSeq === estopClickSeq) {
+          estopErrorSeq += 1;
+          runningFirstCycle = false;
+          actionError = {
+            code: String(err?.code || 'ESTOP_FAILED'),
+            message:
+              err?.message ||
+              'Emergency stop command failed — check connection or cut physical power immediately.',
+          };
+          render();
+        }
       }
-    });
+    );
   });
 
   const unsubRevision = opts.registerRevisionInvalidator?.(() => {
@@ -1720,6 +1806,7 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
       syncedUrl = null;
       syncedRevision = null;
       runAbortCtl?.abort();
+      poseAbortCtl?.abort();
       if (runningFirstCycle) {
         void adapter.stop().catch(() => {});
       }
@@ -1733,6 +1820,7 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
     unsubRevision?.();
     if (activeWizardClose === close) activeWizardClose = null;
     runAbortCtl?.abort();
+    poseAbortCtl?.abort();
     document.removeEventListener('keydown', onKeyDown);
     backdrop.remove();
     const lockPromise =

@@ -2206,7 +2206,10 @@ describe('Sandbox modular blocks & cell chaos physics', () => {
           tool_digest: nsToolSha,
           scene_world_xml: sceneSharedXml,
           tool_packs: {
-            ns_tool: { tool_xml: toolSharedXml },
+            ns_tool: {
+              tool_manifest: { id: 'ns_tool', kind: 'gripper', tcp_offset: [0, 0, 0] },
+              tool_xml: toolSharedXml,
+            },
           },
           mjcf_xml: composedSharedXml,
           scene_assets: [{ path: 'meshes/shared.stl', kind: 'scene', sha256: expectedStlSha, bytes: stlBytes }],

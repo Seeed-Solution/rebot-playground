@@ -22,7 +22,12 @@ import type {
   SandboxSceneSpec,
   SandboxTemplateId,
   SandboxVisionMode,
+  ToolManifest,
 } from '../adapters/types.ts';
+import {
+  TOOL_CONFIG_DIGEST_RE,
+  computeToolConfigDigestSync,
+} from '../adapters/toolDigest.ts';
 import type {
   ArmdSandboxBundleDetailedResult,
   ArmdSandboxPackAssetEntry,
@@ -1496,6 +1501,9 @@ export function evaluatePreflightChecks(params: {
   safetyAck: boolean;
   profileSynced?: boolean;
   visionTestResult?: ArmdDetectionResult | null;
+  expectedToolDigest?: string | null;
+  expectedToolManifest?: ToolManifest | Record<string, any> | null;
+  expectedToolXml?: string | null;
 }): PreflightEvaluation {
   const { requirements, probe, sandboxPassed, safetyAck, visionTestResult } = params;
   const profileSynced = params.profileSynced === true;
@@ -1693,6 +1701,143 @@ export function evaluatePreflightChecks(params: {
     );
   }
 
+  // 7.5. Active tool identity & commissioning acceptance gate
+  let toolIdentityBlocked = false;
+  if (reachable && probe?.activeTool) {
+    if (probe.activeTool.id !== requirements.toolId) {
+      toolIdentityBlocked = true;
+      items.push({
+        id: 'tool_match',
+        status: 'block',
+        titleZh: '真机末端工具与沙盒配置不匹配',
+        titleEn: 'Active Tool Mismatch',
+        detailZh: `沙盒配置工具为 '${requirements.toolId}'，但 armd 报告当前工具为 '${probe.activeTool.id}'。`,
+        detailEn: `Sandbox expects tool '${requirements.toolId}', but armd reports '${probe.activeTool.id}'.`,
+        fixZh: '请在设备端切换到匹配的 tool pack 后重新连接探测。',
+        fixEn: 'Activate the matching tool pack on armd and re-probe.',
+      });
+    } else if (probe.activeTool.commissioning_required) {
+      toolIdentityBlocked = true;
+      items.push({
+        id: 'tool_commissioning',
+        status: 'block',
+        titleZh: '末端工具尚未完成调试期验收',
+        titleEn: 'Tool Commissioning Acceptance Required',
+        detailZh: `工具 '${probe.activeTool.id}' (${probe.activeTool.config_digest.slice(0, 14)}...) 处于待调试验收状态 (commissioning_required=true)，禁止直接运行普通轨迹或示教预览。`,
+        detailEn: `Tool '${probe.activeTool.id}' (${probe.activeTool.config_digest.slice(0, 14)}...) reports commissioning_required=true; complete low-speed commissioning checks and confirm via POST /api/v1/tool/commissioning/confirm before normal motion.`,
+        fixZh: '请先检查 GET /api/v1/tool/commissioning 与低速点动，再调用 POST /api/v1/tool/commissioning/confirm（需 operator 权限与 confirm=true）确认后重新探测。',
+        fixEn: 'Inspect GET /api/v1/tool/commissioning, verify low-speed jog checks, then call POST /api/v1/tool/commissioning/confirm (confirm=true, tool_id, tool_config_digest) with operator auth and re-probe.',
+      });
+    } else {
+      let expectedDigest: string | null = null;
+      let computedManifestDigest: string | null = null;
+      let digestComputeError: string | null = null;
+      const explicitDigest =
+        typeof params.expectedToolDigest === 'string' && params.expectedToolDigest.trim().length > 0
+          ? params.expectedToolDigest.trim()
+          : null;
+      const digestRobot = probe.robot ?? requirements.robot;
+
+      if (params.expectedToolManifest || requirements.toolId === 'default') {
+        const rawManifest = params.expectedToolManifest;
+        const effectiveManifest: Record<string, any> =
+          rawManifest && Object.keys(rawManifest).length > 0
+            ? { ...rawManifest, ...(rawManifest.id ? {} : { id: requirements.toolId }) }
+            : { id: 'default', kind: 'gripper' };
+        try {
+          computedManifestDigest = computeToolConfigDigestSync(effectiveManifest, digestRobot, null, {
+            toolXml: params.expectedToolXml ?? null,
+          });
+        } catch (err: any) {
+          digestComputeError = String(err?.message ?? err);
+        }
+        if (
+          !digestComputeError &&
+          rawManifest &&
+          (rawManifest as any).config_digest !== undefined &&
+          (rawManifest as any).config_digest !== null
+        ) {
+          const advertisedRaw = (rawManifest as any).config_digest;
+          const advertised = typeof advertisedRaw === 'string' ? advertisedRaw.trim() : '';
+          if (
+            !TOOL_CONFIG_DIGEST_RE.test(advertised) ||
+            (computedManifestDigest && advertised !== computedManifestDigest)
+          ) {
+            digestComputeError = `Local manifest config_digest '${String(advertisedRaw)}' does not match recomputed canonical digest '${computedManifestDigest}' for '${requirements.toolId}'.`;
+          }
+        }
+      }
+
+      if (!digestComputeError && explicitDigest) {
+        if (!TOOL_CONFIG_DIGEST_RE.test(explicitDigest)) {
+          digestComputeError = `Invalid expectedToolDigest '${explicitDigest}'.`;
+        } else if (computedManifestDigest && explicitDigest !== computedManifestDigest) {
+          digestComputeError = `Explicit expectedToolDigest '${explicitDigest}' conflicts with recomputed manifest digest '${computedManifestDigest}' for '${requirements.toolId}'.`;
+        } else {
+          expectedDigest = explicitDigest;
+        }
+      } else if (!digestComputeError) {
+        expectedDigest = computedManifestDigest;
+      }
+
+      if (digestComputeError) {
+        toolIdentityBlocked = true;
+        items.push({
+          id: 'tool_match',
+          status: 'block',
+          titleZh: '末端工具配置摘要校验失败',
+          titleEn: 'Active Tool Digest Verification Failed',
+          detailZh: `无法计算工具 '${requirements.toolId}' 的预期配置摘要：${digestComputeError}`,
+          detailEn: `Unable to compute expected config_digest for '${requirements.toolId}': ${digestComputeError}`,
+          fixZh: '请检查本地工具清单（tool_manifest / tool_xml）配置后重新探测。',
+          fixEn: 'Check local tool_manifest / tool_xml configuration and re-probe.',
+        });
+      } else if (
+        expectedDigest &&
+        probe.activeTool.config_digest.toLowerCase() !== expectedDigest.toLowerCase()
+      ) {
+        toolIdentityBlocked = true;
+        items.push({
+          id: 'tool_match',
+          status: 'block',
+          titleZh: '末端工具配置摘要不匹配',
+          titleEn: 'Active Tool Digest Mismatch',
+          detailZh: `沙盒工具 '${requirements.toolId}' 的预期摘要为 ${expectedDigest.slice(0, 14)}...，但 armd 报告 ${probe.activeTool.config_digest.slice(0, 14)}...。`,
+          detailEn: `Expected config_digest ${expectedDigest.slice(0, 14)}... for '${requirements.toolId}', but armd reports ${probe.activeTool.config_digest.slice(0, 14)}....`,
+          fixZh: '请在设备端激活配置完全一致的 tool pack 并确认调试摘要后重新探测。',
+          fixEn: 'Activate the matching tool pack configuration on armd and re-probe.',
+        });
+      } else if (expectedDigest) {
+        items.push({
+          id: 'tool_match',
+          status: 'pass',
+          titleZh: '末端工具身份与摘要已验证',
+          titleEn: 'Active Tool Verified',
+          detailZh: `工具 '${probe.activeTool.id}' (${probe.activeTool.config_digest.slice(0, 14)}...) 与本地摘要一致且已完成调试验收。`,
+          detailEn: `Tool '${probe.activeTool.id}' (${probe.activeTool.config_digest.slice(0, 14)}...) matches bundle digest and is commissioned.`,
+        });
+      } else {
+        items.push({
+          id: 'tool_match',
+          status: 'warn',
+          titleZh: '末端工具 ID 已匹配（本地摘要未比对）',
+          titleEn: 'Active Tool ID Matched (Bundle Digest Unverified)',
+          detailZh: `设备报告工具 '${probe.activeTool.id}' (${probe.activeTool.config_digest.slice(0, 14)}...) 且 commissioning_required=false，但当前向导缺少本地 tool_manifest，尚未完成完整 digest 比对。`,
+          detailEn: `armd reports '${probe.activeTool.id}' (${probe.activeTool.config_digest.slice(0, 14)}...) with commissioning_required=false, but no local bundle manifest/digest was available to verify configuration parity.`,
+        });
+      }
+    }
+  } else if (reachable && probe) {
+    items.push({
+      id: 'tool_match',
+      status: 'warn',
+      titleZh: '末端工具身份未解析',
+      titleEn: 'Active Tool Identity Unresolved',
+      detailZh: 'armd /api/v1/observation/schema 未返回有效 active_tool 身份，当前无法确认工具 ID、config_digest 与调试验收状态（实际派发仍会拦截）。',
+      detailEn: 'armd /api/v1/observation/schema did not return a valid active_tool identity; tool ID, config_digest, and commissioning state remain unresolved (live dispatch will still enforce verification).',
+    });
+  }
+
   // 8. Required poses
   const existingPoseNames = new Set((probe?.poses ?? []).map((p) => p.name));
   const missingPoses = requirements.requiredPoses
@@ -1825,7 +1970,7 @@ export function evaluatePreflightChecks(params: {
   const blockers = items.filter((item) => item.status === 'block');
   const canSyncProfile =
     sandboxPassed && reachable && !hasIoGap && !requirements.usesPolicy && !robotMismatch && !hasFault;
-  const canTeachPoses = canSyncProfile && !posesCapMissing;
+  const canTeachPoses = canSyncProfile && !posesCapMissing && !toolIdentityBlocked;
   const canRunFirstCycle =
     canTeachPoses &&
     profileSynced &&
