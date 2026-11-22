@@ -486,7 +486,7 @@ export function resolveEffectiveToolTcpOffset(
   _toolXml?: string | null,
   expectedToolId?: string | null
 ): [number, number, number] {
-  if (manifest?.id !== undefined && manifest?.id !== null && typeof manifest.id !== 'string') {
+  if (manifest?.id !== undefined && typeof manifest.id !== 'string') {
     throw new Error(`tool manifest id must be a string, got ${JSON.stringify(manifest.id)}`);
   }
   const manifestId = typeof manifest?.id === 'string' ? manifest.id.trim() : '';
@@ -529,7 +529,7 @@ export function validateReservedDefaultTool(opts: {
     throw new Error("Reserved tool 'default' manifest must be a JSON object");
   }
   validateManifestCollectionTypes(m);
-  if (m.id !== undefined && m.id !== null) {
+  if (m.id !== undefined) {
     if (typeof m.id !== 'string') {
       throw new Error(`Reserved tool 'default' manifest id must be a string, got ${JSON.stringify(m.id)}`);
     }
@@ -1191,7 +1191,7 @@ export function canonicalToolConfigPayload(
   }
 
   let toolId = 'default';
-  if (manifest.id !== undefined && manifest.id !== null) {
+  if (manifest.id !== undefined) {
     if (typeof manifest.id !== 'string' || !manifest.id.trim()) {
       throw new Error(`tool manifest id must be a non-empty string, got ${JSON.stringify(manifest.id)}`);
     }

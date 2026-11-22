@@ -79,8 +79,7 @@ export function atomicWriteBundleFiles(pendingWrites, fsOps = fs) {
       const tmpPath = `${w.path}.tmp-${process.pid}-${idx}`;
       const bakPath = `${w.path}.bak-${process.pid}-${idx}`;
       const hadOriginal = fsOps.existsSync(w.path);
-      fsOps.writeFileSync(tmpPath, w.content);
-      staged.push({
+      const entry = {
         name: w.name,
         targetPath: w.path,
         tmpPath,
@@ -88,7 +87,9 @@ export function atomicWriteBundleFiles(pendingWrites, fsOps = fs) {
         hadOriginal,
         backupCreated: false,
         overwritten: false,
-      });
+      };
+      staged.push(entry);
+      fsOps.writeFileSync(tmpPath, w.content);
     }
   } catch (err) {
     for (const s of staged) {
@@ -109,26 +110,47 @@ export function atomicWriteBundleFiles(pendingWrites, fsOps = fs) {
       s.overwritten = true;
     }
   } catch (err) {
+    const rollbackErrors = [];
     for (let i = staged.length - 1; i >= 0; i--) {
       const s = staged[i];
       if (s.overwritten) {
         if (s.backupCreated) {
           try {
             fsOps.renameSync(s.bakPath, s.targetPath);
-          } catch (_) {}
+          } catch (rbErr) {
+            rollbackErrors.push(
+              `restore ${s.targetPath} from ${s.bakPath} failed: ${rbErr?.message || rbErr}`
+            );
+          }
         } else {
           try {
             if (fsOps.existsSync(s.targetPath)) fsOps.unlinkSync(s.targetPath);
-          } catch (_) {}
+          } catch (rbErr) {
+            rollbackErrors.push(
+              `remove new ${s.targetPath} failed: ${rbErr?.message || rbErr}`
+            );
+          }
         }
       } else if (s.backupCreated) {
         try {
           if (fsOps.existsSync(s.bakPath)) fsOps.unlinkSync(s.bakPath);
-        } catch (_) {}
+        } catch (rbErr) {
+          rollbackErrors.push(`cleanup backup ${s.bakPath} failed: ${rbErr?.message || rbErr}`);
+        }
       }
       try {
         if (fsOps.existsSync(s.tmpPath)) fsOps.unlinkSync(s.tmpPath);
-      } catch (_) {}
+      } catch (rbErr) {
+        rollbackErrors.push(`cleanup temp ${s.tmpPath} failed: ${rbErr?.message || rbErr}`);
+      }
+    }
+    if (rollbackErrors.length > 0) {
+      const wrapped = new Error(
+        `${err?.message || err}; rollback errors: ${rollbackErrors.join('; ')}`
+      );
+      wrapped.cause = err;
+      wrapped.rollbackErrors = rollbackErrors;
+      throw wrapped;
     }
     throw err;
   }

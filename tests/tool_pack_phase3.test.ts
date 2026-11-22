@@ -5917,4 +5917,310 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
       (globalThis as any).WebSocket = origWs;
     }
   }, 20000);
+
+  it('R8: closes M1..M7 and m1..m3 concurrency, lease-fencing, and atomic rollback regressions', async () => {
+    // 1. m1: toolDigest rejects explicit id: null (only omitted id === undefined defaults to 'default')
+    expect(() =>
+      canonicalToolConfigPayload({ id: null as any, kind: 'gripper' }, 'b601dm')
+    ).toThrow(/id must be/i);
+    expect(() =>
+      computeToolConfigDigestSync({ id: null as any, kind: 'gripper' }, 'b601dm')
+    ).toThrow(/id must be/i);
+    expect(canonicalToolConfigPayload({ kind: 'gripper' }, 'b601dm').tool_id).toBe('default');
+
+    // 2. m2 & m3: atomicWriteBundleFiles cleans partial .tmp on write failure AND surfaces backup-restore errors
+    const tmpM2 = fs.mkdtempSync(path.join(os.tmpdir(), 'rebot-r8-m2-'));
+    try {
+      const f1 = path.join(tmpM2, 'b1.json');
+      const f2 = path.join(tmpM2, 'b2.json');
+      fs.writeFileSync(f1, '{"v":1}\n');
+      fs.writeFileSync(f2, '{"v":1}\n');
+
+      // m2: writeFileSync writes partial .tmp then throws ENOSPC -> .tmp MUST still be unlinked
+      const partialWriteFs = {
+        ...fs,
+        writeFileSync(p: fs.PathOrFileDescriptor, data: string | NodeJS.ArrayBufferView) {
+          fs.writeFileSync(p, 'partial');
+          if (String(p).includes('b2.json.tmp-')) {
+            throw new Error('ENOSPC mid-write');
+          }
+          fs.writeFileSync(p, data);
+        },
+      };
+      expect(() =>
+        atomicWriteBundleFiles(
+          [
+            { name: 'b1', path: f1, content: '{"v":2}\n' },
+            { name: 'b2', path: f2, content: '{"v":2}\n' },
+          ],
+          partialWriteFs as typeof fs
+        )
+      ).toThrow(/ENOSPC mid-write/);
+      expect(fs.readdirSync(tmpM2).sort()).toEqual(['b1.json', 'b2.json']);
+
+      // m3: rollback restore failure is surfaced with target and backup paths (not silently swallowed)
+      const failRestoreFs = {
+        ...fs,
+        renameSync(src: fs.PathLike, dst: fs.PathLike) {
+          if (String(dst) === f2 && !String(src).includes('.bak-')) {
+            throw new Error('EXDEV rename b2 failed');
+          }
+          if (String(dst) === f1 && String(src).includes('.bak-')) {
+            throw new Error('EIO restore b1 failed');
+          }
+          return fs.renameSync(src, dst);
+        },
+      };
+      expect(() =>
+        atomicWriteBundleFiles(
+          [
+            { name: 'b1', path: f1, content: '{"v":2}\n' },
+            { name: 'b2', path: f2, content: '{"v":2}\n' },
+          ],
+          failRestoreFs as typeof fs
+        )
+      ).toThrow(/rollback errors:.*b1\.json.*b1\.json\.bak-/);
+    } finally {
+      fs.rmSync(tmpM2, { recursive: true, force: true });
+    }
+
+    // 3. M1, M2, M4, M5, M6, M7 on ArmdLiveAdapter
+    const origFetch = globalThis.fetch;
+    const origWs = (globalThis as any).WebSocket;
+    const finrayManifest = JSON.parse(
+      fs.readFileSync(path.join(COMPANION_TOOLS_DIR, 'soft_finray_gripper', 'tool.json'), 'utf8')
+    );
+    const finrayXml = fs.readFileSync(
+      path.join(COMPANION_TOOLS_DIR, 'soft_finray_gripper', 'tool.xml'),
+      'utf8'
+    );
+    const finrayDigest = await computeToolConfigDigest(finrayManifest, 'b601dm', null, { toolXml: finrayXml });
+    const coffeeBundle = JSON.parse(
+      fs.readFileSync(path.resolve(BUNDLES_DIR, 'template_coffee', 'bundle.json'), 'utf8')
+    ) as BundleFile;
+    const pcbBundle = JSON.parse(
+      fs.readFileSync(path.resolve(BUNDLES_DIR, 'template_pcb', 'bundle.json'), 'utf8')
+    ) as BundleFile;
+    const finrayCoffee: BundleFile = structuredClone(coffeeBundle);
+    finrayCoffee.tool_id = 'soft_finray_gripper';
+    finrayCoffee.tool_manifest = { ...finrayManifest, config_digest: finrayDigest };
+    (finrayCoffee as any).tool_packs = {
+      ...(finrayCoffee as any).tool_packs,
+      soft_finray_gripper: { config_digest: finrayDigest, tool_manifest: finrayCoffee.tool_manifest, tool_xml: finrayXml },
+    };
+    const finrayPcb: BundleFile = structuredClone(pcbBundle);
+    finrayPcb.tool_id = 'soft_finray_gripper';
+    finrayPcb.tool_manifest = { ...finrayManifest, config_digest: finrayDigest };
+    (finrayPcb as any).tool_packs = {
+      ...(finrayPcb as any).tool_packs,
+      soft_finray_gripper: { config_digest: finrayDigest, tool_manifest: finrayCoffee.tool_manifest, tool_xml: finrayXml },
+    };
+
+    const wsSent: any[] = [];
+    const wsInstances: any[] = [];
+    let nextGrantGen = 15;
+    let activateHttpMode: 'ok' | 'hold' | '504' = 'ok';
+    let releaseHoldActivate: (() => void) | null = null;
+    let holdObs = false;
+    let releaseObs: (() => void) | null = null;
+    let estopStatus = 200;
+    let obsOmitIoAndFailState = false;
+
+    class MockWsR8 {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: any) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(public url: string) {
+        wsInstances.push(this);
+        queueMicrotask(() => this.onopen?.());
+      }
+      send(raw: string) {
+        const msg = JSON.parse(raw);
+        wsSent.push(msg);
+        if (msg.type === 'acquire_lease') {
+          const g = ++nextGrantGen;
+          queueMicrotask(() => {
+            this.onmessage?.({ data: JSON.stringify({ type: 'lease_granted', seq: msg.seq, generation: g, client_id: msg.client_id }) });
+          });
+        } else if (msg.type === 'command') {
+          queueMicrotask(() => {
+            this.onmessage?.({ data: JSON.stringify({ type: 'command_ack', request_id: msg.request_id, ok: true }) });
+          });
+        }
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+
+    (globalThis as any).WebSocket = MockWsR8;
+    globalThis.fetch = (async (input: any) => {
+      const urlStr = typeof input === 'string' ? input : input?.url || '';
+      if (urlStr.includes('api/v1/safety/describe')) {
+        return new Response(JSON.stringify({ device: { follower: 'sim' } }), { status: 200 });
+      }
+      if (urlStr.includes('api/v1/safety/e_stop')) {
+        return new Response(JSON.stringify({ code: estopStatus === 403 ? 'OPERATOR_REQUIRED' : 'OK' }), { status: estopStatus });
+      }
+      if (urlStr.includes('api/v1/sandbox/activate')) {
+        if (activateHttpMode === 'hold') {
+          await new Promise<void>((res) => {
+            releaseHoldActivate = res;
+          });
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (activateHttpMode === '504') {
+          return new Response(JSON.stringify({ error: 'Gateway Timeout' }), { status: 504 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (urlStr.includes('api/v1/sandbox/state')) {
+        if (obsOmitIoAndFailState) {
+          return new Response('', { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({ mode: 'sim', active_scene: finrayCoffee.scene_id, active_tool: finrayCoffee.tool_id }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('api/v1/sandbox/bundle')) {
+        return new Response(
+          JSON.stringify({
+            active_scene: finrayCoffee.scene_id,
+            active_tool: finrayCoffee.tool_id,
+            robot: 'b601dm',
+            tool_manifest: finrayCoffee.tool_manifest,
+            tool_xml: finrayXml,
+          }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('api/v1/observation/schema')) {
+        return new Response(
+          JSON.stringify({
+            active_tool: {
+              schema_version: 1,
+              id: 'soft_finray_gripper',
+              is_stock: false,
+              kind: 'gripper',
+              tcp_offset_m: finrayManifest.tcp_offset,
+              config_digest: finrayDigest,
+              commissioning_required: false,
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('api/v1/observation')) {
+        if (holdObs) {
+          await new Promise<void>((res) => {
+            releaseObs = res;
+          });
+        }
+        return new Response(
+          JSON.stringify(
+            obsOmitIoAndFailState
+              ? { epoch_id: 1, positions: [0.2, 0, 0, 0, 0, 1.5, 0] }
+              : { epoch_id: 1, positions: [0, 0, 0, 0, 0, 1.57, 0], io: { fixtureA: true } }
+          ),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as any;
+
+    try {
+      const adapter = new ArmdLiveAdapter();
+      await adapter.init('http://127.0.0.1:8765');
+      await adapter.loadBundle(finrayCoffee, 42);
+
+      // M4: Delayed normal releaseLease ACK (seq only, no generation) for gen 16 MUST NOT clear new gen 17 or heartbeat
+      await adapter.acquireLease(false);
+      expect(adapter.getGeneration()).toBe(16);
+      const sentBeforeRel = wsSent.length;
+      await adapter.releaseLease();
+      const normalRelMsg = wsSent.slice(sentBeforeRel).find((m) => m.type === 'release_lease' && m.generation === 16);
+      expect(normalRelMsg?.seq).toBeTypeOf('number');
+      await adapter.acquireLease(false);
+      expect(adapter.getGeneration()).toBe(17);
+      wsInstances[0].onmessage({ data: JSON.stringify({ type: 'lease_released', seq: normalRelMsg.seq }) });
+      expect(adapter.getGeneration()).toBe(17);
+      expect((adapter as any).heartbeatTimer).not.toBeNull();
+      await adapter.releaseLease();
+
+      // M1 + M2: emergencyStop() stops heartbeat & emits release_lease(18) even on 403 + hung /observation;
+      // and if new lease 19 is acquired before delayed /observation returns, estopOwnerId aborts delayed /motion/stop!
+      await adapter.acquireLease(false);
+      expect(adapter.getGeneration()).toBe(18);
+      (adapter as any).epochSeen = false;
+      holdObs = true;
+      estopStatus = 403;
+      const wsBeforeEstop = wsSent.length;
+      await expect(adapter.emergencyStop()).rejects.toMatchObject({ code: 'OPERATOR_REQUIRED' });
+      expect((adapter as any).heartbeatTimer).toBeNull();
+      expect(adapter.getGeneration()).toBe(0);
+      expect(wsSent.slice(wsBeforeEstop).some((m) => m.type === 'release_lease' && m.generation === 18)).toBe(true);
+
+      // Acquire lease 19 (newer run) BEFORE delayed /observation resolves for E-stop's best-effort stop()
+      await adapter.acquireLease(false);
+      expect(adapter.getGeneration()).toBe(19);
+      const wsBeforeObsRelease = wsSent.length;
+      holdObs = false;
+      releaseObs?.();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(wsSent.slice(wsBeforeObsRelease).filter((m) => m.path === '/api/v1/motion/stop')).toHaveLength(0);
+      estopStatus = 200;
+      await adapter.releaseLease();
+
+      // M6: In-flight remote sandbox/activate causes runLiveExecutionPreflight to fail immediately with PLAN_STALE
+      await adapter.loadBundle(finrayCoffee, 42);
+      activateHttpMode = 'hold';
+      const inFlightActivateP = adapter.loadBundle(finrayPcb, 42);
+      await new Promise((r) => setTimeout(r, 10));
+      const blockedDuringActivate = await adapter.runSandboxBlocksLive(
+        [{ id: 'm6', kind: 'move_pose', pose: 'scan' }],
+        { programId: 'template_coffee', toolId: 'soft_finray_gripper', speedScale: 0.3, keepoutActive: false }
+      );
+      expect(blockedDuringActivate.success).toBe(false);
+      expect(blockedDuringActivate.code).toBe('PLAN_STALE');
+      releaseHoldActivate?.();
+      await inFlightActivateP;
+      activateHttpMode = 'ok';
+      await adapter.loadBundle(finrayCoffee, 42);
+
+      // M5 + M6: HTTP 504 on sandbox/activate triggers uncertain invalidation (remoteBundleNeedsSync=true, confirmedSimIdentity=null, bundleGeneration++)
+      const bGenBefore504 = (adapter as any).bundleGeneration;
+      await adapter.runSandboxBlocksLive(
+        [{ id: 'm5_pre', kind: 'move_pose', pose: 'scan' }],
+        { programId: 'template_coffee', toolId: 'soft_finray_gripper', speedScale: 0.3, keepoutActive: false }
+      );
+      expect((adapter as any).confirmedSimIdentity).not.toBeNull();
+      activateHttpMode = '504';
+      await expect(adapter.loadBundle(finrayPcb, 42)).rejects.toThrow(/504/);
+      expect((adapter as any).remoteBundleNeedsSync).toBe(true);
+      expect((adapter as any).confirmedSimIdentity).toBeNull();
+      expect((adapter as any).bundleGeneration).toBeGreaterThan(bGenBefore504 + 1);
+      expect(adapter.getConfirmedBundle()?.scene_id).toBe(coffeeBundle.scene_id);
+      activateHttpMode = 'ok';
+
+      // M7: skipRemoteActivate=true keeps latestSnapshotBundleGen = -1 on WS observation frames so stale stream io.fixtureA cannot bleed into B
+      await adapter.loadBundle(finrayPcb, 42, { skipRemoteActivate: true });
+      obsOmitIoAndFailState = true;
+      wsInstances[0].onmessage({
+        data: JSON.stringify({ positions: [0, 0, 0, 0, 0, 1.57, 0], io: { fixtureA: true } }),
+      });
+      expect((adapter as any).latestSnapshotBundleGen).toBe(-1);
+      const snapB = await adapter.getSnapshot();
+      expect(snapB?.io).toEqual({});
+      obsOmitIoAndFailState = false;
+
+      await adapter.destroy();
+    } finally {
+      globalThis.fetch = origFetch;
+      (globalThis as any).WebSocket = origWs;
+    }
+  }, 20000);
 });

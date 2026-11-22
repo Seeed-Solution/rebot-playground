@@ -1384,6 +1384,96 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
       releaseRunB?.();
       await new Promise((r) => setTimeout(r, 15));
       expect((r7Modal.querySelector('[data-testid="wizard-run-first-btn"]') as any).disabled).toBe(false);
+
+      // R8 M3: Stale E-stop callback after newer Run B starts or after newer E-stop click MUST NOT overwrite actionError/estopErrorSeq/runningFirstCycle
+      let estopModeM3: 'hold_fail_a' | 'ok_b' = 'hold_fail_a';
+      let releaseEstopA: ((err: any) => void) | null = null;
+      let runFailB = false;
+      const m3Adapter = {
+        ...fakeAdapter,
+        runSandboxBlocksLive: async () => {
+          if (runFailB) {
+            return {
+              success: false,
+              code: 'TARGET_LOST',
+              message: 'Run B failed with TARGET_LOST',
+              cycleTimeS: 0.05,
+              simTimeS: 0.05,
+              stagesCompleted: {},
+              collisionOccurred: false,
+              torqueHoldOccurred: false,
+              finalIo: {},
+            };
+          }
+          await new Promise<void>(() => {
+            // stays active while E-stop is tested
+          });
+          return {} as any;
+        },
+        emergencyStop: async () => {
+          if (estopModeM3 === 'hold_fail_a') {
+            await new Promise<void>((_res, rej) => {
+              releaseEstopA = rej;
+            });
+          }
+        },
+      } as unknown as ArmdLiveAdapter;
+      const m3Wiz = openRealArmWizardModal({
+        templateId: 'template_coffee',
+        config: { ...tpl.initialConfig, toolId: 'default', keepoutActive: true },
+        scene: { dividerHeightMm: 50, aoiColumnEnabled: false, shuttleMode: 'off', jitterMm: 0, ngRatePct: 0 },
+        blocks: [{ id: 'd1', kind: 'detect', vision: 'yolo', targetLabel: 'cup' }],
+        baseKeepoutBoxes: baseBoxes,
+        sandboxPassed: true,
+        createAdapter: () => m3Adapter,
+        onExportZip: () => {},
+      });
+      const m3Modal = body.querySelector('[data-testid="real-arm-wizard-modal"]')!;
+      m3Modal.querySelector('[data-testid="wizard-step-1"]')!.click();
+      m3Modal.querySelector('[data-testid="wizard-probe-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      m3Modal.querySelector('[data-testid="wizard-step-2"]')!.click();
+      m3Modal.querySelector('[data-testid="wizard-sync-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      m3Modal.querySelector('[data-testid="wizard-step-3"]')!.click();
+      m3Modal.querySelector('[data-testid="wizard-pose-save-scan"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      m3Modal.querySelector('[data-testid="wizard-pose-save-home"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      m3Modal.querySelector('[data-testid="wizard-step-4"]')!.click();
+      const m3Ack = m3Modal.querySelector('[data-testid="wizard-safety-ack"]')!;
+      m3Ack.checked = true;
+      m3Ack.dispatchEvent({ type: 'change' });
+
+      // Case A: Click E-stop 1 (held/rejected) -> click E-stop 2 (succeeds immediately) -> delayed E-stop 1 MUST NOT overwrite ESTOP banner!
+      m3Modal.querySelector('[data-testid="wizard-estop-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 10));
+      const rejectClick1 = releaseEstopA;
+      releaseEstopA = null;
+      estopModeM3 = 'ok_b';
+      m3Modal.querySelector('[data-testid="wizard-estop-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(m3Modal.querySelector('[data-testid="wizard-action-error"]')?.textContent).toContain('ESTOP');
+      rejectClick1?.(Object.assign(new Error('Stale E-stop 1 failed'), { code: 'ESTOP_FAILED' }));
+      await new Promise((r) => setTimeout(r, 15));
+      expect(m3Modal.querySelector('[data-testid="wizard-action-error"]')?.textContent).toContain('ESTOP');
+      expect(m3Modal.querySelector('[data-testid="wizard-action-error"]')?.textContent).not.toContain('ESTOP_FAILED');
+
+      // Case B: Start Run A -> click E-stop (held) -> start failing Run B -> delayed E-stop A MUST NOT overwrite Run B's TARGET_LOST!
+      estopModeM3 = 'hold_fail_a';
+      m3Modal.querySelector('[data-testid="wizard-estop-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 10));
+      const rejectStaleEstop = releaseEstopA;
+      runFailB = true;
+      m3Modal.querySelector('[data-testid="wizard-run-first-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(m3Modal.querySelector('[data-testid="wizard-action-error"]')?.textContent).toContain('TARGET_LOST');
+      rejectStaleEstop?.(Object.assign(new Error('Old E-stop rejected late'), { code: 'ESTOP_FAILED' }));
+      await new Promise((r) => setTimeout(r, 15));
+      expect(m3Modal.querySelector('[data-testid="wizard-action-error"]')?.textContent).toContain('TARGET_LOST');
+      expect(m3Modal.querySelector('[data-testid="wizard-action-error"]')?.textContent).not.toContain('ESTOP_FAILED');
+
+      m3Wiz.close();
       r7Wiz.close();
     });
   });

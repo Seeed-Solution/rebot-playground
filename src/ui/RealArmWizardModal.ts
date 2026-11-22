@@ -553,6 +553,7 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
   let runAbortCtl: AbortController | null = null;
   let poseAbortCtl: AbortController | null = null;
   let activeRunSeq = 0;
+  let estopClickSeq = 0;
   let estopErrorSeq = 0;
   let closed = false;
   const poseBindings = new Map<string, ArmdPoseBinding>();
@@ -1767,25 +1768,22 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
 
   estopBtn.addEventListener('click', () => {
     const estopRunSeq = activeRunSeq;
+    const myEstopClickSeq = ++estopClickSeq;
     runAbortCtl?.abort();
     poseAbortCtl?.abort();
     void adapter.emergencyStop().then(
       () => {
-        estopErrorSeq += 1;
-        if (!closed) {
-          if (estopRunSeq === activeRunSeq) {
-            runningFirstCycle = false;
-          }
+        if (!closed && estopRunSeq === activeRunSeq && myEstopClickSeq === estopClickSeq) {
+          estopErrorSeq += 1;
+          runningFirstCycle = false;
           actionError = { code: 'ESTOP', message: 'Emergency stop triggered by operator.' };
           render();
         }
       },
       (err: any) => {
-        estopErrorSeq += 1;
-        if (!closed) {
-          if (estopRunSeq === activeRunSeq) {
-            runningFirstCycle = false;
-          }
+        if (!closed && estopRunSeq === activeRunSeq && myEstopClickSeq === estopClickSeq) {
+          estopErrorSeq += 1;
+          runningFirstCycle = false;
           actionError = {
             code: String(err?.code || 'ESTOP_FAILED'),
             message:
