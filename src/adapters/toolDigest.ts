@@ -44,6 +44,14 @@ export interface ImmutableRobotToolBaseline {
   };
 }
 
+const SO10X_BASE_CHECK_POINTS_END_M: ReadonlyArray<[number, number, number]> = [
+  [0.0, 0.0, 0.0],
+  [-0.1, -0.045, -0.035],
+  [-0.1, -0.045, 0.035],
+  [-0.1, 0.045, -0.035],
+  [-0.1, 0.045, 0.035],
+];
+
 export const ROBOT_BASE_CHECK_POINTS_END_M: Readonly<Record<string, ReadonlyArray<[number, number, number]>>> = {
   b601dm: [
     [-0.16, -0.0925, -0.0347],
@@ -65,20 +73,36 @@ export const ROBOT_BASE_CHECK_POINTS_END_M: Readonly<Record<string, ReadonlyArra
     [0.0, 0.09, -0.035],
     [0.0, 0.09, 0.035],
   ],
-  so101: [
-    [0.0, 0.0, 0.0],
-    [-0.1, -0.045, -0.035],
-    [-0.1, -0.045, 0.035],
-    [-0.1, 0.045, -0.035],
-    [-0.1, 0.045, 0.035],
-  ],
-  so100: [
-    [0.0, 0.0, 0.0],
-    [-0.1, -0.045, -0.035],
-    [-0.1, -0.045, 0.035],
-    [-0.1, 0.045, -0.035],
-    [-0.1, 0.045, 0.035],
-  ],
+  so101: SO10X_BASE_CHECK_POINTS_END_M,
+  so100: SO10X_BASE_CHECK_POINTS_END_M,
+};
+
+const SO10X_TOOL_BASELINE: ImmutableRobotToolBaseline = {
+  gripper_limits: [-0.174533, 1.745329],
+  base_check_points_end_m: SO10X_BASE_CHECK_POINTS_END_M,
+  gripper_policy: {
+    closed_rad: 0.0,
+    open_rad: 1.5,
+    holding_gap_rad: 0.08,
+    holding_load_fraction: 0.18,
+    holding_mode: 'load_and_gap',
+    holding_torque_nm: 0.0,
+    contact_torque_nm: null,
+    settle_ms: 300,
+    squeeze_rad: 0.05,
+    max_close_torque_nm: null,
+    max_lead_rad: null,
+    stream_contact_speed_rad_s: null,
+    stock_jaw_opening_nominal: [
+      [0.0, 0.0],
+      [1.5, 0.065],
+    ],
+  },
+  grasp: {
+    max_grasp_width_m: 0.065,
+    grasp_height_m: 0.015,
+    stock_edge_to_low_m: null,
+  },
 };
 
 /**
@@ -110,60 +134,8 @@ export const IMMUTABLE_ROBOT_TOOL_BASELINES: Readonly<Record<string, ImmutableRo
       stock_edge_to_low_m: 0.0023,
     },
   },
-  so101: {
-    gripper_limits: [-0.174533, 1.745329],
-    base_check_points_end_m: ROBOT_BASE_CHECK_POINTS_END_M.so101,
-    gripper_policy: {
-      closed_rad: 0.0,
-      open_rad: 1.5,
-      holding_gap_rad: 0.08,
-      holding_load_fraction: 0.18,
-      holding_mode: 'load_and_gap',
-      holding_torque_nm: 0.0,
-      contact_torque_nm: null,
-      settle_ms: 300,
-      squeeze_rad: 0.05,
-      max_close_torque_nm: null,
-      max_lead_rad: null,
-      stream_contact_speed_rad_s: null,
-      stock_jaw_opening_nominal: [
-        [0.0, 0.0],
-        [1.5, 0.065],
-      ],
-    },
-    grasp: {
-      max_grasp_width_m: 0.065,
-      grasp_height_m: 0.015,
-      stock_edge_to_low_m: null,
-    },
-  },
-  so100: {
-    gripper_limits: [-0.174533, 1.745329],
-    base_check_points_end_m: ROBOT_BASE_CHECK_POINTS_END_M.so100,
-    gripper_policy: {
-      closed_rad: 0.0,
-      open_rad: 1.5,
-      holding_gap_rad: 0.08,
-      holding_load_fraction: 0.18,
-      holding_mode: 'load_and_gap',
-      holding_torque_nm: 0.0,
-      contact_torque_nm: null,
-      settle_ms: 300,
-      squeeze_rad: 0.05,
-      max_close_torque_nm: null,
-      max_lead_rad: null,
-      stream_contact_speed_rad_s: null,
-      stock_jaw_opening_nominal: [
-        [0.0, 0.0],
-        [1.5, 0.065],
-      ],
-    },
-    grasp: {
-      max_grasp_width_m: 0.065,
-      grasp_height_m: 0.015,
-      stock_edge_to_low_m: null,
-    },
-  },
+  so101: SO10X_TOOL_BASELINE,
+  so100: SO10X_TOOL_BASELINE,
 };
 
 export function getImmutableRobotToolBaseline(robotId: unknown): ImmutableRobotToolBaseline | null {
@@ -326,6 +298,10 @@ function optFiniteNumber(val: unknown, name: string): number | null {
   return finiteNumber(val, name);
 }
 
+function normalizeNegZero(n: number): number {
+  return Object.is(n, -0) || n === 0 ? 0 : n;
+}
+
 /**
  * Convert a floating-point value to micro-units (`i64`) using exact fractional-part
  * half-away-from-zero rounding with `-0` normalized to `0` and unified `|x| <= 1_000_000_000`.
@@ -343,7 +319,7 @@ export function toMicroInt(val: unknown, name = 'value'): number {
   if (!Number.isSafeInteger(rounded)) {
     throw new Error(`${name} micro-unit value out of safe integer range: ${num}`);
   }
-  return Object.is(rounded, -0) || rounded === 0 ? 0 : rounded;
+  return normalizeNegZero(rounded);
 }
 
 function toMicroOpt(val: unknown, name: string): number | null {
@@ -351,12 +327,23 @@ function toMicroOpt(val: unknown, name: string): number | null {
   return toMicroInt(val, name);
 }
 
-function normalizeZeroVec3(coords: [number, number, number]): [number, number, number] {
+function vec3ToMicro(coords: ReadonlyArray<number>, name: string): [number, number, number] {
   return [
-    Object.is(coords[0], -0) || coords[0] === 0 ? 0 : coords[0],
-    Object.is(coords[1], -0) || coords[1] === 0 ? 0 : coords[1],
-    Object.is(coords[2], -0) || coords[2] === 0 ? 0 : coords[2],
+    toMicroInt(coords[0], `${name}[0]`),
+    toMicroInt(coords[1], `${name}[1]`),
+    toMicroInt(coords[2], `${name}[2]`),
   ];
+}
+
+function assertAllowedKeys(
+  obj: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  label: string
+): void {
+  const unknown = Object.keys(obj).filter((k) => !allowed.has(k)).sort();
+  if (unknown.length > 0) {
+    throw new Error(`Unknown key(s) in ${label}: ${unknown.join(', ')}`);
+  }
 }
 
 export function checkVec3(
@@ -367,11 +354,11 @@ export function checkVec3(
   if (!Array.isArray(val) || val.length !== 3) {
     throw new Error(`${name} must be a 3-element array`);
   }
-  const coords: [number, number, number] = normalizeZeroVec3([
-    finiteNumber(val[0], `${name}[0]`),
-    finiteNumber(val[1], `${name}[1]`),
-    finiteNumber(val[2], `${name}[2]`),
-  ]);
+  const coords: [number, number, number] = [
+    normalizeNegZero(finiteNumber(val[0], `${name}[0]`)),
+    normalizeNegZero(finiteNumber(val[1], `${name}[1]`)),
+    normalizeNegZero(finiteNumber(val[2], `${name}[2]`)),
+  ];
   if (maxNorm !== undefined) {
     const norm = Math.hypot(coords[0], coords[1], coords[2]);
     if (norm > maxNorm) {
@@ -698,6 +685,42 @@ function stripNullishFields(obj: Record<string, any> | null | undefined): Record
   return out;
 }
 
+function assertGripperLimitsRange(
+  closedRad: number | null,
+  openRad: number | null,
+  gripperLimits: [number, number] | null,
+  prefix: string
+): void {
+  if (!gripperLimits) return;
+  const [limMin, limMax] = gripperLimits;
+  const min32 = Math.fround(limMin);
+  const max32 = Math.fround(limMax);
+  if (closedRad !== null && (Math.fround(closedRad) < min32 || Math.fround(closedRad) > max32)) {
+    throw new Error(`${prefix}closed_rad ${closedRad} outside gripper joint limits [${limMin}, ${limMax}]`);
+  }
+  if (openRad !== null && (Math.fround(openRad) < min32 || Math.fround(openRad) > max32)) {
+    throw new Error(`${prefix}open_rad ${openRad} outside gripper joint limits [${limMin}, ${limMax}]`);
+  }
+}
+
+function assertTorqueOrder(
+  contactTorque: number | null,
+  maxCloseTorque: number | null,
+  contactLabel: string,
+  maxLabel: string,
+  errorMessage: string
+): void {
+  if (
+    maxCloseTorque !== null &&
+    contactTorque !== null &&
+    (contactTorque >= maxCloseTorque ||
+      Math.fround(contactTorque) >= Math.fround(maxCloseTorque) ||
+      toMicroInt(contactTorque, contactLabel) >= toMicroInt(maxCloseTorque, maxLabel))
+  ) {
+    throw new Error(errorMessage);
+  }
+}
+
 function validateEffectiveGripperPolicy(
   merged: Record<string, any>,
   jawPoints: Array<[number, number]> | null,
@@ -709,10 +732,7 @@ function validateEffectiveGripperPolicy(
   const holdingGap = optFiniteNumber(merged.holding_gap_rad, 'gripper_policy.holding_gap_rad');
   const holdingTorque = optFiniteNumber(merged.holding_torque_nm, 'gripper_policy.holding_torque_nm');
   const squeeze = optFiniteNumber(merged.squeeze_rad, 'gripper_policy.squeeze_rad');
-  const settleMs =
-    merged.settle_ms !== undefined && merged.settle_ms !== null
-      ? finiteNumber(merged.settle_ms, 'gripper_policy.settle_ms')
-      : null;
+  const settleMs = optFiniteNumber(merged.settle_ms, 'gripper_policy.settle_ms');
   const holdingLoadFrac = optFiniteNumber(
     merged.holding_load_fraction,
     'gripper_policy.holding_load_fraction'
@@ -731,21 +751,7 @@ function validateEffectiveGripperPolicy(
     'gripper_policy.stream_contact_speed_rad_s'
   );
 
-  if (gripperLimits) {
-    const [limMin, limMax] = gripperLimits;
-    const min32 = Math.fround(limMin);
-    const max32 = Math.fround(limMax);
-    if (closedRad !== null && (Math.fround(closedRad) < min32 || Math.fround(closedRad) > max32)) {
-      throw new Error(
-        `Invalid gripper policy: closed_rad ${closedRad} outside gripper joint limits [${limMin}, ${limMax}]`
-      );
-    }
-    if (openRad !== null && (Math.fround(openRad) < min32 || Math.fround(openRad) > max32)) {
-      throw new Error(
-        `Invalid gripper policy: open_rad ${openRad} outside gripper joint limits [${limMin}, ${limMax}]`
-      );
-    }
-  }
+  assertGripperLimitsRange(closedRad, openRad, gripperLimits, 'Invalid gripper policy: ');
   if (closedRad !== null && openRad !== null && Math.abs(closedRad - openRad) < 0.1) {
     throw new Error('Invalid gripper policy: closed_rad and open_rad must differ by at least 0.1 rad');
   }
@@ -774,16 +780,13 @@ function validateEffectiveGripperPolicy(
       'Invalid gripper policy: max_close_torque_nm, contact_torque_nm, max_lead_rad and stream_contact_speed_rad_s must be positive'
     );
   }
-  if (
-    maxCloseTorque !== null &&
-    contactTorque !== null &&
-    (contactTorque >= maxCloseTorque ||
-      Math.fround(contactTorque) >= Math.fround(maxCloseTorque) ||
-      toMicroInt(contactTorque, 'contact_torque_nm') >=
-        toMicroInt(maxCloseTorque, 'max_close_torque_nm'))
-  ) {
-    throw new Error('Invalid gripper policy: contact_torque_nm must be below max_close_torque_nm');
-  }
+  assertTorqueOrder(
+    contactTorque,
+    maxCloseTorque,
+    'contact_torque_nm',
+    'max_close_torque_nm',
+    'Invalid gripper policy: contact_torque_nm must be below max_close_torque_nm'
+  );
   const holdingMode =
     typeof merged.holding_mode === 'string' ? merged.holding_mode.trim().toLowerCase() : null;
   if (holdingMode === 'load_and_gap' && (holdingLoadFrac ?? 0) <= 0) {
@@ -850,10 +853,7 @@ export function validateArmdOverlay(
   if (!isPlainObject(armd)) {
     throw new Error('armd overlay must be a JSON object');
   }
-  const unknown = Object.keys(armd).filter((k) => !ARMD_TOP_KEYS.has(k)).sort();
-  if (unknown.length > 0) {
-    throw new Error(`Unknown key(s) in armd overlay: ${unknown.join(', ')}`);
-  }
+  assertAllowedKeys(armd, ARMD_TOP_KEYS, 'armd overlay');
   if (opts?.kind !== undefined && opts.kind !== null) {
     const kind = validateToolKind(opts.kind);
     if (kind !== 'gripper' && (armd.gripper_policy != null || armd.grasp != null)) {
@@ -911,10 +911,7 @@ export function validateArmdOverlay(
     if (!isPlainObject(armd.dynamics)) {
       throw new Error('armd.dynamics must be a JSON object');
     }
-    const unknownDyn = Object.keys(armd.dynamics).filter((k) => !DYNAMICS_KEYS.has(k)).sort();
-    if (unknownDyn.length > 0) {
-      throw new Error(`Unknown key(s) in armd.dynamics: ${unknownDyn.join(', ')}`);
-    }
+    assertAllowedKeys(armd.dynamics, DYNAMICS_KEYS, 'armd.dynamics');
     optFiniteNumber(armd.dynamics.mass_delta_kg, 'armd.dynamics.mass_delta_kg');
     optFiniteNumber(armd.dynamics.com_moment_delta_nm, 'armd.dynamics.com_moment_delta_nm');
   }
@@ -924,10 +921,7 @@ export function validateArmdOverlay(
     if (!isPlainObject(gp)) {
       throw new Error('armd.gripper_policy must be a JSON object');
     }
-    const unknownGp = Object.keys(gp).filter((k) => !GRIPPER_POLICY_KEYS.has(k)).sort();
-    if (unknownGp.length > 0) {
-      throw new Error(`Unknown key(s) in armd.gripper_policy: ${unknownGp.join(', ')}`);
-    }
+    assertAllowedKeys(gp, GRIPPER_POLICY_KEYS, 'armd.gripper_policy');
     const baseGp = opts?.baseGripperPolicy ?? null;
     const effClosed =
       optFiniteNumber(gp.closed_rad, 'armd.gripper_policy.closed_rad') ??
@@ -965,31 +959,14 @@ export function validateArmdOverlay(
     const resolvedGripperLimits =
       opts?.gripperLimits ??
       (opts?.robotId ? getImmutableRobotToolBaseline(opts.robotId)?.gripper_limits ?? null : null);
-    if (resolvedGripperLimits) {
-      const [limMin, limMax] = resolvedGripperLimits;
-      const min32 = Math.fround(limMin);
-      const max32 = Math.fround(limMax);
-      if (effClosed !== null && (Math.fround(effClosed) < min32 || Math.fround(effClosed) > max32)) {
-        throw new Error(
-          `armd.gripper_policy.closed_rad ${effClosed} outside gripper joint limits [${limMin}, ${limMax}]`
-        );
-      }
-      if (effOpen !== null && (Math.fround(effOpen) < min32 || Math.fround(effOpen) > max32)) {
-        throw new Error(
-          `armd.gripper_policy.open_rad ${effOpen} outside gripper joint limits [${limMin}, ${limMax}]`
-        );
-      }
-    }
-    if (
-      effContactTorque !== null &&
-      effMaxCloseTorque !== null &&
-      (effContactTorque >= effMaxCloseTorque ||
-        Math.fround(effContactTorque) >= Math.fround(effMaxCloseTorque) ||
-        toMicroInt(effContactTorque, 'armd.gripper_policy.contact_torque_nm') >=
-          toMicroInt(effMaxCloseTorque, 'armd.gripper_policy.max_close_torque_nm'))
-    ) {
-      throw new Error('armd.gripper_policy.contact_torque_nm must be < max_close_torque_nm');
-    }
+    assertGripperLimitsRange(effClosed, effOpen, resolvedGripperLimits, 'armd.gripper_policy.');
+    assertTorqueOrder(
+      effContactTorque,
+      effMaxCloseTorque,
+      'armd.gripper_policy.contact_torque_nm',
+      'armd.gripper_policy.max_close_torque_nm',
+      'armd.gripper_policy.contact_torque_nm must be < max_close_torque_nm'
+    );
     if (gp.jaw_opening_nominal !== undefined && gp.jaw_opening_nominal !== null) {
       validateJawOpeningPoints(gp.jaw_opening_nominal, {
         closedRad: effClosed,
@@ -1004,10 +981,7 @@ export function validateArmdOverlay(
     if (!isPlainObject(grasp)) {
       throw new Error('armd.grasp must be a JSON object');
     }
-    const unknownGrasp = Object.keys(grasp).filter((k) => !GRASP_KEYS.has(k)).sort();
-    if (unknownGrasp.length > 0) {
-      throw new Error(`Unknown key(s) in armd.grasp: ${unknownGrasp.join(', ')}`);
-    }
+    assertAllowedKeys(grasp, GRASP_KEYS, 'armd.grasp');
     const maxW = optFiniteNumber(grasp.max_grasp_width_m, 'armd.grasp.max_grasp_width_m');
     if (maxW !== null && (maxW < 0 || maxW > MAX_JAW_OPENING_M)) {
       throw new Error(`armd.grasp.max_grasp_width_m=${maxW} must be in [0.0, ${MAX_JAW_OPENING_M}]`);
@@ -1178,10 +1152,7 @@ export function canonicalToolConfigPayload(
     throw new Error('manifest must be a JSON object');
   }
   validateManifestCollectionTypes(manifest);
-  const unknownTop = Object.keys(manifest).filter((k) => !MANIFEST_TOP_KEYS.has(k)).sort();
-  if (unknownTop.length > 0) {
-    throw new Error(`Unknown key(s) in tool manifest: ${unknownTop.join(', ')}`);
-  }
+  assertAllowedKeys(manifest, MANIFEST_TOP_KEYS, 'tool manifest');
   const robot = normalizeRobotIdForToolDigest(robotId);
   if (!robot) {
     throw new Error('robot_id must be a non-empty string');
@@ -1211,11 +1182,7 @@ export function canonicalToolConfigPayload(
   if (isStock && (tcpCoords[0] !== 0 || tcpCoords[1] !== 0 || tcpCoords[2] !== 0)) {
     throw new Error("Stock tool 'default' must have zero tcp_offset");
   }
-  const tcpOffsetUm: [number, number, number] = [
-    toMicroInt(tcpCoords[0], 'tcp_offset[0]'),
-    toMicroInt(tcpCoords[1], 'tcp_offset[1]'),
-    toMicroInt(tcpCoords[2], 'tcp_offset[2]'),
-  ];
+  const tcpOffsetUm = vec3ToMicro(tcpCoords, 'tcp_offset');
 
   const baseline = getImmutableRobotToolBaseline(robot);
   const baseCheckPoints = getBaseCheckPointsForRobot(robot);
@@ -1247,29 +1214,19 @@ export function canonicalToolConfigPayload(
   const ptsMap = new Map<string, [number, number, number]>();
   for (let idx = 0; idx < ptsRaw.length; idx++) {
     const pt = checkVec3(ptsRaw[idx], `extra_check_points_end_m[${idx}]`, MAX_CHECK_POINT_NORM_M);
-    const micro: [number, number, number] = [
-      toMicroInt(pt[0], `extra_check_points_end_m[${idx}][0]`),
-      toMicroInt(pt[1], `extra_check_points_end_m[${idx}][1]`),
-      toMicroInt(pt[2], `extra_check_points_end_m[${idx}][2]`),
-    ];
+    const micro = vec3ToMicro(pt, `extra_check_points_end_m[${idx}]`);
     ptsMap.set(`${micro[0]},${micro[1]},${micro[2]}`, micro);
   }
   const extraPointsUm = Array.from(ptsMap.values()).sort(
     (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]
   );
 
-  let physicalContactUm: [number, number, number] | null;
+  let physicalContactUm: [number, number, number] | null = null;
   if (armdMap.physical_contact_end_m !== undefined && armdMap.physical_contact_end_m !== null) {
     const phys = checkVec3(armdMap.physical_contact_end_m, 'armd.physical_contact_end_m');
-    physicalContactUm = [
-      toMicroInt(phys[0], 'physical_contact_end_m[0]'),
-      toMicroInt(phys[1], 'physical_contact_end_m[1]'),
-      toMicroInt(phys[2], 'physical_contact_end_m[2]'),
-    ];
+    physicalContactUm = vec3ToMicro(phys, 'physical_contact_end_m');
   } else if (isStock) {
     physicalContactUm = [0, 0, 0];
-  } else {
-    physicalContactUm = null;
   }
 
   let contactOpeningUm: number | null;
