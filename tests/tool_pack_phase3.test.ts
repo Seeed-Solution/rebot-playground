@@ -4757,6 +4757,59 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
       ok: false,
       code: 'INVALID_COMMAND',
     });
+
+    // R6 M8: Keep-out name > 64 UTF-8 bytes (30 CJK chars = 90 bytes) rejected BEFORE initProfileSync
+    const cjk30 = '禁'.repeat(30);
+    expect(cjk30.length).toBe(30);
+    expect(new TextEncoder().encode(cjk30).length).toBe(90);
+    const tBeforeM8 = worker.getSnapshot().simTimeS;
+    await expect(
+      worker.loadBundle(
+        {
+          ...coffeeBundle,
+          scene_manifest: {
+            ...(coffeeBundle.scene_manifest ?? {}),
+            keepout_boxes: [{ name: cjk30, min_m: [0, 0, 0], max_m: [0.1, 0.1, 0.1] }],
+          },
+        },
+        42
+      )
+    ).rejects.toThrow(/UTF-8/);
+    expect((worker as any).activeToolId).toBe('suction');
+    (worker as any).stepSimulation(worker.getSnapshot().positions, 0.01);
+    expect(worker.getSnapshot().simTimeS).toBeGreaterThan(tBeforeM8);
+
+    // R6 m1: callJson({ op: 'plan_cartesian' }) returns structured INVALID_COMMAND on malformed q0_motor/goal instead of throwing TypeError
+    expect(core.callJson({ op: 'plan_cartesian' })).toMatchObject({ ok: false, code: 'INVALID_COMMAND' });
+    expect(core.callJson({ op: 'plan_cartesian', q0_motor: [0, 0] })).toMatchObject({ ok: false, code: 'INVALID_COMMAND' });
+    expect(core.callJson({ op: 'plan_cartesian', q0_motor: [0, 0, 0, 0, 0, 0], goal: null })).toMatchObject({
+      ok: false,
+      code: 'INVALID_COMMAND',
+    });
+
+    // R6 m2: Nested object key-order differences inside armd.grasp do not trigger false manifest conflict
+    const finrayManifestR6 = SOFT_FINRAY_TOOL_FIXTURE;
+    const reorderedGraspManifest: any = {
+      ...structuredClone(finrayManifestR6),
+      armd: {
+        ...structuredClone(finrayManifestR6.armd),
+        grasp: Object.fromEntries(Object.entries(finrayManifestR6.armd!.grasp!).reverse()),
+      },
+    };
+    const reorderedBundle: BundleFile = {
+      ...coffeeBundle,
+      tool_id: 'soft_finray_gripper',
+      tool_manifest: reorderedGraspManifest,
+      tool_packs: {
+        ...(coffeeBundle.tool_packs ?? {}),
+        soft_finray_gripper: {
+          ...coffeeBundle.tool_packs!.soft_finray_gripper!,
+          tool_manifest: structuredClone(finrayManifestR6),
+        },
+      },
+    };
+    await worker.loadBundle(reorderedBundle, 42);
+    expect((worker as any).activeToolId).toBe('soft_finray_gripper');
   });
 
   it('enforces Codex R5 R5-2..R5-8 in ArmdLiveAdapter', async () => {
@@ -5034,11 +5087,11 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
       await expect(adapter.emergencyStop()).rejects.toThrow(/ECONNREFUSED/);
       estopMode = 'ok';
 
-      // R5-7: Default-arg getSnapshot() discards response and does NOT write latestSnapshot if bundleGeneration changes mid-flight
+      // R5-7 + M7: Default-arg getSnapshot() discards response and bundle switch clears latestSnapshot
       await adapter.loadBundle(finrayCoffee, 42);
       const freshSnap = await adapter.getSnapshot();
       expect(freshSnap).not.toBeNull();
-      const keptSeq = freshSnap!.seq;
+      expect(freshSnap!.seq).toBeGreaterThan(0);
       holdFirstSnap = true;
       const staleSnapP = adapter.getSnapshot();
       await new Promise((r) => setTimeout(r, 10));
@@ -5046,7 +5099,7 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
       releaseFirstSnap?.();
       const staleSnapOut = await staleSnapP;
       expect(staleSnapOut).toBeNull();
-      expect((adapter as any).latestSnapshot?.seq).toBe(keptSeq);
+      expect((adapter as any).latestSnapshot).toBeNull();
 
       // R5-8: Final onProgress bundle switch returns PLAN_STALE in BOTH runCycle and runSandboxBlocksLive
       await adapter.loadBundle(finrayCoffee, 42);
@@ -5139,6 +5192,317 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
       releaseRun2Move?.();
       const run2Res = await run2P;
       expect(run2Res.success).toBe(true);
+
+      await adapter.destroy();
+    } finally {
+      globalThis.fetch = origFetch;
+      (globalThis as any).WebSocket = origWs;
+    }
+  });
+
+  it('enforces Codex R6 B1, M1, M2, M3, M4, M5, M7 in ArmdLiveAdapter', async () => {
+    const coffeeBundle = readBundle('level1_coffee');
+    const pcbBundle = readBundle('level3_pcb');
+    const inspectBundle = readBundle('level4_inspection');
+    const finrayManifest = SOFT_FINRAY_TOOL_FIXTURE;
+    const finrayDigest = await computeToolConfigDigest(finrayManifest, 'b601dm');
+    const mkBundle = (base: BundleFile): BundleFile => ({
+      ...base,
+      tool_id: 'soft_finray_gripper',
+      tool_manifest: finrayManifest,
+      tool_packs: {
+        ...(base.tool_packs ?? {}),
+        soft_finray_gripper: {
+          config_digest: finrayDigest,
+          tool_manifest: { ...finrayManifest, config_digest: finrayDigest },
+        },
+      },
+    });
+    const finrayCoffee = mkBundle(coffeeBundle);
+    const finrayPcb = mkBundle(pcbBundle);
+    const finrayInspect = mkBundle(inspectBundle);
+
+    const origFetch = globalThis.fetch;
+    const origWs = (globalThis as any).WebSocket;
+    const wsSent: any[] = [];
+    let activeWs: any = null;
+    let activeSceneOnServer = coffeeBundle.scene_id;
+    let failStateAndObs = false;
+    let hangObs = false;
+    let hangActivateOn61 = false;
+    let pauseNextActivate = false;
+    let releasePausedActivate: (() => void) | null = null;
+    let failActivateC = false;
+    let holdHomeAck = false;
+    let releaseHomeAck: (() => void) | null = null;
+    let estopStatus = 200;
+
+    class R6StubWs {
+      static OPEN = 1;
+      public readyState = 1;
+      public onopen: ((ev?: any) => void) | null = null;
+      public onmessage: ((ev: { data: string }) => void) | null = null;
+      public onclose: (() => void) | null = null;
+      public onerror: ((ev?: any) => void) | null = null;
+      private listeners = new Map<string, Array<(ev?: any) => void>>();
+
+      constructor(_url: string) {
+        activeWs = this;
+        queueMicrotask(() => this.fire('open', {}));
+      }
+
+      addEventListener(type: string, fn: (ev?: any) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+
+      removeEventListener(type: string, fn: (ev?: any) => void) {
+        const list = this.listeners.get(type) ?? [];
+        this.listeners.set(type, list.filter((f) => f !== fn));
+      }
+
+      fire(type: string, ev: any) {
+        if (type === 'open') this.onopen?.(ev);
+        if (type === 'message') this.onmessage?.(ev);
+        if (type === 'close') this.onclose?.(ev);
+        if (type === 'error') this.onerror?.(ev);
+        for (const fn of this.listeners.get(type) ?? []) fn(ev);
+      }
+
+      send(raw: string) {
+        const msg = JSON.parse(raw);
+        wsSent.push(msg);
+        if (msg.type === 'acquire_lease') {
+          queueMicrotask(() =>
+            this.fire('message', {
+              data: JSON.stringify({
+                type: 'lease_granted',
+                seq: msg.seq,
+                generation: 40 + msg.seq,
+                client_id: msg.client_id,
+              }),
+            })
+          );
+          return;
+        }
+        if (msg.type === 'command') {
+          const emitAck = () =>
+            this.fire('message', {
+              data: JSON.stringify({ type: 'command_ack', request_id: msg.request_id, ok: true, revision: 1 }),
+            });
+          if (msg.path === '/api/v1/motion/home' && holdHomeAck) {
+            holdHomeAck = false;
+            releaseHomeAck = emitAck;
+          } else {
+            queueMicrotask(emitAck);
+          }
+        }
+      }
+
+      close() {
+        this.readyState = 3;
+      }
+    }
+
+    try {
+      (globalThis as any).WebSocket = R6StubWs;
+      globalThis.fetch = (async (input: any, init?: RequestInit) => {
+        const u = String(input);
+        if (u.includes('/api/v1/safety/describe')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ device: { follower: 'sim' }, limits: {}, hardware: {} }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/activate')) {
+          if (u.includes('192.168.42.81') && hangActivateOn61) {
+            return await new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () => {
+                const abortErr: any = new Error('Aborted');
+                abortErr.name = 'AbortError';
+                reject(abortErr);
+              });
+            });
+          }
+          const parsed = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
+          const scene = String(parsed.scene || '');
+          if (pauseNextActivate) {
+            pauseNextActivate = false;
+            await new Promise<void>((res) => {
+              releasePausedActivate = res;
+            });
+          }
+          if (failActivateC && scene === inspectBundle.scene_id) {
+            return {
+              ok: false,
+              status: 500,
+              json: async () => ({ code: 'ACTIVATE_FAILED', message: 'Simulated C failure' }),
+            } as Response;
+          }
+          activeSceneOnServer = scene;
+          return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/state')) {
+          if (failStateAndObs) {
+            return { ok: false, status: 500, json: async () => ({ ok: false }) } as Response;
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              mode: 'sim',
+              active_scene: activeSceneOnServer,
+              active_tool: 'soft_finray_gripper',
+              robot: 'b601dm',
+              seq: 1,
+              positions: [0, 0, 0, 0, 0, 1.57, 0],
+              io: { fixture_test_pass: true },
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/bundle')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              robot: 'b601dm',
+              active_scene: activeSceneOnServer,
+              active_tool: 'soft_finray_gripper',
+              tool_manifest: finrayManifest,
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/observation')) {
+          if (hangObs) {
+            return await new Promise<Response>(() => {});
+          }
+          if (failStateAndObs) {
+            return { ok: false, status: 500, json: async () => ({ ok: false }) } as Response;
+          }
+          return { ok: true, status: 200, json: async () => ({ epoch_id: 960, io: { fixture_test_pass: true } }) } as Response;
+        }
+        if (u.includes('/api/v1/safety/e_stop')) {
+          if (estopStatus >= 400) {
+            return { ok: false, status: estopStatus, json: async () => ({ message: 'e_stop error' }) } as Response;
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+      }) as typeof fetch;
+
+      const adapter = new ArmdLiveAdapter();
+      await adapter.init('./', { apiBaseUrl: 'http://192.168.42.81:8765' });
+
+      // M2: Compensating release_lease ACK after retry B installed new lease MUST NOT clear retry B's lease or heartbeat
+      const lateRelStartLen = wsSent.length;
+      activeWs.fire('message', {
+        data: JSON.stringify({ type: 'lease_granted', seq: 88888, generation: 99, client_id: 'old_timeout' }),
+      });
+      const compRelMsg = wsSent.slice(lateRelStartLen).find((m) => m.type === 'release_lease' && m.generation === 99);
+      expect(compRelMsg).toBeDefined();
+      const retryB = await adapter.acquireLease(false);
+      expect(retryB.ok).toBe(true);
+      const retryBGen = adapter.getGeneration();
+      expect(retryBGen).toBeGreaterThan(0);
+      expect((adapter as any).heartbeatTimer).not.toBeNull();
+      // Server emits compensating lease_released (with seq & old generation, plus bare un-sequenced test)
+      activeWs.fire('message', {
+        data: JSON.stringify({ type: 'lease_released', seq: compRelMsg.seq, generation: 99 }),
+      });
+      expect(adapter.getGeneration()).toBe(retryBGen);
+      expect((adapter as any).heartbeatTimer).not.toBeNull();
+      await adapter.releaseLease();
+
+      // M3: loadBundle(O) -> loadBundle(A) (in-flight POST reaches server & switches server to A) + queued loadBundle(C) fails -> O MUST NOT remain confirmed!
+      await adapter.loadBundle(finrayCoffee, 42);
+      expect(adapter.getConfirmedBundle()?.scene_id).toBe(coffeeBundle.scene_id);
+      failActivateC = true;
+      pauseNextActivate = true;
+      const pActivateA = adapter.loadBundle(finrayPcb, 42);
+      await new Promise((r) => setTimeout(r, 10));
+      const pActivateC = adapter.loadBundle(finrayInspect, 42);
+      releasePausedActivate?.();
+      await pActivateA;
+      await expect(pActivateC).rejects.toThrow(/Simulated C failure/);
+      failActivateC = false;
+      expect(adapter.getConfirmedBundle()).toBeNull();
+      expect((adapter as any).confirmedSimIdentity).toBeNull();
+      expect((adapter as any).remoteBundleNeedsSync).toBe(true);
+
+      // M7: Switching bundle clears latestSnapshot so subsequent state/obs failure returns null (never leaks old fixture_test_pass)
+      await adapter.loadBundle(finrayCoffee, 42);
+      const cachedSnap = await adapter.getSnapshot();
+      expect(cachedSnap?.io?.fixture_test_pass).toBe(true);
+      await adapter.loadBundle(finrayPcb, 42, { skipRemoteActivate: true });
+      failStateAndObs = true;
+      expect(await adapter.getSnapshot()).toBeNull();
+      failStateAndObs = false;
+
+      // B1 + M1: While run A is paused in home, early-rejected run B (policyEnabled=true) does NOT steal activeRunOwnerId;
+      // then real run C supersedes run A -> run A aborts at sendCommand without sending 'open'/'scan' and without releasing C's lease
+      await adapter.loadBundle(finrayCoffee, 42);
+      await adapter.setConfig({
+        programId: 'template_coffee',
+        toolId: 'soft_finray_gripper',
+        speedScale: 0.3,
+        keepoutActive: false,
+      });
+      holdHomeAck = true;
+      const runCycleA = adapter.runCycle();
+      await new Promise((r) => setTimeout(r, 15));
+      const releaseHomeA = releaseHomeAck;
+      // M1: Invalid run B returns INVALID_COMMAND synchronously without touching A's ownership
+      const badRunB = await adapter.runSandboxBlocksLive(
+        [{ id: 'bad', kind: 'move_pose', pose: 'scan' }],
+        { programId: 'template_coffee', toolId: 'soft_finray_gripper', speedScale: 0.3, keepoutActive: false, policyEnabled: true }
+      );
+      expect(badRunB.success).toBe(false);
+      expect(badRunB.code).toBe('INVALID_COMMAND');
+      // Now start legitimate run C (paused at its home too) -> supersedes A
+      holdHomeAck = true;
+      const runBlocksC = adapter.runSandboxBlocksLive(
+        [{ id: 'c1', kind: 'move_pose', pose: 'scan' }],
+        { programId: 'template_coffee', toolId: 'soft_finray_gripper', speedScale: 0.3, keepoutActive: false }
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      const releaseHomeC = releaseHomeAck;
+      const sentBeforeUnblockA = wsSent.length;
+      releaseHomeA?.();
+      const resA = await runCycleA;
+      expect(resA.success).toBe(false);
+      expect(resA.code).toBe('PLAN_STALE');
+      const sentAfterA = wsSent.slice(sentBeforeUnblockA);
+      expect(sentAfterA.some((m) => m.path === '/api/v1/action/gripper' || m.path === '/api/v1/motion/stop' || m.type === 'release_lease')).toBe(false);
+      releaseHomeC?.();
+      const resC = await runBlocksC;
+      expect(resC.success).toBe(true);
+
+      // M5: emergencyStop resolves/rejects immediately via HTTP safety/e_stop even when /api/v1/observation hangs inside stop()
+      await adapter.acquireLease(false);
+      (adapter as any).epochSeen = false;
+      hangObs = true;
+      const t0 = Date.now();
+      await adapter.emergencyStop();
+      expect(Date.now() - t0).toBeLessThan(1000);
+      estopStatus = 500;
+      await expect(adapter.emergencyStop()).rejects.toThrow(/e_stop error|HTTP 500/);
+      estopStatus = 200;
+      hangObs = false;
+      await adapter.releaseLease();
+
+      // M4: Hung POST api/v1/sandbox/activate on endpoint A does NOT block subsequent loadBundle after configureEndpoint(B)
+      hangActivateOn61 = true;
+      const hungActA = adapter.loadBundle(finrayCoffee, 42);
+      await new Promise((r) => setTimeout(r, 10));
+      adapter.configureEndpoint('http://192.168.42.82:8765');
+      await expect(hungActA).rejects.toMatchObject({ code: 'ENDPOINT_CHANGED' });
+      const tActB = Date.now();
+      await adapter.loadBundle(finrayPcb, 42);
+      expect(Date.now() - tActB).toBeLessThan(1000);
+      expect(adapter.getConfirmedBundle()?.scene_id).toBe(pcbBundle.scene_id);
+      hangActivateOn61 = false;
 
       await adapter.destroy();
     } finally {

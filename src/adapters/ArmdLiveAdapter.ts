@@ -200,11 +200,17 @@ export class ArmdLiveAdapter implements SimAdapter {
   private bundleGeneration = 0;
   private activationSeq = 0;
   private remoteActivationQueue: Promise<void> = Promise.resolve();
+  private remoteActivationGen = 0;
+  private activeActivateAbortCtl: AbortController | null = null;
   private nextRunOwnerId = 0;
   private activeRunOwnerId = 0;
   private keepoutRevision: number | null = null;
   private posesRevision: number | null = null;
   private latestSnapshot: SimSnapshot | null = null;
+  private latestSnapshotBundleGen = -1;
+  private pendingCompensatingReleaseGenerations = new Set<number>();
+  private pendingCompensatingReleaseSeqs = new Set<number>();
+  private activeReleasePending = false;
 
   private pendingAuth = new Map<
     number,
@@ -367,6 +373,16 @@ export class ArmdLiveAdapter implements SimAdapter {
     this.leaseHolder = null;
     this.leaseBusy = false;
     this.latestSnapshot = null;
+    this.latestSnapshotBundleGen = -1;
+    this.pendingCompensatingReleaseGenerations.clear();
+    this.pendingCompensatingReleaseSeqs.clear();
+    this.activeReleasePending = false;
+    try {
+      this.activeActivateAbortCtl?.abort();
+    } catch (_) {}
+    this.activeActivateAbortCtl = null;
+    this.remoteActivationQueue = Promise.resolve();
+    this.remoteActivationGen += 1;
   }
 
   private isMixedContentBlockedUrl(baseUrl: string): boolean {
@@ -452,6 +468,14 @@ export class ArmdLiveAdapter implements SimAdapter {
     this.bundleGeneration += 1;
     this.activationSeq += 1;
     this.activeRunOwnerId = ++this.nextRunOwnerId;
+    try {
+      this.activeActivateAbortCtl?.abort();
+    } catch (_) {}
+    this.activeActivateAbortCtl = null;
+    this.remoteActivationQueue = Promise.resolve();
+    this.remoteActivationGen += 1;
+    this.latestSnapshot = null;
+    this.latestSnapshotBundleGen = -1;
 
     // Capture (oldEndpoint, oldToken) BEFORE mutating state
     const oldEndpoint = this.apiBaseUrl;
@@ -538,6 +562,14 @@ export class ArmdLiveAdapter implements SimAdapter {
     this.bundleGeneration += 1;
     this.activationSeq += 1;
     this.activeRunOwnerId = ++this.nextRunOwnerId;
+    try {
+      this.activeActivateAbortCtl?.abort();
+    } catch (_) {}
+    this.activeActivateAbortCtl = null;
+    this.remoteActivationQueue = Promise.resolve();
+    this.remoteActivationGen += 1;
+    this.latestSnapshot = null;
+    this.latestSnapshotBundleGen = -1;
     const gen = this.endpointGeneration;
     const oldEndpoint = this.apiBaseUrl;
     const oldToken = this.operatorToken;
@@ -1013,10 +1045,14 @@ export class ArmdLiveAdapter implements SimAdapter {
               this.ws &&
               (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === 1)
             ) {
+              const relSeq = this.nextSeq++;
+              this.pendingCompensatingReleaseGenerations.add(grantedGen);
+              this.pendingCompensatingReleaseSeqs.add(relSeq);
               try {
                 this.ws.send(
                   JSON.stringify({
                     type: 'release_lease',
+                    seq: relSeq,
                     generation: grantedGen,
                   })
                 );
@@ -1062,6 +1098,43 @@ export class ArmdLiveAdapter implements SimAdapter {
         }
 
         case 'lease_released': {
+          const ackSeq = typeof data.seq === 'number' && Number.isFinite(data.seq) ? data.seq : null;
+          const releasedGen =
+            typeof data.generation === 'number' && Number.isFinite(data.generation)
+              ? data.generation
+              : null;
+          if (ackSeq !== null && this.pendingCompensatingReleaseSeqs.has(ackSeq)) {
+            this.pendingCompensatingReleaseSeqs.delete(ackSeq);
+            if (releasedGen !== null) {
+              this.pendingCompensatingReleaseGenerations.delete(releasedGen);
+            }
+            if (releasedGen === null || releasedGen !== this.generation) {
+              return;
+            }
+          }
+          if (releasedGen !== null) {
+            if (this.pendingCompensatingReleaseGenerations.has(releasedGen)) {
+              this.pendingCompensatingReleaseGenerations.delete(releasedGen);
+              if (releasedGen !== this.generation) {
+                return;
+              }
+            }
+            if (this.generation > 0 && releasedGen !== this.generation) {
+              return;
+            }
+          } else if (
+            ackSeq === null &&
+            this.pendingCompensatingReleaseGenerations.size > 0 &&
+            !this.activeReleasePending &&
+            this.generation > 0
+          ) {
+            const firstComp = this.pendingCompensatingReleaseGenerations.values().next().value;
+            if (firstComp !== undefined) {
+              this.pendingCompensatingReleaseGenerations.delete(firstComp);
+            }
+            return;
+          }
+          this.activeReleasePending = false;
           this.generation = 0;
           this.stopHeartbeat();
           return;
@@ -1252,10 +1325,12 @@ export class ArmdLiveAdapter implements SimAdapter {
   public async releaseLease(): Promise<void> {
     this.stopHeartbeat();
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === 1) && this.generation > 0) {
+      this.activeReleasePending = true;
       try {
         this.ws.send(
           JSON.stringify({
             type: 'release_lease',
+            seq: this.nextSeq++,
             generation: this.generation,
           })
         );
@@ -1285,7 +1360,8 @@ export class ArmdLiveAdapter implements SimAdapter {
     path: string,
     body: any,
     expectedEndpointGen?: number,
-    expectedBundleGen?: number
+    expectedBundleGen?: number,
+    expectedRunOwnerId?: number
   ): Promise<any> {
     if (expectedEndpointGen !== undefined) {
       this.assertEndpointGeneration(expectedEndpointGen, path);
@@ -1293,12 +1369,18 @@ export class ArmdLiveAdapter implements SimAdapter {
     if (expectedBundleGen !== undefined) {
       this.assertBundleGeneration(expectedBundleGen, path);
     }
+    if (expectedRunOwnerId !== undefined) {
+      this.assertRunOwner(expectedRunOwnerId, path);
+    }
     await this.ensureWsConnected(3000, expectedEndpointGen);
     if (expectedEndpointGen !== undefined) {
       this.assertEndpointGeneration(expectedEndpointGen, path);
     }
     if (expectedBundleGen !== undefined) {
       this.assertBundleGeneration(expectedBundleGen, path);
+    }
+    if (expectedRunOwnerId !== undefined) {
+      this.assertRunOwner(expectedRunOwnerId, path);
     }
 
     if (!this.epochSeen) {
@@ -1312,6 +1394,9 @@ export class ArmdLiveAdapter implements SimAdapter {
         if (expectedBundleGen !== undefined) {
           this.assertBundleGeneration(expectedBundleGen, path);
         }
+        if (expectedRunOwnerId !== undefined) {
+          this.assertRunOwner(expectedRunOwnerId, path);
+        }
         if (obsRes.ok) {
           const obsData = await obsRes.json();
           if (expectedEndpointGen !== undefined) {
@@ -1319,6 +1404,9 @@ export class ArmdLiveAdapter implements SimAdapter {
           }
           if (expectedBundleGen !== undefined) {
             this.assertBundleGeneration(expectedBundleGen, path);
+          }
+          if (expectedRunOwnerId !== undefined) {
+            this.assertRunOwner(expectedRunOwnerId, path);
           }
           if (typeof obsData.epoch_id === 'number' && Number.isFinite(obsData.epoch_id)) {
             this.epochId = obsData.epoch_id;
@@ -1336,6 +1424,9 @@ export class ArmdLiveAdapter implements SimAdapter {
     if (expectedBundleGen !== undefined) {
       this.assertBundleGeneration(expectedBundleGen, path);
     }
+    if (expectedRunOwnerId !== undefined) {
+      this.assertRunOwner(expectedRunOwnerId, path);
+    }
     if (!this.epochSeen) {
       const err = new Error('Unable to synchronize armd epoch_id');
       (err as any).code = 'CONNECTION';
@@ -1352,6 +1443,12 @@ export class ArmdLiveAdapter implements SimAdapter {
       }
       if (expectedBundleGen !== undefined && expectedBundleGen !== this.bundleGeneration) {
         const err: any = new Error(`Loaded bundle changed during ${path}.`);
+        err.code = 'PLAN_STALE';
+        reject(err);
+        return;
+      }
+      if (expectedRunOwnerId !== undefined && expectedRunOwnerId !== this.activeRunOwnerId) {
+        const err: any = new Error(`Run superseded by a newer execution during ${path}.`);
         err.code = 'PLAN_STALE';
         reject(err);
         return;
@@ -1381,6 +1478,9 @@ export class ArmdLiveAdapter implements SimAdapter {
     }
     if (expectedBundleGen !== undefined) {
       this.assertBundleGeneration(expectedBundleGen, path);
+    }
+    if (expectedRunOwnerId !== undefined) {
+      this.assertRunOwner(expectedRunOwnerId, path);
     }
     if (ack && ack.ok === false) {
       throw this.buildWsCommandError(ack);
@@ -1412,6 +1512,9 @@ export class ArmdLiveAdapter implements SimAdapter {
       if (expectedBundleGen !== undefined) {
         this.assertBundleGeneration(expectedBundleGen, path);
       }
+      if (expectedRunOwnerId !== undefined) {
+        this.assertRunOwner(expectedRunOwnerId, path);
+      }
       return { ...ack, action: finalAction };
     }
 
@@ -1424,11 +1527,14 @@ export class ArmdLiveAdapter implements SimAdapter {
     opts?: { skipRemoteActivate?: boolean }
   ): Promise<void> {
     const actSeq = ++this.activationSeq;
+    const queueGen = this.remoteActivationGen;
     if (opts?.skipRemoteActivate) {
       this.confirmedToolIdentity = null;
       this.confirmedSimIdentity = null;
       this.toolContext = null;
       this.bundleGeneration += 1;
+      this.latestSnapshot = null;
+      this.latestSnapshotBundleGen = -1;
       this.currentBundle = bundle;
       this.remoteBundleNeedsSync = true;
       return;
@@ -1437,7 +1543,7 @@ export class ArmdLiveAdapter implements SimAdapter {
     const gen = this.endpointGeneration;
     if (!this.safetyDescribeFetched && !this.isMixedContentBlocked()) {
       const descRes = await this.fetchJsonSafe('api/v1/safety/describe');
-      if (gen !== this.endpointGeneration) {
+      if (gen !== this.endpointGeneration || queueGen !== this.remoteActivationGen) {
         const err: any = new Error('Endpoint changed during safety probe');
         err.code = 'ENDPOINT_CHANGED';
         throw err;
@@ -1464,6 +1570,8 @@ export class ArmdLiveAdapter implements SimAdapter {
       this.confirmedSimIdentity = null;
       this.toolContext = null;
       this.bundleGeneration += 1;
+      this.latestSnapshot = null;
+      this.latestSnapshotBundleGen = -1;
       this.currentBundle = bundle;
       this.remoteBundleNeedsSync = true;
       return;
@@ -1480,7 +1588,7 @@ export class ArmdLiveAdapter implements SimAdapter {
     }
 
     const runQueuedActivate = async () => {
-      if (gen !== this.endpointGeneration) {
+      if (gen !== this.endpointGeneration || queueGen !== this.remoteActivationGen) {
         const err: any = new Error('Endpoint changed during sandbox activate');
         err.code = 'ENDPOINT_CHANGED';
         throw err;
@@ -1488,12 +1596,46 @@ export class ArmdLiveAdapter implements SimAdapter {
       if (actSeq !== this.activationSeq) {
         return;
       }
-      const res = await this.fetchNoCookies(this.toFetchUrl(url), {
-        method: 'POST',
-        headers: this.withAuthHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify(body),
-      });
-      if (gen !== this.endpointGeneration) {
+
+      // Bump bundleGeneration & clear cached snapshots BEFORE sending a server-mutating POST
+      // so any already-in-flight runCycle/runSandboxBlocksLive sees PLAN_STALE, while preserving
+      // confirmedBundle on a single failed activate (P0-T0.4) unless a prior queued activate succeeded (M3).
+      this.bundleGeneration += 1;
+      this.latestSnapshot = null;
+      this.latestSnapshotBundleGen = -1;
+
+      const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      if (ctl) {
+        this.activeActivateAbortCtl = ctl;
+      }
+      const activateTimer = ctl ? setTimeout(() => ctl.abort(), 10000) : null;
+      let res: Response;
+      try {
+        res = await this.fetchNoCookies(this.toFetchUrl(url), {
+          method: 'POST',
+          headers: this.withAuthHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify(body),
+          ...(ctl ? { signal: ctl.signal } : {}),
+        });
+      } catch (fetchErr: any) {
+        if (gen !== this.endpointGeneration || queueGen !== this.remoteActivationGen) {
+          const err: any = new Error('Endpoint changed during sandbox activate');
+          err.code = 'ENDPOINT_CHANGED';
+          throw err;
+        }
+        const err: any = new Error(
+          `Failed to activate sim sandbox: ${fetchErr?.name === 'AbortError' ? 'timeout' : fetchErr?.message || 'CONNECTION'}`
+        );
+        err.code = 'CONNECTION';
+        throw err;
+      } finally {
+        if (activateTimer !== null) clearTimeout(activateTimer);
+        if (this.activeActivateAbortCtl === ctl) {
+          this.activeActivateAbortCtl = null;
+        }
+      }
+
+      if (gen !== this.endpointGeneration || queueGen !== this.remoteActivationGen) {
         const err: any = new Error('Endpoint changed during sandbox activate');
         err.code = 'ENDPOINT_CHANGED';
         throw err;
@@ -1501,7 +1643,7 @@ export class ArmdLiveAdapter implements SimAdapter {
       if (!res.ok) {
         const errData =
           typeof (res as any).json === 'function' ? await res.json().catch(() => null) : null;
-        if (gen !== this.endpointGeneration) {
+        if (gen !== this.endpointGeneration || queueGen !== this.remoteActivationGen) {
           const err: any = new Error('Endpoint changed during sandbox activate');
           err.code = 'ENDPOINT_CHANGED';
           throw err;
@@ -1515,6 +1657,16 @@ export class ArmdLiveAdapter implements SimAdapter {
         throw err;
       }
       if (actSeq !== this.activationSeq) {
+        // Server state already switched to this bundle even though a newer loadBundle is pending/queued:
+        // invalidate prior confirmed bundle/identity so subsequent failure on the queued request cannot leave old O confirmed.
+        this.confirmedToolIdentity = null;
+        this.confirmedSimIdentity = null;
+        this.toolContext = null;
+        this.confirmedBundle = null;
+        this.remoteBundleNeedsSync = true;
+        this.bundleGeneration += 1;
+        this.latestSnapshot = null;
+        this.latestSnapshotBundleGen = -1;
         return;
       }
 
@@ -1522,16 +1674,20 @@ export class ArmdLiveAdapter implements SimAdapter {
       this.confirmedSimIdentity = null;
       this.toolContext = null;
       this.bundleGeneration += 1;
+      this.latestSnapshot = null;
+      this.latestSnapshotBundleGen = -1;
       this.currentBundle = bundle;
       this.confirmedBundle = bundle;
       this.remoteBundleNeedsSync = false;
     };
 
     const opPromise = this.remoteActivationQueue.then(runQueuedActivate, runQueuedActivate);
-    this.remoteActivationQueue = opPromise.then(
-      () => undefined,
-      () => undefined
-    );
+    if (queueGen === this.remoteActivationGen) {
+      this.remoteActivationQueue = opPromise.then(
+        () => undefined,
+        () => undefined
+      );
+    }
     await opPromise;
   }
 
@@ -1550,13 +1706,17 @@ export class ArmdLiveAdapter implements SimAdapter {
     channel: string,
     value: boolean | number,
     expectedEndpointGen?: number,
-    expectedBundleGen?: number
+    expectedBundleGen?: number,
+    expectedRunOwnerId?: number
   ): Promise<void> {
     if (expectedEndpointGen !== undefined) {
       this.assertEndpointGeneration(expectedEndpointGen, 'setIo');
     }
     if (expectedBundleGen !== undefined) {
       this.assertBundleGeneration(expectedBundleGen, 'setIo');
+    }
+    if (expectedRunOwnerId !== undefined) {
+      this.assertRunOwner(expectedRunOwnerId, 'setIo');
     }
     const url = this.resolveApiUrl('api/v1/sandbox/io');
     const res = await this.fetchNoCookies(this.toFetchUrl(url), {
@@ -1569,6 +1729,9 @@ export class ArmdLiveAdapter implements SimAdapter {
     }
     if (expectedBundleGen !== undefined) {
       this.assertBundleGeneration(expectedBundleGen, 'setIo');
+    }
+    if (expectedRunOwnerId !== undefined) {
+      this.assertRunOwner(expectedRunOwnerId, 'setIo');
     }
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
@@ -1680,6 +1843,14 @@ export class ArmdLiveAdapter implements SimAdapter {
   private assertBundleGeneration(gen: number | undefined, phase = 'operation'): void {
     if (gen !== undefined && gen !== this.bundleGeneration) {
       const err: any = new Error(`Loaded bundle changed during ${phase}.`);
+      err.code = 'PLAN_STALE';
+      throw err;
+    }
+  }
+
+  private assertRunOwner(runOwnerId: number | undefined, phase = 'operation'): void {
+    if (runOwnerId !== undefined && runOwnerId !== this.activeRunOwnerId) {
+      const err: any = new Error(`Run superseded by a newer execution during ${phase}.`);
       err.code = 'PLAN_STALE';
       throw err;
     }
@@ -2778,8 +2949,6 @@ export class ArmdLiveAdapter implements SimAdapter {
     const startTime = Date.now();
     const epGen = this.endpointGeneration;
     const bundleGen = this.bundleGeneration;
-    const myRunId = ++this.nextRunOwnerId;
-    this.activeRunOwnerId = myRunId;
     const stagesCompleted: Record<string, boolean> = {};
     let finalIo: Record<string, any> = {};
 
@@ -2808,6 +2977,7 @@ export class ArmdLiveAdapter implements SimAdapter {
       toolId: runCfg?.toolId,
       configRequiredIo: runCfg?.requiredHardwareIo,
     });
+    const myRunId = ++this.nextRunOwnerId;
 
     const preflight = await this.runLiveExecutionPreflight({
       expectedToolId: runCfg?.toolId ?? runBundle?.tool_id,
@@ -2820,12 +2990,12 @@ export class ArmdLiveAdapter implements SimAdapter {
     if (epGen !== this.endpointGeneration) {
       return this.endpointChangedRunResult('preflight verification');
     }
-    if (bundleGen !== this.bundleGeneration || this.activeRunOwnerId !== myRunId) {
+    if (bundleGen !== this.bundleGeneration || myRunId < this.activeRunOwnerId) {
       return {
         success: false,
         code: 'PLAN_STALE',
         message:
-          this.activeRunOwnerId !== myRunId
+          myRunId < this.activeRunOwnerId
             ? 'Run superseded by newer execution during preflight verification.'
             : 'Loaded bundle changed during preflight verification.',
         cycleTimeS: 0,
@@ -2837,6 +3007,7 @@ export class ArmdLiveAdapter implements SimAdapter {
       };
     }
     if (!preflight.ok) return preflight.failure;
+    this.activeRunOwnerId = myRunId;
 
     // 1. Acquire control lease (force: false unless already held via preemptLease)
     const alreadyHeld = this.generation > 0 && !this.leaseBusy;
@@ -2907,11 +3078,7 @@ export class ArmdLiveAdapter implements SimAdapter {
     const assertCycleContext = () => {
       this.assertEndpointGeneration(epGen, 'runCycle');
       this.assertBundleGeneration(bundleGen, 'runCycle');
-      if (this.activeRunOwnerId !== myRunId) {
-        const err: any = new Error('Run superseded by a newer execution.');
-        err.code = 'PLAN_STALE';
-        throw err;
-      }
+      this.assertRunOwner(myRunId, 'runCycle');
     };
 
     try {
@@ -2924,7 +3091,8 @@ export class ArmdLiveAdapter implements SimAdapter {
             grasp: true,
           },
           epGen,
-          bundleGen
+          bundleGen,
+          myRunId
         );
         assertCycleContext();
         if ((res?.action && res.action.holding === false) || res?.holding === false) {
@@ -2955,7 +3123,8 @@ export class ArmdLiveAdapter implements SimAdapter {
                 max_m: (b.max_m ?? b.max) as [number, number, number],
               })),
               epGen,
-              bundleGen
+              bundleGen,
+              myRunId
             );
           }
         } catch (syncErr: any) {
@@ -2966,16 +3135,16 @@ export class ArmdLiveAdapter implements SimAdapter {
 
       assertCycleContext();
       // 3. Enable torque
-      await this.sendCommand('/api/v1/torque', { enable: true }, epGen, bundleGen);
+      await this.sendCommand('/api/v1/torque', { enable: true }, epGen, bundleGen, myRunId);
       assertCycleContext();
       stagesCompleted.torque_enabled = true;
 
       // 3. Move home
-      await this.sendCommand('/api/v1/motion/home', {}, epGen, bundleGen);
+      await this.sendCommand('/api/v1/motion/home', {}, epGen, bundleGen, myRunId);
       assertCycleContext();
       stagesCompleted.home = true;
 
-      const snap0 = await this.getSnapshot(epGen, bundleGen);
+      const snap0 = await this.getSnapshot(epGen, bundleGen, myRunId);
       assertCycleContext();
       if (snap0 && onProgress) {
         onProgress(snap0);
@@ -2996,125 +3165,125 @@ export class ArmdLiveAdapter implements SimAdapter {
         sceneOrProg.includes('level2')
       ) {
         // Coffee sequence
-        await this.sendCommand('/api/v1/action/gripper', { command: 'open' }, epGen, bundleGen);
+        await this.sendCommand('/api/v1/action/gripper', { command: 'open' }, epGen, bundleGen, myRunId);
         await this.sendCommand('/api/v1/action/move_to_pose', {
           name: 'scan',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
         stagesCompleted.scan = true;
 
         await this.sendCommand('/api/v1/action/move_to_pose', {
           name: 'drip_approach',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
         await this.sendCommand('/api/v1/action/move_to_pose', {
           name: 'drip_tray',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
         await closeAndRequireHolding('cup_grasp');
         stagesCompleted.cup_on_tray = true;
 
         await this.sendCommand('/api/v1/action/move_to_pose', {
           name: 'brew_above',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
         await this.sendCommand('/api/v1/action/move_to_pose', {
           name: 'brew_press',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
         stagesCompleted.brew_pressed = true;
         stagesCompleted.brewed = true;
 
         await this.sendCommand('/api/v1/action/move_to_pose', {
           name: 'brew_above',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
         await this.sendCommand('/api/v1/action/move_to_pose', {
           name: 'pickup_approach',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
         await closeAndRequireHolding('cup_regrasp');
         await this.sendCommand('/api/v1/action/place', {
           pose: 'pickup_counter',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
         stagesCompleted.cup_served = true;
       } else if (sceneOrProg.includes('so101')) {
         // SO-ARM101 sequence
-        await this.sendCommand('/api/v1/action/gripper', { command: 'open' }, epGen, bundleGen);
+        await this.sendCommand('/api/v1/action/gripper', { command: 'open' }, epGen, bundleGen, myRunId);
         await this.sendCommand('/api/v1/action/move_to_pose', {
           name: 'ready',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
         stagesCompleted.ready = true;
 
         await this.sendCommand('/api/v1/action/move_to_pose', {
           name: 'above_pick',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
         await this.sendCommand('/api/v1/action/move_to_pose', {
           name: 'pick_cube',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
         await closeAndRequireHolding('pick_cube');
         stagesCompleted.cube_picked = true;
 
         await this.sendCommand('/api/v1/action/move_to_pose', {
           name: 'above_place',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
         await this.sendCommand('/api/v1/action/place', {
           pose: 'place_cube',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
         stagesCompleted.cube_placed = true;
         stagesCompleted.cube_sorted = true;
 
         await this.sendCommand('/api/v1/action/move_to_pose', {
           name: 'ready',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
       } else if (sceneOrProg.includes('screwdriver')) {
         // Screwdriver sequence
         await this.sendCommand('/api/v1/action/move_to_pose', {
           name: 'ready',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
         stagesCompleted.ready = true;
 
         await this.sendCommand('/api/v1/action/move_to_pose', {
           name: 'above_screw1',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
         await this.sendCommand('/api/v1/action/move_to_pose', {
           name: 'fasten_screw1',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
-        await this.setIo('spindle_rpm', 300, epGen, bundleGen);
-        await this.setIo('spindle_rpm', 0, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
+        await this.setIo('spindle_rpm', 300, epGen, bundleGen, myRunId);
+        await this.setIo('spindle_rpm', 0, epGen, bundleGen, myRunId);
         stagesCompleted.screw1_fastened = true;
 
         await this.sendCommand('/api/v1/action/move_to_pose', {
           name: 'above_screw1',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
         await this.sendCommand('/api/v1/action/move_to_pose', {
           name: 'above_screw2',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
         await this.sendCommand('/api/v1/action/move_to_pose', {
           name: 'fasten_screw2',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
-        await this.setIo('spindle_rpm', 300, epGen, bundleGen);
-        await this.setIo('spindle_rpm', 0, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
+        await this.setIo('spindle_rpm', 300, epGen, bundleGen, myRunId);
+        await this.setIo('spindle_rpm', 0, epGen, bundleGen, myRunId);
         stagesCompleted.screw2_fastened = true;
         stagesCompleted.fastened = true;
 
         await this.sendCommand('/api/v1/action/move_to_pose', {
           name: 'ready',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
       } else if (
         sceneOrProg.includes('policy') ||
         sceneOrProg.includes('level5') ||
@@ -3127,33 +3296,33 @@ export class ArmdLiveAdapter implements SimAdapter {
         throw err;
       } else {
         // PCB / Level 3 / Level 4 / Inspection / Default
-        await this.setIo('vacuum', false, epGen, bundleGen).catch((e) => {
+        await this.setIo('vacuum', false, epGen, bundleGen, myRunId).catch((e) => {
           if (e?.code === 'ENDPOINT_CHANGED' || e?.code === 'PLAN_STALE') throw e;
         });
-        await this.sendCommand('/api/v1/action/gripper', { command: 'open' }, epGen, bundleGen).catch((e) => {
+        await this.sendCommand('/api/v1/action/gripper', { command: 'open' }, epGen, bundleGen, myRunId).catch((e) => {
           if (e?.code === 'ENDPOINT_CHANGED' || e?.code === 'PLAN_STALE') throw e;
         });
         await this.sendCommand('/api/v1/action/move_to_pose', {
           name: 'scan',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
         stagesCompleted.scan = true;
 
         await this.sendCommand('/api/v1/action/move_to_pose', {
           name: 'infeed_approach',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
         await this.sendCommand('/api/v1/action/move_to_pose', {
           name: 'infeed_pick',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
-        await this.setIo('vacuum', true, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
+        await this.setIo('vacuum', true, epGen, bundleGen, myRunId);
         stagesCompleted.pcb_picked = true;
 
         await this.sendCommand('/api/v1/action/move_to_pose', {
           name: 'divider_clear',
           speed_scale: speedScale,
-        }, epGen, bundleGen);
+        }, epGen, bundleGen, myRunId);
 
         const isInspection =
           sceneOrProg.includes('inspection') ||
@@ -3164,18 +3333,18 @@ export class ArmdLiveAdapter implements SimAdapter {
           await this.sendCommand('/api/v1/action/move_to_pose', {
             name: 'fixture_approach',
             speed_scale: speedScale,
-          }, epGen, bundleGen);
+          }, epGen, bundleGen, myRunId);
           await this.sendCommand('/api/v1/action/place', {
             pose: 'fixture_place',
             speed_scale: speedScale,
-          }, epGen, bundleGen);
-          await this.setIo('vacuum', false, epGen, bundleGen);
+          }, epGen, bundleGen, myRunId);
+          await this.setIo('vacuum', false, epGen, bundleGen, myRunId);
 
           const dwellS = runCfg?.dwellS ?? 0.1;
           await new Promise((r) => setTimeout(r, Math.min(2000, Math.max(50, dwellS * 1000))));
           assertCycleContext();
 
-          const snap = await this.getSnapshot(epGen, bundleGen);
+          const snap = await this.getSnapshot(epGen, bundleGen, myRunId);
           assertCycleContext();
           if (snap?.io) {
             finalIo = { ...snap.io };
@@ -3191,19 +3360,19 @@ export class ArmdLiveAdapter implements SimAdapter {
           stagesCompleted.fixture_tested = true;
 
           // Regrasp PCB
-          await this.setIo('vacuum', true, epGen, bundleGen);
+          await this.setIo('vacuum', true, epGen, bundleGen, myRunId);
           await this.sendCommand('/api/v1/action/move_to_pose', {
             name: 'fixture_approach',
             speed_scale: speedScale,
-          }, epGen, bundleGen);
+          }, epGen, bundleGen, myRunId);
 
           if (!fixturePass) {
             if (runCfg?.ngSorting) {
               await this.sendCommand('/api/v1/action/place', {
                 pose: resolveCanonicalPoseName('ng_bin'),
                 speed_scale: speedScale,
-              }, epGen, bundleGen);
-              await this.setIo('vacuum', false, epGen, bundleGen);
+              }, epGen, bundleGen, myRunId);
+              await this.setIo('vacuum', false, epGen, bundleGen, myRunId);
               stagesCompleted.ng_bin = true;
             } else {
               const err: any = new Error(
@@ -3216,8 +3385,8 @@ export class ArmdLiveAdapter implements SimAdapter {
             await this.sendCommand('/api/v1/action/place', {
               pose: 'pass_bin',
               speed_scale: speedScale,
-            }, epGen, bundleGen);
-            await this.setIo('vacuum', false, epGen, bundleGen);
+            }, epGen, bundleGen, myRunId);
+            await this.setIo('vacuum', false, epGen, bundleGen, myRunId);
             stagesCompleted.pass_bin = true;
           }
         } else {
@@ -3225,17 +3394,17 @@ export class ArmdLiveAdapter implements SimAdapter {
           await this.sendCommand('/api/v1/action/move_to_pose', {
             name: 'fixture_approach',
             speed_scale: speedScale,
-          }, epGen, bundleGen);
+          }, epGen, bundleGen, myRunId);
           await this.sendCommand('/api/v1/action/place', {
             pose: 'fixture_place',
             speed_scale: speedScale,
-          }, epGen, bundleGen);
-          await this.setIo('vacuum', false, epGen, bundleGen);
+          }, epGen, bundleGen, myRunId);
+          await this.setIo('vacuum', false, epGen, bundleGen, myRunId);
           stagesCompleted.pcb_placed = true;
         }
       }
 
-      const finalSnap = await this.getSnapshot(epGen, bundleGen);
+      const finalSnap = await this.getSnapshot(epGen, bundleGen, myRunId);
       assertCycleContext();
       if (finalSnap && onProgress) {
         onProgress(finalSnap);
@@ -3322,32 +3491,27 @@ export class ArmdLiveAdapter implements SimAdapter {
     const capturedHeaders = this.withAuthHeaders();
     const base = targetBaseUrl.endsWith('/') ? targetBaseUrl : `${targetBaseUrl}/`;
     const estopUrl = this.toFetchUrl(new URL('api/v1/safety/e_stop', base).href);
-    const stopPromise = this.stop(epGen).catch(() => {});
-    const estopPromise = (async () => {
-      const res = await this.fetchNoCookies(
-        estopUrl,
-        capturedHeaders ? { method: 'POST', headers: capturedHeaders } : { method: 'POST' }
-      );
-      if (!res || !res.ok) {
-        let detail = res ? `HTTP ${res.status}` : 'Empty response';
-        let code = 'ESTOP_FAILED';
-        if (res && typeof (res as any).json === 'function') {
-          const data = await (res as any).json().catch(() => null);
-          if (data?.message || data?.error) detail = String(data.message || data.error);
-          if (data?.code) code = String(data.code);
-          else if (res.status === 401 || res.status === 403) code = 'OPERATOR_REQUIRED';
-        }
-        const err: any = new Error(`Emergency stop failed: ${detail}`);
-        err.code = code;
-        if (res && typeof res.status === 'number') {
-          err.status = res.status;
-        }
-        throw err;
+    // Fire-and-forget best-effort WS stop so a stalled /observation never blocks or hangs emergencyStop().
+    void this.stop(epGen).catch(() => {});
+    const res = await this.fetchNoCookies(
+      estopUrl,
+      capturedHeaders ? { method: 'POST', headers: capturedHeaders } : { method: 'POST' }
+    );
+    if (!res || !res.ok) {
+      let detail = res ? `HTTP ${res.status}` : 'Empty response';
+      let code = 'ESTOP_FAILED';
+      if (res && typeof (res as any).json === 'function') {
+        const data = await (res as any).json().catch(() => null);
+        if (data?.message || data?.error) detail = String(data.message || data.error);
+        if (data?.code) code = String(data.code);
+        else if (res.status === 401 || res.status === 403) code = 'OPERATOR_REQUIRED';
       }
-    })();
-    const [, estopResult] = await Promise.allSettled([stopPromise, estopPromise]);
-    if (estopResult.status === 'rejected') {
-      throw estopResult.reason;
+      const err: any = new Error(`Emergency stop failed: ${detail}`);
+      err.code = code;
+      if (res && typeof res.status === 'number') {
+        err.status = res.status;
+      }
+      throw err;
     }
   }
 
@@ -4201,20 +4365,28 @@ export class ArmdLiveAdapter implements SimAdapter {
     setRevision: (rev: number | null) => void;
     expectedEndpointGen?: number;
     expectedBundleGen?: number;
+    expectedRunOwnerId?: number;
   }): Promise<any> {
     const gen = opts.expectedEndpointGen ?? this.endpointGeneration;
     const bGen = opts.expectedBundleGen;
+    const rId = opts.expectedRunOwnerId;
     if (opts.expectedEndpointGen !== undefined) {
       this.assertEndpointGeneration(opts.expectedEndpointGen, `${opts.label.toLowerCase()} write`);
     }
     if (bGen !== undefined) {
       this.assertBundleGeneration(bGen, `${opts.label.toLowerCase()} write`);
     }
+    if (rId !== undefined) {
+      this.assertRunOwner(rId, `${opts.label.toLowerCase()} write`);
+    }
     if (opts.getRevision() === null) {
       const preRes = await this.fetchJsonSafe(opts.getPath);
       this.assertEndpointGeneration(gen, `${opts.label.toLowerCase()} revision read`);
       if (bGen !== undefined) {
         this.assertBundleGeneration(bGen, `${opts.label.toLowerCase()} revision read`);
+      }
+      if (rId !== undefined) {
+        this.assertRunOwner(rId, `${opts.label.toLowerCase()} revision read`);
       }
       if (!preRes.ok) {
         const err: any = new Error(
@@ -4246,13 +4418,19 @@ export class ArmdLiveAdapter implements SimAdapter {
     if (bGen !== undefined) {
       this.assertBundleGeneration(bGen, `${opts.label.toLowerCase()} lease acquisition`);
     }
+    if (rId !== undefined) {
+      this.assertRunOwner(rId, `${opts.label.toLowerCase()} lease acquisition`);
+    }
     const payload = { ...opts.body, expected_revision: expected };
 
     try {
-      const ack = await this.sendCommand(opts.wsPath, payload, gen, bGen);
+      const ack = await this.sendCommand(opts.wsPath, payload, gen, bGen, rId);
       this.assertEndpointGeneration(gen, `${opts.label.toLowerCase()} write`);
       if (bGen !== undefined) {
         this.assertBundleGeneration(bGen, `${opts.label.toLowerCase()} write`);
+      }
+      if (rId !== undefined) {
+        this.assertRunOwner(rId, `${opts.label.toLowerCase()} write`);
       }
       const nextRev = this.parseRevision(ack?.revision);
       opts.setRevision(nextRev);
@@ -4266,6 +4444,9 @@ export class ArmdLiveAdapter implements SimAdapter {
         if (err?.code === 'PLAN_STALE') throw err;
         this.assertBundleGeneration(bGen, `${opts.label.toLowerCase()} write`);
       }
+      if (rId !== undefined && rId !== this.activeRunOwnerId) {
+        this.assertRunOwner(rId, `${opts.label.toLowerCase()} write`);
+      }
       if (err?.code === 'POLICY_REVISION_MISMATCH') {
         let currentRev = this.parseRevision(err?.current_revision);
         if (currentRev === null) {
@@ -4274,11 +4455,17 @@ export class ArmdLiveAdapter implements SimAdapter {
           if (bGen !== undefined) {
             this.assertBundleGeneration(bGen, `${opts.label.toLowerCase()} conflict refresh`);
           }
+          if (rId !== undefined) {
+            this.assertRunOwner(rId, `${opts.label.toLowerCase()} conflict refresh`);
+          }
           currentRev = latestRes.ok ? this.parseRevision(latestRes.data?.revision) : null;
         }
         this.assertEndpointGeneration(gen, `${opts.label.toLowerCase()} conflict refresh`);
         if (bGen !== undefined) {
           this.assertBundleGeneration(bGen, `${opts.label.toLowerCase()} conflict refresh`);
+        }
+        if (rId !== undefined) {
+          this.assertRunOwner(rId, `${opts.label.toLowerCase()} conflict refresh`);
         }
         opts.setRevision(currentRev);
         const revText = currentRev !== null ? ` (current_revision=${currentRev})` : '';
@@ -4405,7 +4592,6 @@ export class ArmdLiveAdapter implements SimAdapter {
     const epGen = this.endpointGeneration;
     const bundleGen = this.bundleGeneration;
     const myRunId = ++this.nextRunOwnerId;
-    this.activeRunOwnerId = myRunId;
     const runBundle = this.cloneBundleSnapshot(this.currentBundle);
     const preflight = await this.runLiveExecutionPreflight({
       expectedToolId: opts?.expectedToolId ?? this.currentConfig?.toolId ?? runBundle?.tool_id,
@@ -4418,9 +4604,9 @@ export class ArmdLiveAdapter implements SimAdapter {
       bundleGen,
     });
     this.assertEndpointGeneration(epGen, 'moveToPose preflight');
-    if (bundleGen !== this.bundleGeneration || this.activeRunOwnerId !== myRunId) {
+    if (bundleGen !== this.bundleGeneration || myRunId < this.activeRunOwnerId) {
       const err: any = new Error(
-        this.activeRunOwnerId !== myRunId
+        myRunId < this.activeRunOwnerId
           ? 'moveToPose superseded by newer execution.'
           : 'Loaded bundle changed during moveToPose preflight.'
       );
@@ -4432,6 +4618,7 @@ export class ArmdLiveAdapter implements SimAdapter {
       err.code = preflight.failure.code || 'PLAN_STALE';
       throw err;
     }
+    this.activeRunOwnerId = myRunId;
     const safeSpeed = Math.min(0.3, Math.max(0.1, Number.isFinite(speedScale) ? speedScale : 0.25));
     const hadLeaseBefore = this.generation > 0 && !this.leaseBusy;
     await this.requireLease(false, epGen);
@@ -4450,7 +4637,7 @@ export class ArmdLiveAdapter implements SimAdapter {
       err.code = 'PLAN_STALE';
       throw err;
     }
-    await this.sendCommand('/api/v1/torque', { enable: true }, epGen, bundleGen);
+    await this.sendCommand('/api/v1/torque', { enable: true }, epGen, bundleGen, myRunId);
     this.assertEndpointGeneration(epGen, 'moveToPose torque');
     if (bundleGen !== this.bundleGeneration || this.activeRunOwnerId !== myRunId) {
       const err: any = new Error(
@@ -4468,20 +4655,25 @@ export class ArmdLiveAdapter implements SimAdapter {
         speed_scale: safeSpeed,
       },
       epGen,
-      bundleGen
+      bundleGen,
+      myRunId
     );
   }
 
   public async setKeepout(
     boxes: Array<{ name: string; min_m: [number, number, number]; max_m: [number, number, number] }>,
     expectedEndpointGen?: number,
-    expectedBundleGen?: number
+    expectedBundleGen?: number,
+    expectedRunOwnerId?: number
   ): Promise<any> {
     if (expectedEndpointGen !== undefined) {
       this.assertEndpointGeneration(expectedEndpointGen, 'setKeepout');
     }
     if (expectedBundleGen !== undefined) {
       this.assertBundleGeneration(expectedBundleGen, 'setKeepout');
+    }
+    if (expectedRunOwnerId !== undefined) {
+      this.assertRunOwner(expectedRunOwnerId, 'setKeepout');
     }
     if (boxes.length > 16) {
       const err: any = new Error('Keepout box count cannot exceed 16.');
@@ -4505,6 +4697,7 @@ export class ArmdLiveAdapter implements SimAdapter {
       },
       expectedEndpointGen,
       expectedBundleGen,
+      expectedRunOwnerId,
     });
   }
 
@@ -4525,11 +4718,15 @@ export class ArmdLiveAdapter implements SimAdapter {
     signal?: AbortSignal;
     endpointGen?: number;
     bundleGen?: number;
+    runOwnerId?: number;
   }): Promise<ArmdDetectionResult> {
     if (opts?.endpointGen !== undefined && opts.endpointGen !== this.endpointGeneration) {
       return { ok: false, detections: [], allLabels: [], error: 'ENDPOINT_CHANGED' };
     }
     if (opts?.bundleGen !== undefined && opts.bundleGen !== this.bundleGeneration) {
+      return { ok: false, detections: [], allLabels: [], error: 'PLAN_STALE' };
+    }
+    if (opts?.runOwnerId !== undefined && opts.runOwnerId !== this.activeRunOwnerId) {
       return { ok: false, detections: [], allLabels: [], error: 'PLAN_STALE' };
     }
     if (opts?.signal?.aborted) {
@@ -4554,6 +4751,9 @@ export class ArmdLiveAdapter implements SimAdapter {
       if (opts?.bundleGen !== undefined && opts.bundleGen !== this.bundleGeneration) {
         return { ok: false, detections: [], allLabels: [], error: 'PLAN_STALE' };
       }
+      if (opts?.runOwnerId !== undefined && opts.runOwnerId !== this.activeRunOwnerId) {
+        return { ok: false, detections: [], allLabels: [], error: 'PLAN_STALE' };
+      }
       if (res.status === 404) {
         if (opts?.signal?.aborted) {
           return { ok: false, detections: [], allLabels: [], error: 'CANCELLED' };
@@ -4574,6 +4774,9 @@ export class ArmdLiveAdapter implements SimAdapter {
         if (opts?.bundleGen !== undefined && opts.bundleGen !== this.bundleGeneration) {
           return { ok: false, detections: [], allLabels: [], error: 'PLAN_STALE' };
         }
+        if (opts?.runOwnerId !== undefined && opts.runOwnerId !== this.activeRunOwnerId) {
+          return { ok: false, detections: [], allLabels: [], error: 'PLAN_STALE' };
+        }
       }
       if (!res.ok) {
         return {
@@ -4588,6 +4791,9 @@ export class ArmdLiveAdapter implements SimAdapter {
         return { ok: false, detections: [], allLabels: [], error: 'ENDPOINT_CHANGED' };
       }
       if (opts?.bundleGen !== undefined && opts.bundleGen !== this.bundleGeneration) {
+        return { ok: false, detections: [], allLabels: [], error: 'PLAN_STALE' };
+      }
+      if (opts?.runOwnerId !== undefined && opts.runOwnerId !== this.activeRunOwnerId) {
         return { ok: false, detections: [], allLabels: [], error: 'PLAN_STALE' };
       }
     } catch (err: any) {
@@ -4663,8 +4869,6 @@ export class ArmdLiveAdapter implements SimAdapter {
     const startTime = Date.now();
     const epGen = this.endpointGeneration;
     const bundleGen = this.bundleGeneration;
-    const myRunId = ++this.nextRunOwnerId;
-    this.activeRunOwnerId = myRunId;
     const runBundle = this.cloneBundleSnapshot(this.currentBundle);
     // Snapshot blocks, config, explicit keepouts, and opts refs at entry so caller/callback mutations mid-flight cannot alter behavior.
     const entryTargetLabel = opts?.targetLabel ?? null;
@@ -4735,6 +4939,7 @@ export class ArmdLiveAdapter implements SimAdapter {
         finalIo: {},
       };
     }
+    const myRunId = ++this.nextRunOwnerId;
 
     const preflight = await this.runLiveExecutionPreflight({
       expectedToolId: runCfg.toolId,
@@ -4749,12 +4954,12 @@ export class ArmdLiveAdapter implements SimAdapter {
     if (epGen !== this.endpointGeneration) {
       return this.endpointChangedRunResult('preflight verification');
     }
-    if (bundleGen !== this.bundleGeneration || this.activeRunOwnerId !== myRunId) {
+    if (bundleGen !== this.bundleGeneration || myRunId < this.activeRunOwnerId) {
       return {
         success: false,
         code: 'PLAN_STALE',
         message:
-          this.activeRunOwnerId !== myRunId
+          myRunId < this.activeRunOwnerId
             ? 'Run superseded by newer execution during preflight verification.'
             : 'Loaded bundle changed during preflight verification.',
         cycleTimeS: 0,
@@ -4766,6 +4971,7 @@ export class ArmdLiveAdapter implements SimAdapter {
       };
     }
     if (!preflight.ok) return preflight.failure;
+    this.activeRunOwnerId = myRunId;
 
     try {
       await this.requireLease(false, epGen);
@@ -4869,7 +5075,7 @@ export class ArmdLiveAdapter implements SimAdapter {
                 }));
           if (boxesToSync.length > 0) {
             checkAbort();
-            await this.setKeepout(boxesToSync, epGen, bundleGen);
+            await this.setKeepout(boxesToSync, epGen, bundleGen, myRunId);
           }
         } catch (syncErr: any) {
           if (
@@ -4883,16 +5089,16 @@ export class ArmdLiveAdapter implements SimAdapter {
         }
       }
       checkAbort();
-      await this.sendCommand('/api/v1/torque', { enable: true }, epGen, bundleGen);
+      await this.sendCommand('/api/v1/torque', { enable: true }, epGen, bundleGen, myRunId);
       checkAbort();
       stagesCompleted.torque_enabled = true;
 
       checkAbort();
-      await this.sendCommand('/api/v1/motion/home', {}, epGen, bundleGen);
+      await this.sendCommand('/api/v1/motion/home', {}, epGen, bundleGen, myRunId);
       checkAbort();
       stagesCompleted.home = true;
 
-      const snap0 = await this.getSnapshot(epGen, bundleGen);
+      const snap0 = await this.getSnapshot(epGen, bundleGen, myRunId);
       checkAbort();
       if (snap0) {
         if (snap0.io?.board_ng === true || snap0.io?.fixture_test_pass === false) {
@@ -4942,7 +5148,7 @@ export class ArmdLiveAdapter implements SimAdapter {
                 name: resolveCanonicalPoseName('scan'),
                 speed_scale: speedScale,
                 tag: `${stepTag} (scan)`,
-              }, epGen, bundleGen);
+              }, epGen, bundleGen, myRunId);
               stagesCompleted.scan = true;
               checkAbort();
               const detRes = await this.triggerDetection({
@@ -4952,6 +5158,7 @@ export class ArmdLiveAdapter implements SimAdapter {
                 signal: entrySignal,
                 endpointGen: epGen,
                 bundleGen,
+                runOwnerId: myRunId,
               });
               checkAbort();
               if (!detRes.ok || detRes.detections.length === 0) {
@@ -5030,7 +5237,7 @@ export class ArmdLiveAdapter implements SimAdapter {
               };
               if (detectedHit.frame_id !== undefined) graspBody.frame_id = detectedHit.frame_id;
               if (detectedHit.ts_ms !== undefined) graspBody.ts_ms = detectedHit.ts_ms;
-              const graspRes = await this.sendCommand('/api/v1/action/grasp', graspBody, epGen, bundleGen);
+              const graspRes = await this.sendCommand('/api/v1/action/grasp', graspBody, epGen, bundleGen, myRunId);
               checkAbort();
               if (graspRes?.action?.holding === false || graspRes?.holding === false) {
                 if (hasNotHoldingBranch) {
@@ -5046,19 +5253,19 @@ export class ArmdLiveAdapter implements SimAdapter {
               stagesCompleted.picked = true;
             } else {
               checkAbort();
-              await this.sendCommand('/api/v1/action/gripper', { command: 'open', tag: `${stepTag} (open)` }, epGen, bundleGen);
+              await this.sendCommand('/api/v1/action/gripper', { command: 'open', tag: `${stepTag} (open)` }, epGen, bundleGen, myRunId);
               checkAbort();
               await this.sendCommand('/api/v1/action/move_to_pose', {
                 name: resolveCanonicalPoseName('pick_target'),
                 speed_scale: speedScale,
                 tag: `${stepTag} (pick_target)`,
-              }, epGen, bundleGen);
+              }, epGen, bundleGen, myRunId);
               checkAbort();
               const closeRes = await this.sendCommand('/api/v1/action/gripper', {
                 command: 'close',
                 grasp: true,
                 tag: `${stepTag} (close)`,
-              }, epGen, bundleGen);
+              }, epGen, bundleGen, myRunId);
               checkAbort();
               if (closeRes?.action?.holding === false || closeRes?.holding === false) {
                 if (hasNotHoldingBranch) {
@@ -5110,7 +5317,7 @@ export class ArmdLiveAdapter implements SimAdapter {
               retreat: true,
               speed_scale: speedScale,
               tag: `${stepTag} (${poseName})`,
-            }, epGen, bundleGen);
+            }, epGen, bundleGen, myRunId);
             checkAbort();
             isHolding = false;
             alreadyPlaced = true;
@@ -5129,7 +5336,7 @@ export class ArmdLiveAdapter implements SimAdapter {
               name: poseName,
               speed_scale: blkSpeed,
               tag: `${stepTag} (${poseName})`,
-            }, epGen, bundleGen);
+            }, epGen, bundleGen, myRunId);
             checkAbort();
             stagesCompleted[`move_pose_${poseName}`] = true;
             break;
@@ -5160,7 +5367,7 @@ export class ArmdLiveAdapter implements SimAdapter {
                 retreat: true,
                 speed_scale: blkSpeed,
                 tag: `${stepTag} (${takeNg ? 'NG' : 'OK'} -> ${targetPose})`,
-              }, epGen, bundleGen);
+              }, epGen, bundleGen, myRunId);
               checkAbort();
               isHolding = false;
               alreadyPlaced = true;
@@ -5169,7 +5376,7 @@ export class ArmdLiveAdapter implements SimAdapter {
                 name: targetPose,
                 speed_scale: blkSpeed,
                 tag: `${stepTag} (${takeNg ? 'NG' : 'OK'} -> ${targetPose})`,
-              }, epGen, bundleGen);
+              }, epGen, bundleGen, myRunId);
               checkAbort();
             }
             stagesCompleted[takeNg ? 'branch_ng_taken' : 'branch_ok_taken'] = true;
@@ -5184,7 +5391,7 @@ export class ArmdLiveAdapter implements SimAdapter {
           }
         }
 
-        const stepSnap = await this.getSnapshot(epGen, bundleGen);
+        const stepSnap = await this.getSnapshot(epGen, bundleGen, myRunId);
         checkAbort();
         if (stepSnap) {
           if (stepSnap.io?.board_ng === true || stepSnap.io?.fixture_test_pass === false) {
@@ -5198,11 +5405,11 @@ export class ArmdLiveAdapter implements SimAdapter {
       }
 
       checkAbort();
-      await this.sendCommand('/api/v1/motion/home', {}, epGen, bundleGen);
+      await this.sendCommand('/api/v1/motion/home', {}, epGen, bundleGen, myRunId);
       checkAbort();
       stagesCompleted.returned_home = true;
 
-      const finalSnap = await this.getSnapshot(epGen, bundleGen);
+      const finalSnap = await this.getSnapshot(epGen, bundleGen, myRunId);
       checkAbort();
       if (finalSnap && opts?.onProgress) {
         opts.onProgress(finalSnap);
@@ -5261,7 +5468,8 @@ export class ArmdLiveAdapter implements SimAdapter {
 
   public async getSnapshot(
     expectedEndpointGen?: number,
-    expectedBundleGen?: number
+    expectedBundleGen?: number,
+    expectedRunOwnerId?: number
   ): Promise<SimSnapshot | null> {
     const gen = expectedEndpointGen ?? this.endpointGeneration;
     const entryBundleGen = expectedBundleGen ?? this.bundleGeneration;
@@ -5271,6 +5479,9 @@ export class ArmdLiveAdapter implements SimAdapter {
     }
     if (expectedBundleGen !== undefined) {
       this.assertBundleGeneration(expectedBundleGen, 'getSnapshot');
+    }
+    if (expectedRunOwnerId !== undefined) {
+      this.assertRunOwner(expectedRunOwnerId, 'getSnapshot');
     }
     // 1. Try sandbox state
     try {
@@ -5287,6 +5498,9 @@ export class ArmdLiveAdapter implements SimAdapter {
       } else if (entryBundleGen !== this.bundleGeneration) {
         return null;
       }
+      if (expectedRunOwnerId !== undefined) {
+        this.assertRunOwner(expectedRunOwnerId, 'getSnapshot');
+      }
       if (res.ok) {
         const data = await res.json();
         if (expectedEndpointGen !== undefined) {
@@ -5299,6 +5513,9 @@ export class ArmdLiveAdapter implements SimAdapter {
         } else if (entryBundleGen !== this.bundleGeneration) {
           return null;
         }
+        if (expectedRunOwnerId !== undefined) {
+          this.assertRunOwner(expectedRunOwnerId, 'getSnapshot');
+        }
         this.latestSnapshot = {
           seq: data.seq || 0,
           simTimeS: data.sim_time_s || 0,
@@ -5310,6 +5527,7 @@ export class ArmdLiveAdapter implements SimAdapter {
           leaseHolder: this.leaseHolder,
           leaseBusy: this.leaseBusy,
         };
+        this.latestSnapshotBundleGen = this.bundleGeneration;
         return this.latestSnapshot;
       }
     } catch (err: any) {
@@ -5331,6 +5549,9 @@ export class ArmdLiveAdapter implements SimAdapter {
       } else if (entryBundleGen !== this.bundleGeneration) {
         return null;
       }
+      if (expectedRunOwnerId !== undefined) {
+        this.assertRunOwner(expectedRunOwnerId, 'getSnapshot');
+      }
       if (obsRes.ok) {
         const data = await obsRes.json();
         if (expectedEndpointGen !== undefined) {
@@ -5342,6 +5563,9 @@ export class ArmdLiveAdapter implements SimAdapter {
           this.assertBundleGeneration(expectedBundleGen, 'getSnapshot');
         } else if (entryBundleGen !== this.bundleGeneration) {
           return null;
+        }
+        if (expectedRunOwnerId !== undefined) {
+          this.assertRunOwner(expectedRunOwnerId, 'getSnapshot');
         }
         if (typeof data.epoch_id === 'number' && Number.isFinite(data.epoch_id)) {
           this.epochId = data.epoch_id;
@@ -5373,6 +5597,7 @@ export class ArmdLiveAdapter implements SimAdapter {
           leaseHolder: data.lease_owner ?? data.lease_holder ?? this.leaseHolder,
           leaseBusy: data.lease_busy ?? this.leaseBusy,
         };
+        this.latestSnapshotBundleGen = this.bundleGeneration;
         return this.latestSnapshot;
       }
     } catch (err: any) {
@@ -5389,7 +5614,10 @@ export class ArmdLiveAdapter implements SimAdapter {
     } else if (entryBundleGen !== this.bundleGeneration) {
       return null;
     }
-    return this.latestSnapshot;
+    if (expectedRunOwnerId !== undefined) {
+      this.assertRunOwner(expectedRunOwnerId, 'getSnapshot');
+    }
+    return this.latestSnapshotBundleGen === this.bundleGeneration ? this.latestSnapshot : null;
   }
 
   public async getGeomMetas(): Promise<GeomMeta[]> {

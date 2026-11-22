@@ -846,6 +846,31 @@ export class ArmdCoreWasm {
   }
 
   public planCartesianSync(req: ArmdPlanCartesianRequest): ArmdPlanCartesianResponse {
+    if (!req || typeof req !== 'object' || Array.isArray(req)) {
+      return {
+        ok: false,
+        code: 'INVALID_COMMAND',
+        message: 'plan_cartesian request must be an object',
+      };
+    }
+    if (
+      !Array.isArray(req.q0_motor) ||
+      req.q0_motor.length < 6 ||
+      !req.q0_motor.slice(0, 6).every((v) => typeof v === 'number' && Number.isFinite(v))
+    ) {
+      return {
+        ok: false,
+        code: 'INVALID_COMMAND',
+        message: 'q0_motor must be an array of at least 6 finite numbers',
+      };
+    }
+    if (!req.goal || typeof req.goal !== 'object' || Array.isArray(req.goal)) {
+      return {
+        ok: false,
+        code: 'INVALID_COMMAND',
+        message: 'goal must be an object',
+      };
+    }
     this.allowRawPlanCartesian = true;
     let planRes: ArmdPlanCartesianResponse;
     try {

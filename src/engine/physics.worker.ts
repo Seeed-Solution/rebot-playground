@@ -2059,8 +2059,11 @@ export class PhysicsEngineWorker {
         throw new Error(`Keep-out box [${idx}] must be an object.`);
       }
       const name = typeof b.name === 'string' ? b.name : '';
-      if (!name || name.length > 64) {
-        throw new Error(`Keep-out box [${idx}] name must be 1..64 characters.`);
+      const nameUtf8Len = new TextEncoder().encode(name).length;
+      if (!name || nameUtf8Len < 1 || nameUtf8Len > 64) {
+        throw new Error(
+          `Keep-out box [${idx}] name must be 1..64 UTF-8 bytes (got ${nameUtf8Len}).`
+        );
       }
       if (b.min !== undefined) assertVec3(b.min, name, 'min');
       if (b.min_m !== undefined) assertVec3(b.min_m, name, 'min_m');
@@ -9466,15 +9469,27 @@ export class PhysicsEngineWorker {
           `Conflicting top-level tool_manifest.id '${topId}' for active tool '${cleanBundleToolId}'`
         );
       }
-      const stripDigest = (m: Record<string, any>) => {
-        const out: Record<string, any> = {};
-        for (const k of Object.keys(m).sort()) {
-          if (k === 'config_digest') continue;
-          out[k] = m[k];
+      const canonicalizeWithoutDigest = (val: unknown, isRoot = false): unknown => {
+        if (Array.isArray(val)) {
+          return val.map((item) => canonicalizeWithoutDigest(item, false));
         }
-        return out;
+        if (val && typeof val === 'object') {
+          const rec = val as Record<string, unknown>;
+          const out: Record<string, unknown> = {};
+          for (const k of Object.keys(rec).sort()) {
+            if (isRoot && k === 'config_digest') continue;
+            if (rec[k] !== undefined) {
+              out[k] = canonicalizeWithoutDigest(rec[k], false);
+            }
+          }
+          return out;
+        }
+        return val;
       };
-      if (JSON.stringify(stripDigest(packTm)) !== JSON.stringify(stripDigest(topTm))) {
+      if (
+        JSON.stringify(canonicalizeWithoutDigest(packTm, true)) !==
+        JSON.stringify(canonicalizeWithoutDigest(topTm, true))
+      ) {
         throw new Error(
           `Conflicting tool_manifest between bundle.tool_manifest and tool_packs['${cleanBundleToolId}'].tool_manifest`
         );

@@ -1213,6 +1213,67 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
         expect(banner!.textContent).not.toContain('Emergency stop triggered by operator');
         errWiz.close();
       }
+
+      // R6 M6: Aborted run finishing with CANCELLED after E-stop failure MUST NOT overwrite E-stop failure banner
+      let releaseAbortedCycle: (() => void) | null = null;
+      const raceAdapter = {
+        ...fakeAdapter,
+        runSandboxBlocksLive: async (_blocks: any, _cfg: any, runOpts: any) => {
+          await new Promise<void>((res) => {
+            releaseAbortedCycle = res;
+          });
+          expect(runOpts?.signal?.aborted).toBe(true);
+          return {
+            success: false,
+            code: 'CANCELLED',
+            message: 'Execution aborted by user.',
+            cycleTimeS: 0.1,
+            simTimeS: 0.1,
+            stagesCompleted: {},
+            collisionOccurred: false,
+            torqueHoldOccurred: false,
+            finalIo: {},
+          };
+        },
+        emergencyStop: async () => {
+          throw Object.assign(new Error('Emergency stop failed: HTTP 500'), { code: 'ESTOP_FAILED' });
+        },
+      } as unknown as ArmdLiveAdapter;
+      const raceWiz = openRealArmWizardModal({
+        templateId: 'template_coffee',
+        config: { ...tpl.initialConfig, toolId: 'default', keepoutActive: true },
+        scene: { dividerHeightMm: 50, aoiColumnEnabled: false, shuttleMode: 'off', jitterMm: 0, ngRatePct: 0 },
+        blocks: [{ id: 'd1', kind: 'detect', vision: 'yolo', targetLabel: 'cup' }],
+        baseKeepoutBoxes: baseBoxes,
+        sandboxPassed: true,
+        createAdapter: () => raceAdapter,
+        onExportZip: () => {},
+      });
+      const raceModal = body.querySelector('[data-testid="real-arm-wizard-modal"]')!;
+      raceModal.querySelector('[data-testid="wizard-step-1"]')!.click();
+      raceModal.querySelector('[data-testid="wizard-probe-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      raceModal.querySelector('[data-testid="wizard-step-2"]')!.click();
+      raceModal.querySelector('[data-testid="wizard-sync-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      raceModal.querySelector('[data-testid="wizard-step-3"]')!.click();
+      raceModal.querySelector('[data-testid="wizard-pose-save-scan"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      raceModal.querySelector('[data-testid="wizard-step-4"]')!.click();
+      const raceAck = raceModal.querySelector('[data-testid="wizard-safety-ack"]')!;
+      raceAck.checked = true;
+      raceAck.dispatchEvent({ type: 'change' });
+      raceModal.querySelector('[data-testid="wizard-run-first-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      raceModal.querySelector('[data-testid="wizard-estop-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      releaseAbortedCycle?.();
+      await new Promise((r) => setTimeout(r, 15));
+      const raceBanner = raceModal.querySelector('[data-testid="wizard-action-error"]');
+      expect(raceBanner).not.toBeNull();
+      expect(raceBanner!.textContent).toContain('ESTOP_FAILED');
+      expect(raceBanner!.textContent).not.toContain('CANCELLED');
+      raceWiz.close();
     });
   });
 
