@@ -9,10 +9,14 @@ import {
   checkVec3,
   computeToolConfigDigest,
   computeToolConfigDigestSync,
+  countEffectiveCheckPointsEndM,
   resolveEffectiveToolTcpOffset,
   toMicroInt,
   validateArmdOverlay,
+  validateManifestCollectionTypes,
   validateReservedDefaultTool,
+  validateToolAttachBody,
+  validateToolKind,
 } from '../src/adapters/toolDigest.ts';
 import type { BundleFile, ToolManifest } from '../src/adapters/types.ts';
 import { ArmdCoreWasm } from '../src/engine/armdCore.ts';
@@ -1191,11 +1195,16 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
     (worker as any).currentBundle = finrayBundle;
     (worker as any).activeToolId = 'soft_finray_gripper';
 
+    const expectedFinrayPermanent = [
+      ...(finrayManifest.armd!.extra_check_points_end_m!),
+      finrayManifest.armd!.physical_contact_end_m!,
+    ];
+
     // 1. Permanent points only (empty transient payload)
     (worker as any).syncToolEnvelope(finrayManifest, []);
     expect(envelopeCalls).toHaveLength(1);
     expect(envelopeCalls[0].tcpOffset).toEqual([0.0288, 0, 0]);
-    expect(envelopeCalls[0].permanentPoints).toEqual(finrayManifest.armd!.extra_check_points_end_m);
+    expect(envelopeCalls[0].permanentPoints).toEqual(expectedFinrayPermanent);
     expect(envelopeCalls[0].transientPoints).toEqual([]);
 
     // 2. Payload engage sends permanent and transient payload points separately
@@ -1205,7 +1214,7 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
     ];
     (worker as any).syncToolEnvelope(finrayManifest, payloadCorners);
     expect(envelopeCalls).toHaveLength(2);
-    expect(envelopeCalls[1].permanentPoints).toEqual(finrayManifest.armd!.extra_check_points_end_m);
+    expect(envelopeCalls[1].permanentPoints).toEqual(expectedFinrayPermanent);
     expect(envelopeCalls[1].transientPoints).toEqual(payloadCorners);
 
     // 3. Payload release restores permanent tool points with empty transient payload
@@ -1215,7 +1224,7 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
     (worker as any).io = { vacuum_engaged: true };
     (worker as any).releaseSuction();
     expect(envelopeCalls).toHaveLength(3);
-    expect(envelopeCalls[2].permanentPoints).toEqual(finrayManifest.armd!.extra_check_points_end_m);
+    expect(envelopeCalls[2].permanentPoints).toEqual(expectedFinrayPermanent);
     expect(envelopeCalls[2].transientPoints).toEqual([]);
     expect((worker as any).data.eq_active[0]).toBe(0);
     expect((worker as any).attachedObject).toBeNull();
@@ -3225,12 +3234,14 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
       },
     };
     await expect(realWorker.loadBundle(badAabbBundle, 42)).rejects.toThrow(/0\.50 m|AABB/);
-    // Actually sample previously accepted path AND step the retained MuJoCo model (m-06)
+    // Actually sample previously accepted path AND step the retained MuJoCo model (m-06 / R3 m1)
     expect(realCore.samplePathSync(acceptedPathId, 0.01).ok).toBe(true);
     const snapBeforeStep = (realWorker as any).getSnapshot();
     (realWorker as any).stepSimulation(snapBeforeStep.positions, 0.02);
     const snapAfterAabbFail = (realWorker as any).getSnapshot();
     expect(Array.isArray(snapAfterAabbFail.positions)).toBe(true);
+    expect(snapAfterAabbFail.simTimeS).toBeGreaterThan(snapBeforeStep.simTimeS);
+    expect((realWorker as any).data.time).toBeGreaterThan(0);
 
     // M-01: template recomposition failure inside loadBundle happens BEFORE initProfileSync/disposeSceneHandles
     // so prior accepted path AND MuJoCo model/data remain usable
@@ -3254,16 +3265,18 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
       (realWorker as any).currentConfig = null;
     }
     expect(realCore.samplePathSync(acceptedPathId, 0.01).ok).toBe(true);
-    (realWorker as any).stepSimulation((realWorker as any).getSnapshot().positions, 0.02);
-    expect(Array.isArray((realWorker as any).getSnapshot().positions)).toBe(true);
+    const snapBeforeTpl = (realWorker as any).getSnapshot();
+    (realWorker as any).stepSimulation(snapBeforeTpl.positions, 0.02);
+    expect((realWorker as any).getSnapshot().simTimeS).toBeGreaterThan(snapBeforeTpl.simTimeS);
 
     // M-02: unknown robot profile (e.g. 'b601rs' on pinned WASM) aborts loadBundle without silently keeping old profile
     await expect(
       realWorker.loadBundle({ ...coffeeBundle, robot: 'b601rs' as any }, 42)
     ).rejects.toThrow(/unknown robot profile/i);
     expect(realCore.samplePathSync(acceptedPathId, 0.01).ok).toBe(true);
-    (realWorker as any).stepSimulation((realWorker as any).getSnapshot().positions, 0.02);
-    expect(Array.isArray((realWorker as any).getSnapshot().positions)).toBe(true);
+    const snapBeforeRs = (realWorker as any).getSnapshot();
+    (realWorker as any).stepSimulation(snapBeforeRs.positions, 0.02);
+    expect((realWorker as any).getSnapshot().simTimeS).toBeGreaterThan(snapBeforeRs.simTimeS);
 
     // M-03: hotSwapTool updates readOnly inputChannels for setIo
     await realWorker.hotSwapTool('suction');
@@ -3645,6 +3658,613 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
       } finally {
         fs.rmSync(tmpRoot, { recursive: true, force: true });
       }
+    }
+  });
+
+  it('enforces Codex R3 B1-B2, M1-M10, and m1-m5 across ArmdLiveAdapter, PhysicsEngineWorker, toolDigest, Controls, and armdCore', async () => {
+    const finrayManifest = SOFT_FINRAY_TOOL_FIXTURE;
+    const coffeeBundle = readBundle('level1_coffee');
+    const pcbBundle = readBundle('level3_pcb');
+    const bundleWithFinray: BundleFile = {
+      ...coffeeBundle,
+      tool_id: 'soft_finray_gripper',
+      tool_manifest: finrayManifest,
+      tool_packs: {
+        ...(coffeeBundle.tool_packs ?? {}),
+        soft_finray_gripper: {
+          config_digest: FINRAY_EXPECTED_DIGEST,
+          tool_manifest: finrayManifest,
+          tool_xml:
+            coffeeBundle.tool_packs?.soft_finray_gripper?.tool_xml ?? '<mujoco><worldbody/></mujoco>',
+        },
+      },
+    };
+
+    // --- 1. M4, M6, m4, m5 in toolDigest.ts ---
+    // M4: non-array collection fields rejected by validateReservedDefaultTool, validateManifestCollectionTypes, and canonicalToolConfigJson
+    for (const badCol of [
+      { finger_geoms: 'jaw' },
+      { replace_bodies: 'hand' },
+      { replace_geoms: 123 },
+      { replace_equalities: {} },
+      { replace_actuators: null },
+      { io: 'vacuum' },
+      { assets: { path: 'a.stl' } },
+      { finger_geoms: [123] },
+    ] as any[]) {
+      expect(() => validateManifestCollectionTypes(badCol)).toThrow(/array|string/);
+      expect(() =>
+        validateReservedDefaultTool({ manifest: { id: 'default', kind: 'gripper', ...badCol } })
+      ).toThrow();
+      expect(() =>
+        canonicalToolConfigJson(
+          { id: 'bad_col', kind: 'gripper', tcp_offset: [0.01, 0, 0], ...badCol },
+          'b601dm'
+        )
+      ).toThrow();
+    }
+
+    // M6 & m5: physical_contact_end_m included in 32-point budget + Math.fround f32 dedup precision
+    const pts23 = Array.from({ length: 23 }, (_, i) => [0.02 + i * 0.002, 0.01, 0.01]);
+    expect(() =>
+      canonicalToolConfigJson(
+        {
+          id: 'over_32_with_pc',
+          kind: 'gripper',
+          tcp_offset: [0.01, 0, 0],
+          armd: {
+            physical_contact_end_m: [0.05, 0.05, 0.05],
+            extra_check_points_end_m: pts23 as any,
+          },
+        },
+        'b601dm'
+      )
+    ).toThrow(/32/);
+    expect(
+      countEffectiveCheckPointsEndM([], [0, 0, 0], [[-1e-14, 0, 0], [1e-6, 0, 0]], null, false)
+    ).toBe(1);
+
+    // m4: explicit kind: null, attach_body: null, and whitespace-only attach_body rejected
+    expect(() => validateToolKind(null)).toThrow(/string/);
+    expect(() => validateToolAttachBody(null)).toThrow(/string/);
+    expect(() => validateToolAttachBody('   ')).toThrow(/attach_body/);
+
+    // --- 2. m2 & m3 in Controls.ts ---
+    // m2: b601rs picker rejects non-stock kind='gripper' even when config_digest is omitted
+    const rsTools = resolveCompatibleBundleTools(
+      {
+        ...coffeeBundle,
+        robot: 'b601rs',
+        tool_packs: {
+          default: { tool_preset: 'default', tool_manifest: { id: 'default', kind: 'gripper' } },
+          rs_bad_gripper: {
+            tool_xml: '<mujoco><worldbody/></mujoco>',
+            tool_manifest: { id: 'rs_bad_gripper', kind: 'gripper', tcp_offset: [0.01, 0, 0] },
+          },
+          rs_ok_suction: {
+            tool_xml: '<mujoco><worldbody/></mujoco>',
+            tool_manifest: { id: 'rs_ok_suction', kind: 'suction', tcp_offset: [0.01, 0, 0] },
+          },
+        },
+      },
+      'b601rs'
+    );
+    expect(rsTools.map((x) => x.id)).toEqual(['default', 'rs_ok_suction']);
+
+    // m3: Controls toolPanel rejects explicit tool_packs: null or [] with tool-packs-empty-error (no legacy fallback)
+    if (typeof document !== 'undefined') {
+      const slotForNullPacks = buildSlotControls('tool', {
+        bundle: { ...coffeeBundle, tool_packs: null as any },
+        config: { programId: 'level1_coffee', toolId: 'default', speedScale: 0.3, keepoutActive: true },
+        controls: ALL_CONTROLS,
+        availableTools: ['default', 'wide_cup_gripper'],
+        running: false,
+        onConfigChange: () => {},
+        onReset: () => {},
+      } as any);
+      expect(
+        slotForNullPacks.some((elNode) => elNode.outerHTML.includes('tool-packs-empty-error'))
+      ).toBe(true);
+    }
+
+    // --- 3. M10 in ArmdCoreWasm ---
+    const publicWasmPath = path.resolve(process.cwd(), 'public/wasm/armd_core.wasm');
+    const wasmBytes = fs.readFileSync(publicWasmPath);
+    const armdCore = await ArmdCoreWasm.loadFromBytes(wasmBytes);
+    armdCore.versionSync();
+    armdCore.initProfileSync('b601dm');
+    const q0 = [0.0, -1.167, -1.565, 1.435, 0.0, Math.PI / 2];
+    const fk = armdCore.fkPoseSync(q0, false);
+    const overflowPts: [number, number, number][] = [
+      [0.032, 0.082, 0.022],
+      [0.032, 0.082, -0.022],
+      [0.032, -0.082, 0.022],
+      [0.032, -0.082, -0.022],
+      [0.0, 0.082, 0.022],
+      [0.0, 0.082, -0.022],
+      [0.0, -0.082, 0.022],
+      [0.0, -0.082, -0.022],
+      [0.032, 0.0, 0.022],
+    ];
+    expect(armdCore.setToolEnvelopeSync([0.0288, 0, 0], overflowPts, []).ok).toBe(true);
+    armdCore.setKeepoutSync([
+      { name: 'narrow_center_post', min_m: [0.302, -0.01, 0.25], max_m: [0.35, 0.01, 0.32] },
+    ]);
+    // Direct raw callJson({ op: 'plan_cartesian' }) still runs full envelope check & blocks bad move
+    const rawPlanRes = armdCore.callJson<any>({
+      op: 'plan_cartesian',
+      q0_motor: q0,
+      j7: 0,
+      goal: { xyz: [fk.xyz![0] + 0.02, fk.xyz![1], fk.xyz![2]] },
+      speed_mps: 0.05,
+    });
+    expect(rawPlanRes.ok).toBe(false);
+    expect(rawPlanRes.code).toBe('WORKSPACE_VIOLATION');
+    // Whitelist-only sample_path blocks unaccepted arbitrary path IDs
+    const rawUnacceptedSample = armdCore.callJson<any>({ op: 'sample_path', path_id: 999999, t_s: 0.01 });
+    expect(rawUnacceptedSample.ok).toBe(false);
+    expect(rawUnacceptedSample.code).toBe('INVALID_COMMAND');
+
+    // --- 4. M1, M2, M3, M4, M5, M6 in PhysicsEngineWorker ---
+    const realWorker = new PhysicsEngineWorker();
+    await realWorker.init('./');
+    await realWorker.loadBundle(bundleWithFinray, 42);
+    const realCore = (realWorker as any).armdCore as ArmdCoreWasm;
+    // M6: physical_contact_end_m is included in permanentPointsEndM on armdCore
+    expect(realCore.getToolEnvelopeState()?.permanentPointsEndM).toContainEqual(
+      finrayManifest.armd!.physical_contact_end_m!
+    );
+    const okPlan = realCore.planCartesianSync({
+      q0_motor: q0,
+      j7: 0,
+      goal: { xyz: [fk.xyz![0] - 0.02, fk.xyz![1], fk.xyz![2]] },
+      speed_mps: 0.05,
+    });
+    expect(okPlan.ok).toBe(true);
+    const keepPathId = okPlan.path_id!;
+    (realWorker as any).stepSimulation((realWorker as any).getSnapshot().positions, 0.02);
+    const timeBeforeFailures = (realWorker as any).data.time;
+    expect(timeBeforeFailures).toBeGreaterThan(0);
+    const modelBeforeFailures = (realWorker as any).model;
+
+    // M1: flipped keepout bounds (min >= max) rejected BEFORE initProfileSync -> accepted path & model preserved
+    const flippedKeepoutBundle: BundleFile = {
+      ...coffeeBundle,
+      scene_manifest: {
+        ...(coffeeBundle.scene_manifest ?? {}),
+        keepout_boxes: [{ name: 'flipped_box', min: [0.3, 0.0, 0.1], max: [0.2, 0.1, 0.2] }],
+      },
+    };
+    await expect(realWorker.loadBundle(flippedKeepoutBundle, 42)).rejects.toThrow(/min < max/);
+    expect(realCore.samplePathSync(keepPathId, 0.01).ok).toBe(true);
+    expect((realWorker as any).model).toBe(modelBeforeFailures);
+
+    // M4 in worker: non-array finger_geoms rejected BEFORE disposing model
+    const badFingerBundle: BundleFile = {
+      ...bundleWithFinray,
+      tool_manifest: { ...finrayManifest, finger_geoms: 'jaw' as any },
+      tool_packs: {
+        ...bundleWithFinray.tool_packs,
+        soft_finray_gripper: {
+          ...bundleWithFinray.tool_packs!.soft_finray_gripper!,
+          tool_manifest: { ...finrayManifest, finger_geoms: 'jaw' as any },
+        },
+      },
+    };
+    await expect(realWorker.loadBundle(badFingerBundle, 42)).rejects.toThrow(/array/);
+    expect((realWorker as any).model).toBe(modelBeforeFailures);
+
+    // M5: robots incompatibility rejected in both loadBundle and hotSwapTool on B601DM
+    const so101OnlyManifest = {
+      id: 'so101_only_tool',
+      kind: 'gripper' as const,
+      robots: ['so101'],
+      tcp_offset: [0.01, 0, 0] as [number, number, number],
+    };
+    const so101ToolOnDmBundle: BundleFile = {
+      ...coffeeBundle,
+      tool_id: 'so101_only_tool',
+      tool_manifest: so101OnlyManifest as any,
+      tool_packs: {
+        ...(coffeeBundle.tool_packs ?? {}),
+        so101_only_tool: {
+          tool_manifest: so101OnlyManifest as any,
+          tool_xml: '<mujoco><worldbody/></mujoco>',
+        },
+      },
+    };
+    await expect(realWorker.loadBundle(so101ToolOnDmBundle, 42)).rejects.toThrow(/not in supported robots/);
+    expect((realWorker as any).model).toBe(modelBeforeFailures);
+
+    const bundleWithSo101Pack: BundleFile = {
+      ...coffeeBundle,
+      tool_packs: {
+        ...(coffeeBundle.tool_packs ?? {}),
+        so101_only_tool: {
+          tool_manifest: so101OnlyManifest as any,
+          tool_xml: '<mujoco><worldbody/></mujoco>',
+        },
+      },
+    };
+    await realWorker.loadBundle(bundleWithSo101Pack, 42);
+    const modelAfterBundleLoad = (realWorker as any).model;
+    (realWorker as any).stepSimulation((realWorker as any).getSnapshot().positions, 0.02);
+    const timeAfterStep = (realWorker as any).data.time;
+    expect(timeAfterStep).toBeGreaterThan(0);
+
+    await expect(realWorker.hotSwapTool('so101_only_tool')).rejects.toThrow(/not in supported robots/);
+    expect((realWorker as any).model).toBe(modelAfterBundleLoad);
+
+    // M2: setConfig validates keepouts BEFORE hotSwapTool -> preserves model instance and simTime > 0
+    const tooManyKeepouts = Array.from({ length: 17 }, (_, i) => ({
+      name: `ko_${i}`,
+      min: [0.1, 0.1 + i * 0.01, 0.1] as [number, number, number],
+      max: [0.15, 0.105 + i * 0.01, 0.15] as [number, number, number],
+    }));
+    await expect(
+      realWorker.setConfig({
+        programId: 'level1_coffee',
+        toolId: 'suction',
+        speedScale: 0.3,
+        keepoutActive: true,
+        customKeepoutBoxes: tooManyKeepouts,
+      })
+    ).rejects.toThrow(/exceeds max limit/);
+    expect((realWorker as any).model).toBe(modelAfterBundleLoad);
+    expect((realWorker as any).data.time).toBe(timeAfterStep);
+    expect((realWorker as any).activeToolId).toBe(bundleWithSo101Pack.tool_id);
+
+    // M3: loading template with customKeepoutBoxes preserves unpatched baseKeepouts so later removing customKeepoutBoxes removes ghost box
+    const tplCoffee: BundleFile = {
+      ...readBundle('template_coffee'),
+      bundle_url: 'bundles/template_coffee/bundle.json',
+    };
+    await realWorker.setConfig({
+      programId: 'template_coffee',
+      toolId: 'default',
+      speedScale: 0.3,
+      keepoutActive: true,
+      sandboxScene: { dividerHeightMm: 60 },
+      customKeepoutBoxes: [{ name: 'ghost_box', min: [0.2, 0.2, 0.05], max: [0.3, 0.3, 0.2] }],
+    });
+    await realWorker.loadBundle(tplCoffee, 42);
+    expect(((realWorker as any).baseKeepouts as any[]).some((b) => b.name === 'ghost_box')).toBe(false);
+    expect((realWorker as any).getEffectiveKeepouts((realWorker as any).currentConfig).some((b: any) => b.name === 'ghost_box')).toBe(true);
+    await realWorker.setConfig({
+      programId: 'template_coffee',
+      toolId: 'default',
+      speedScale: 0.3,
+      keepoutActive: true,
+      sandboxScene: { dividerHeightMm: 60 },
+      customKeepoutBoxes: [],
+    });
+    expect((realWorker as any).getEffectiveKeepouts((realWorker as any).currentConfig).some((b: any) => b.name === 'ghost_box')).toBe(false);
+    expect(((realWorker as any).armdCore.registeredKeepoutBoxes as any[]).some((b) => b.name === 'ghost_box')).toBe(false);
+
+    // --- 5. B1, B2, M7, M8, M9 in ArmdLiveAdapter ---
+    const origFetch = globalThis.fetch;
+    const origWs = (globalThis as any).WebSocket;
+    try {
+      const wsSentByUrl: Array<{ url: string; msg: any }> = [];
+      const httpReqs: Array<{ url: string; method: string; body: string | null }> = [];
+      let delayStopAck = false;
+      let releaseStopAck: (() => void) | null = null;
+
+      class R3MockWs {
+        public static OPEN = 1;
+        public static CLOSED = 3;
+        public readyState = 1;
+        public onopen: any = null;
+        public onmessage: any = null;
+        public onclose: any = null;
+        public onerror: any = null;
+        public url: string;
+        constructor(url: string) {
+          this.url = url;
+          setTimeout(() => {
+            this.onopen?.({});
+            this.onmessage?.({ data: JSON.stringify({ type: 'epoch_sync', epoch_id: 1 }) });
+          }, 0);
+        }
+        send(raw: string) {
+          const msg = JSON.parse(raw);
+          wsSentByUrl.push({ url: this.url, msg });
+          if (msg.type === 'acquire_lease') {
+            setTimeout(() => {
+              this.onmessage?.({
+                data: JSON.stringify({
+                  type: 'lease_granted',
+                  seq: msg.seq,
+                  generation: 1,
+                  client_id: msg.client_id,
+                }),
+              });
+            }, 0);
+          } else if (msg.type === 'command') {
+            if (msg.path === '/api/v1/motion/stop' && delayStopAck) {
+              releaseStopAck = () => {
+                this.onmessage?.({
+                  data: JSON.stringify({ type: 'command_ack', request_id: msg.request_id, ok: true }),
+                });
+              };
+              return;
+            }
+            setTimeout(() => {
+              this.onmessage?.({
+                data: JSON.stringify({
+                  type: 'command_ack',
+                  request_id: msg.request_id,
+                  ok: true,
+                  holding: true,
+                }),
+              });
+            }, 0);
+          }
+        }
+        close() {
+          this.readyState = 3;
+        }
+      }
+      (globalThis as any).WebSocket = R3MockWs;
+
+      let activeServerScene = coffeeBundle.scene_id;
+      let pauseOnBundle = false;
+      let releaseBundleFetch!: () => void;
+      let pauseOnSnap = false;
+      let releaseSnapFetch!: () => void;
+
+      globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(url);
+        const method = init?.method ?? 'GET';
+        httpReqs.push({ url: u, method, body: typeof init?.body === 'string' ? init.body : null });
+        if (u.includes('/api/v1/safety/describe')) {
+          return { ok: true, status: 200, json: async () => ({ device: { follower: 'sim', dof: 7 } }) } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/activate')) {
+          const b = JSON.parse(String(init?.body ?? '{}'));
+          if (b.scene) activeServerScene = b.scene;
+          return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/bundle')) {
+          if (pauseOnBundle) {
+            await new Promise<void>((r) => {
+              releaseBundleFetch = r;
+            });
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              mode: 'sim',
+              robot: 'b601dm',
+              active_scene: activeServerScene,
+              active_tool: 'soft_finray_gripper',
+              tool_manifest: finrayManifest,
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/sandbox/state')) {
+          if (pauseOnSnap) {
+            await new Promise<void>((r) => {
+              releaseSnapFetch = r;
+            });
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                mode: 'sim',
+                active_scene: activeServerScene,
+                active_tool: 'soft_finray_gripper',
+                seq: 99,
+                sim_time_s: 999,
+                positions: [0, 0, 0, 0, 0, 1.57, 0],
+                tcp: [0.2, 0, 0.2],
+                io: { leaked: true },
+              }),
+            } as Response;
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              mode: 'sim',
+              active_scene: activeServerScene,
+              active_tool: 'soft_finray_gripper',
+              seq: 1,
+              sim_time_s: 0.1,
+              positions: [0, 0, 0, 0, 0, 1.57, 0],
+              tcp: [0.2, 0, 0.2],
+              io: {},
+            }),
+          } as Response;
+        }
+        if (u.includes('/api/v1/observation')) {
+          return { ok: true, status: 200, json: async () => ({ epoch_id: 777, io: {} }) } as Response;
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) } as Response;
+      }) as typeof fetch;
+
+      // B1: replacing bundle A (coffee_kiosk + finray) with bundle B (pcb_inspection + same finray) under same endpoint during preflight aborts with PLAN_STALE and runs 0 commands
+      const adapter = new ArmdLiveAdapter();
+      await adapter.init('./', { apiBaseUrl: 'http://192.168.42.10:8765' });
+      const finrayPcbBundle: BundleFile = {
+        ...pcbBundle,
+        tool_id: 'soft_finray_gripper',
+        tool_manifest: finrayManifest,
+        tool_packs: {
+          ...(pcbBundle.tool_packs ?? {}),
+          soft_finray_gripper: bundleWithFinray.tool_packs!.soft_finray_gripper!,
+        },
+      };
+      await adapter.loadBundle(bundleWithFinray, 42);
+      await adapter.setConfig({
+        programId: 'template_coffee',
+        toolId: 'soft_finray_gripper',
+        speedScale: 0.3,
+        keepoutActive: true,
+      });
+      wsSentByUrl.length = 0;
+      pauseOnBundle = true;
+      const b1Cycle = adapter.runCycle();
+      await new Promise((r) => setTimeout(r, 20));
+      await adapter.loadBundle(finrayPcbBundle, 42, { skipRemoteActivate: true });
+      pauseOnBundle = false;
+      releaseBundleFetch();
+      const b1CycleRes = await b1Cycle;
+      expect(b1CycleRes.success).toBe(false);
+      expect(b1CycleRes.code).toBe('PLAN_STALE');
+      expect(wsSentByUrl).toHaveLength(0);
+
+      // M8: runSandboxBlocksLive snapshots caller's config and blocks array at entry
+      await adapter.loadBundle(bundleWithFinray, 42);
+      const callerBlocks: any[] = [{ id: 'blk_move', kind: 'move_pose', pose: 'scan' }];
+      const callerCfg: any = {
+        programId: 'template_coffee',
+        toolId: 'soft_finray_gripper',
+        speedScale: 0.3,
+        keepoutActive: false,
+      };
+      wsSentByUrl.length = 0;
+      const m8Res = await adapter.runSandboxBlocksLive(callerBlocks, callerCfg, {
+        onBlockStart: () => {
+          callerBlocks[0].pose = 'tampered_pose';
+          callerCfg.keepoutActive = true;
+        },
+      });
+      expect(m8Res.success).toBe(true);
+      expect(
+        wsSentByUrl.some((s) => s.msg.type === 'command' && s.msg.body?.name === 'tampered_pose')
+      ).toBe(false);
+      expect(
+        wsSentByUrl.some((s) => s.msg.type === 'command' && s.msg.body?.name === 'scan')
+      ).toBe(true);
+
+      // M7: configureEndpoint clears latestSnapshot & epochId synchronously and discards stale background getSnapshot() poll
+      await adapter.getSnapshot();
+      expect((adapter as any).latestSnapshot).not.toBeNull();
+      pauseOnSnap = true;
+      const stalePoll = adapter.getSnapshot();
+      await new Promise((r) => setTimeout(r, 15));
+      adapter.configureEndpoint('http://192.168.42.20:8765');
+      expect((adapter as any).latestSnapshot).toBeNull();
+      expect(adapter.getEpochId()).toBe(0);
+      pauseOnSnap = false;
+      releaseSnapFetch();
+      const pollOut = await stalePoll;
+      expect(pollOut).toBeNull();
+      expect((adapter as any).latestSnapshot).toBeNull();
+      expect(adapter.getEpochId()).toBe(0);
+
+      // M9: preemptLease aborts if endpoint changes before lease WS command is sent to new endpoint
+      (adapter as any).ws = null;
+      const epGenPreempt = adapter.getEndpointGeneration();
+      const preemptPromise = adapter.preemptLease(epGenPreempt);
+      adapter.configureEndpoint('http://192.168.42.30:8765');
+      await expect(preemptPromise).rejects.toMatchObject({ code: 'ENDPOINT_CHANGED' });
+      expect(
+        wsSentByUrl.filter((s) => s.url.includes('192.168.42.30') && s.msg.type === 'acquire_lease')
+      ).toHaveLength(0);
+
+      // B2: emergencyStop captures epGen & targetBaseUrl before stop(); switching A -> B mid-stop sends 0 e_stop to B
+      await adapter.init('./', { apiBaseUrl: 'http://192.168.42.40:8765' });
+      await adapter.acquireLease(false);
+      httpReqs.length = 0;
+      delayStopAck = true;
+      const estopPromise = adapter.emergencyStop();
+      await new Promise((r) => setTimeout(r, 15));
+      adapter.configureEndpoint('http://192.168.42.50:8765');
+      delayStopAck = false;
+      releaseStopAck?.();
+      await estopPromise;
+      expect(
+        httpReqs.filter((r) => r.url.includes('192.168.42.50') && r.url.includes('safety/e_stop'))
+      ).toHaveLength(0);
+
+      await adapter.destroy();
+    } finally {
+      globalThis.fetch = origFetch;
+      (globalThis as any).WebSocket = origWs;
+    }
+  });
+
+  it('enforces Codex R3 m6: sync_tool_packs_and_bundles.mjs rejects tool_packs: null, dangling tools on SO-101, and writes atomically without external armd/companion', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-bundles-r3-m6-'));
+    try {
+      const scriptPath = path.resolve(process.cwd(), 'scripts/sync_tool_packs_and_bundles.mjs');
+      const stubToolsDir = path.join(tmpRoot, 'tools');
+      for (const tid of ['screwdriver', 'wide_cup_gripper', 'soft_finray_gripper', 'suction']) {
+        const d = path.join(stubToolsDir, tid);
+        fs.mkdirSync(d, { recursive: true });
+        fs.writeFileSync(
+          path.join(d, 'tool.json'),
+          JSON.stringify({ id: tid, kind: tid === 'suction' ? 'suction' : tid === 'screwdriver' ? 'screwdriver' : 'gripper', robots: ['b601dm'], tcp_offset: [0.01, 0, 0] })
+        );
+        fs.writeFileSync(path.join(d, 'tool.xml'), '<mujoco><worldbody/></mujoco>');
+      }
+      const stubArmd = path.join(tmpRoot, 'stub_armd.cjs');
+      fs.writeFileSync(
+        stubArmd,
+        `#!/usr/bin/env node\nconst m = JSON.parse(require('fs').readFileSync(process.argv[3], 'utf8'));\nconsole.log(JSON.stringify({ ok: true, id: m.id, config_digest: 'v1:' + '0'.repeat(64) }));\n`,
+        { mode: 0o755 }
+      );
+      const bDir = path.join(tmpRoot, 'public', 'bundles');
+
+      // 1. tool_packs: null rejected
+      fs.mkdirSync(path.join(bDir, 'null_packs'), { recursive: true });
+      fs.writeFileSync(
+        path.join(bDir, 'null_packs', 'bundle.json'),
+        JSON.stringify({ bundle_id: 'null_packs', robot: 'b601dm', tool_id: 'default', tool_packs: null })
+      );
+      expect(() =>
+        execFileSync('node', [scriptPath], {
+          cwd: tmpRoot,
+          env: { ...process.env, ARMD_BIN: stubArmd, REBOT_TOOLS_DIR: stubToolsDir },
+          stdio: 'pipe',
+        })
+      ).toThrow();
+
+      // 2. dangling active tool_id on SO-101 after pruning rejected
+      fs.rmSync(path.join(bDir, 'null_packs'), { recursive: true, force: true });
+      fs.mkdirSync(path.join(bDir, 'dangling_so101'), { recursive: true });
+      fs.writeFileSync(
+        path.join(bDir, 'dangling_so101', 'bundle.json'),
+        JSON.stringify({
+          bundle_id: 'dangling_so101',
+          robot: 'so-arm101',
+          tool_id: 'soft_finray_gripper',
+          tool_packs: { default: { tool_preset: 'default' }, soft_finray_gripper: { stale: true } },
+        })
+      );
+      expect(() =>
+        execFileSync('node', [scriptPath], {
+          cwd: tmpRoot,
+          env: { ...process.env, ARMD_BIN: stubArmd, REBOT_TOOLS_DIR: stubToolsDir },
+          stdio: 'pipe',
+        })
+      ).toThrow();
+
+      // 3. atomic write succeeds cleanly with no leftover .tmp-* files
+      fs.rmSync(path.join(bDir, 'dangling_so101'), { recursive: true, force: true });
+      fs.mkdirSync(path.join(bDir, 'ok_so101'), { recursive: true });
+      fs.writeFileSync(
+        path.join(bDir, 'ok_so101', 'bundle.json'),
+        JSON.stringify({
+          bundle_id: 'ok_so101',
+          robot: 'so-arm101',
+          tool_id: 'default',
+          tool_packs: { default: { tool_preset: 'default' }, soft_finray_gripper: { stale: true } },
+        })
+      );
+      execFileSync('node', [scriptPath], {
+        cwd: tmpRoot,
+        env: { ...process.env, ARMD_BIN: stubArmd, REBOT_TOOLS_DIR: stubToolsDir },
+        stdio: 'pipe',
+      });
+      const updated = JSON.parse(fs.readFileSync(path.join(bDir, 'ok_so101', 'bundle.json'), 'utf8'));
+      expect(updated.tool_packs.soft_finray_gripper).toBeUndefined();
+      expect(fs.readdirSync(path.join(bDir, 'ok_so101')).filter((f) => f.includes('.tmp-'))).toHaveLength(0);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });

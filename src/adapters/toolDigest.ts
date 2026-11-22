@@ -181,19 +181,28 @@ export function getBaseCheckPointsForRobot(robotId: unknown): ReadonlyArray<[num
 }
 
 /**
- * Compute the deduplicated 4-layer union count (`base + tcp_offset + extra_check_points_end_m`)
+ * Compute the deduplicated 5-layer union count (`base + tcp_offset + physical_contact_end_m + extra_check_points_end_m`)
  * identically to `ArmConfig::rebuild_effective_check_points` in `rebot-armd-public/src/model.rs`.
  */
 export function countEffectiveCheckPointsEndM(
   basePoints: ReadonlyArray<ReadonlyArray<number>>,
   tcpOffset: ReadonlyArray<number>,
-  extraPoints: ReadonlyArray<ReadonlyArray<number>>
+  extraPoints: ReadonlyArray<ReadonlyArray<number>>,
+  physicalContactEndM: ReadonlyArray<number> | null = null,
+  isStock = false
 ): number {
   const tx = Number(tcpOffset[0] ?? 0);
   const ty = Number(tcpOffset[1] ?? 0);
   const tz = Number(tcpOffset[2] ?? 0);
   const hasTcp = tx !== 0 || ty !== 0 || tz !== 0;
-  if (basePoints.length === 0 && !hasTcp && extraPoints.length === 0) {
+  const hasPc =
+    physicalContactEndM !== null &&
+    physicalContactEndM.length === 3 &&
+    (!isStock ||
+      Number(physicalContactEndM[0]) !== 0 ||
+      Number(physicalContactEndM[1]) !== 0 ||
+      Number(physicalContactEndM[2]) !== 0);
+  if (basePoints.length === 0 && !hasTcp && !hasPc && extraPoints.length === 0) {
     return 0;
   }
   const effective: Array<[number, number, number]> = [];
@@ -204,9 +213,9 @@ export function countEffectiveCheckPointsEndM(
     if (
       !effective.some(
         (e) =>
-          Math.abs(e[0] - f0) <= 1e-6 &&
-          Math.abs(e[1] - f1) <= 1e-6 &&
-          Math.abs(e[2] - f2) <= 1e-6
+          Math.abs(Math.fround(e[0] - f0)) <= 1e-6 &&
+          Math.abs(Math.fround(e[1] - f1)) <= 1e-6 &&
+          Math.abs(Math.fround(e[2] - f2)) <= 1e-6
       )
     ) {
       effective.push([f0, f1, f2]);
@@ -217,6 +226,13 @@ export function countEffectiveCheckPointsEndM(
   }
   if (hasTcp) {
     pushUnique([tx, ty, tz]);
+  }
+  if (hasPc && physicalContactEndM) {
+    pushUnique([
+      Number(physicalContactEndM[0]),
+      Number(physicalContactEndM[1]),
+      Number(physicalContactEndM[2]),
+    ]);
   }
   for (const p of extraPoints) {
     pushUnique([Number(p[0]), Number(p[1]), Number(p[2])]);
@@ -350,7 +366,7 @@ export function checkVec3(
 }
 
 export function validateToolKind(kind: unknown): 'gripper' | 'suction' | 'screwdriver' {
-  if (kind === undefined || kind === null) return 'gripper';
+  if (kind === undefined) return 'gripper';
   if (typeof kind !== 'string') {
     throw new Error(`tool kind must be a string, got ${JSON.stringify(kind)}`);
   }
@@ -361,17 +377,52 @@ export function validateToolKind(kind: unknown): 'gripper' | 'suction' | 'screwd
 }
 
 export function validateToolAttachBody(attachBody: unknown): string {
-  if (attachBody === undefined || attachBody === null) return '';
+  if (attachBody === undefined) return '';
   if (typeof attachBody !== 'string') {
     throw new Error(`attach_body must be a string, got ${JSON.stringify(attachBody)}`);
   }
-  if (attachBody.trim().length === 0) {
+  if (attachBody === '') {
     return '';
   }
   if (attachBody !== 'end_link') {
-    throw new Error(`Unsupported attach_body '${attachBody}'; only 'end_link' is allowed`);
+    throw new Error(`Unsupported attach_body '${attachBody}'; only '' or 'end_link' is allowed`);
   }
   return 'end_link';
+}
+
+const MANIFEST_STRING_ARRAY_FIELDS = [
+  'replace_bodies',
+  'replace_geoms',
+  'replace_equalities',
+  'replace_actuators',
+  'finger_geoms',
+] as const;
+
+const MANIFEST_ARRAY_FIELDS = [
+  ...MANIFEST_STRING_ARRAY_FIELDS,
+  'io',
+  'assets',
+] as const;
+
+export function validateManifestCollectionTypes(manifest: Record<string, any>): void {
+  if (!isPlainObject(manifest)) {
+    throw new Error('manifest must be a JSON object');
+  }
+  for (const field of MANIFEST_ARRAY_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(manifest, field)) {
+      const val = manifest[field];
+      if (!Array.isArray(val)) {
+        throw new Error(`tool manifest field '${field}' must be an array`);
+      }
+      if ((MANIFEST_STRING_ARRAY_FIELDS as readonly string[]).includes(field)) {
+        for (let i = 0; i < val.length; i++) {
+          if (typeof val[i] !== 'string') {
+            throw new Error(`tool manifest field '${field}[${i}]' must be a string`);
+          }
+        }
+      }
+    }
+  }
 }
 
 const KNOWN_CANONICAL_ROBOTS = new Set(['b601dm', 'b601rs', 'so101', 'so100']);
@@ -458,6 +509,7 @@ export function validateReservedDefaultTool(opts: {
   if (!isPlainObject(m)) {
     throw new Error("Reserved tool 'default' manifest must be a JSON object");
   }
+  validateManifestCollectionTypes(m);
   if (m.id !== undefined && m.id !== null) {
     const id = String(m.id).trim();
     if (id.length > 0 && id !== 'default') {
@@ -804,19 +856,26 @@ export function validateArmdOverlay(
       );
     }
   }
+  const physicalContactPt =
+    armd.physical_contact_end_m !== undefined && armd.physical_contact_end_m !== null
+      ? checkVec3(armd.physical_contact_end_m, 'armd.physical_contact_end_m', MAX_CHECK_POINT_NORM_M)
+      : null;
+
   const basePts =
     opts?.baseCheckPoints ?? (opts?.robotId ? getBaseCheckPointsForRobot(opts.robotId) : []);
   if (basePts.length > 0) {
-    const effCount = countEffectiveCheckPointsEndM(basePts, tcpCoords, parsedExtraPts);
+    const effCount = countEffectiveCheckPointsEndM(
+      basePts,
+      tcpCoords,
+      parsedExtraPts,
+      physicalContactPt,
+      false
+    );
     if (effCount > MAX_EXTRA_CHECK_POINTS) {
       throw new Error(
         `effective check_points_end_m count ${effCount} (base ${basePts.length} + tcp_offset + extra) exceeds limit ${MAX_EXTRA_CHECK_POINTS}`
       );
     }
-  }
-
-  if (armd.physical_contact_end_m !== undefined && armd.physical_contact_end_m !== null) {
-    checkVec3(armd.physical_contact_end_m, 'armd.physical_contact_end_m', MAX_CHECK_POINT_NORM_M);
   }
 
   if (armd.contact_opening_m !== undefined && armd.contact_opening_m !== null) {
@@ -1096,6 +1155,7 @@ export function canonicalToolConfigPayload(
   if (!isPlainObject(manifest)) {
     throw new Error('manifest must be a JSON object');
   }
+  validateManifestCollectionTypes(manifest);
   const unknownTop = Object.keys(manifest).filter((k) => !MANIFEST_TOP_KEYS.has(k)).sort();
   if (unknownTop.length > 0) {
     throw new Error(`Unknown key(s) in tool manifest: ${unknownTop.join(', ')}`);

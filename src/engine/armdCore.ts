@@ -176,6 +176,7 @@ export class ArmdCoreWasm {
   private acceptedPathIds = new Set<number>();
   private rejectedPathIds = new Set<number>();
   private allowRawSamplePath = false;
+  private allowRawPlanCartesian = false;
   private lastToolEnvelopeState: {
     tcpOffset: [number, number, number];
     permanentPointsEndM: [number, number, number][];
@@ -242,19 +243,27 @@ export class ArmdCoreWasm {
    * avoiding WebAssembly memory.grow detached ArrayBuffer exceptions.
    */
   public callJson<T = any>(req: unknown): T {
-    if (
-      !this.allowRawSamplePath &&
-      req &&
-      typeof req === 'object' &&
-      (req as any).op === 'sample_path'
-    ) {
-      const pid = (req as any).path_id;
-      if (typeof pid === 'number' && this.rejectedPathIds.has(pid)) {
-        return {
-          ok: false,
-          code: 'WORKSPACE_VIOLATION',
-          message: `Path ${pid} was rejected by full tool envelope verification`,
-        } as T;
+    if (req && typeof req === 'object') {
+      const op = (req as any).op;
+      if (op === 'plan_cartesian' && !this.allowRawPlanCartesian) {
+        return this.planCartesianSync(req as ArmdPlanCartesianRequest) as T;
+      }
+      if (op === 'sample_path' && !this.allowRawSamplePath) {
+        const pid = (req as any).path_id;
+        if (typeof pid === 'number' && this.rejectedPathIds.has(pid)) {
+          return {
+            ok: false,
+            code: 'WORKSPACE_VIOLATION',
+            message: `Path ${pid} was rejected by full tool envelope verification`,
+          } as T;
+        }
+        if (typeof pid !== 'number' || !this.acceptedPathIds.has(pid)) {
+          return {
+            ok: false,
+            code: 'INVALID_COMMAND',
+            message: `Path ${String(pid)} has not passed full tool envelope verification`,
+          } as T;
+        }
       }
     }
     const reqStr = JSON.stringify(req);
@@ -784,17 +793,23 @@ export class ArmdCoreWasm {
   }
 
   public planCartesianSync(req: ArmdPlanCartesianRequest): ArmdPlanCartesianResponse {
-    const planRes = this.callJson<ArmdPlanCartesianResponse>({
-      op: 'plan_cartesian',
-      q0_motor: req.q0_motor.slice(0, 6),
-      j7: req.j7 ?? 0.0,
-      goal: req.goal,
-      speed_mps: req.speed_mps,
-      angular_rps: req.angular_rps,
-      speed_scale: req.speed_scale,
-      auto_yaw: req.auto_yaw,
-      include_tool_tcp: req.include_tool_tcp,
-    });
+    this.allowRawPlanCartesian = true;
+    let planRes: ArmdPlanCartesianResponse;
+    try {
+      planRes = this.callJson<ArmdPlanCartesianResponse>({
+        op: 'plan_cartesian',
+        q0_motor: req.q0_motor.slice(0, 6),
+        j7: req.j7 ?? 0.0,
+        goal: req.goal,
+        speed_mps: req.speed_mps,
+        angular_rps: req.angular_rps,
+        speed_scale: req.speed_scale,
+        auto_yaw: req.auto_yaw,
+        include_tool_tcp: req.include_tool_tcp,
+      });
+    } finally {
+      this.allowRawPlanCartesian = false;
+    }
     if (!planRes?.ok || !planRes.path_id) {
       return planRes;
     }

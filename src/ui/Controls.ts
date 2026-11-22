@@ -12,6 +12,7 @@ import {
   normalizeRobotIdForToolDigest,
   resolveEffectiveToolTcpOffset,
   validateArmdOverlay,
+  validateManifestCollectionTypes,
   validateReservedDefaultTool,
   validateToolAttachBody,
   validateToolKind,
@@ -870,9 +871,13 @@ export function resolveCompatibleBundleTools(
         continue;
       }
       try {
+        validateManifestCollectionTypes(manifest);
         validateToolRobots(manifest.robots, targetRobot, cleanId);
         const kind = validateToolKind(manifest.kind);
         validateToolAttachBody(manifest.attach_body);
+        if (cleanId !== 'default' && targetRobot === 'b601rs' && kind === 'gripper') {
+          continue;
+        }
         const effectiveTcp = resolveEffectiveToolTcpOffset(manifest, toolXml, cleanId);
         if (cleanId === 'default') {
           if (kind !== 'gripper') continue;
@@ -922,16 +927,20 @@ export function resolveCompatibleBundleTools(
 }
 
 function toolPanel(o: ControlsOptions): HTMLElement[] {
+  const hasExplicitToolPacksKey = Boolean(
+    o.bundle && Object.prototype.hasOwnProperty.call(o.bundle, 'tool_packs')
+  );
   const hasDeclaredToolPacks = Boolean(
     o.bundle?.tool_packs &&
       typeof o.bundle.tool_packs === 'object' &&
       !Array.isArray(o.bundle.tool_packs)
   );
+  const hasInvalidToolPacks = hasExplicitToolPacksKey && !hasDeclaredToolPacks;
   const bundleTools = hasDeclaredToolPacks
     ? resolveCompatibleBundleTools(o.bundle, o.config.robot)
     : [];
 
-  if (hasDeclaredToolPacks && bundleTools.length === 0) {
+  if (hasInvalidToolPacks || (hasDeclaredToolPacks && bundleTools.length === 0)) {
     return [
       el('div', { class: 'ctl' }, [
         el('span', { class: 'ctl-label' }, [t('tool')]),

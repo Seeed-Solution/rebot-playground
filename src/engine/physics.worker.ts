@@ -25,9 +25,11 @@ import {
   checkVec3,
   resolveEffectiveToolTcpOffset,
   validateArmdOverlay,
+  validateManifestCollectionTypes,
   validateReservedDefaultTool,
   validateToolAttachBody,
   validateToolKind,
+  validateToolRobots,
 } from '../adapters/toolDigest.ts';
 import { MAX_KEEPOUT_BOXES, mergeEffectiveKeepoutBoxes } from './realArmDeploy.ts';
 import {
@@ -1756,7 +1758,10 @@ export class PhysicsEngineWorker {
         ? toolManifest
         : {};
     const tcpOffset = resolveEffectiveToolTcpOffset(tmObj, toolXml ?? null, effectiveToolId);
-    const permanentPoints = this.getPermanentToolEnvelopePoints(tmObj);
+    const permanentPoints = this.getPermanentToolEnvelopePoints(
+      tmObj,
+      effectiveToolId === 'default'
+    );
     const payloadPoints = this.validateEnvelopePoints(
       transientPayloadPoints,
       'transient_payload_check_points_end_m'
@@ -1825,6 +1830,9 @@ export class PhysicsEngineWorker {
     let composeToolManifest = toolPack;
     let resolvedToolTcpOffset: [number, number, number] = [0, 0, 0];
     if (toolPack && typeof toolPack === 'object' && !Array.isArray(toolPack)) {
+      validateManifestCollectionTypes(toolPack);
+      const targetRobot = this.idx?.robot ?? this.currentBundle.robot ?? 'b601dm';
+      validateToolRobots(toolPack.robots, targetRobot, cleanToolId);
       const kind = validateToolKind(toolPack.kind);
       validateToolAttachBody(toolPack.attach_body);
       resolvedToolTcpOffset = resolveEffectiveToolTcpOffset(toolPack, toolXml, cleanToolId);
@@ -1832,10 +1840,10 @@ export class PhysicsEngineWorker {
         validateArmdOverlay(toolPack.armd, {
           tcpOffset: resolvedToolTcpOffset,
           kind,
-          robotId: this.idx?.robot ?? this.currentBundle.robot ?? null,
+          robotId: targetRobot,
         });
       }
-      this.getPermanentToolEnvelopePoints(toolPack);
+      this.getPermanentToolEnvelopePoints(toolPack, cleanToolId === 'default');
       composeToolManifest = {
         ...toolPack,
         ...(toolPack.id ? {} : { id: cleanToolId }),
@@ -2023,11 +2031,48 @@ export class PhysicsEngineWorker {
     return true;
   }
 
-  private installKeepoutsOrThrow(boxes: KeepoutBoxSpec[]): void {
-    if (!this.armdCore) return;
+  private validateKeepoutBoxesPure(boxes: KeepoutBoxSpec[]): void {
+    if (!Array.isArray(boxes)) {
+      throw new Error('Keep-out boxes must be an array.');
+    }
     if (boxes.length > MAX_KEEPOUT_BOXES) {
       throw new Error(`Keep-out box count (${boxes.length}) exceeds max limit of ${MAX_KEEPOUT_BOXES}.`);
     }
+    for (let idx = 0; idx < boxes.length; idx++) {
+      const b = boxes[idx];
+      if (!b || typeof b !== 'object' || Array.isArray(b)) {
+        throw new Error(`Keep-out box [${idx}] must be an object.`);
+      }
+      const name = typeof b.name === 'string' ? b.name : '';
+      if (!name || name.length > 64) {
+        throw new Error(`Keep-out box [${idx}] name must be 1..64 characters.`);
+      }
+      const min = b.min_m ?? b.min;
+      const max = b.max_m ?? b.max;
+      if (!Array.isArray(min) || min.length !== 3 || !Array.isArray(max) || max.length !== 3) {
+        throw new Error(`Keep-out box '${name}' must specify 3-element min and max bounds.`);
+      }
+      for (let ax = 0; ax < 3; ax++) {
+        const lo = min[ax];
+        const hi = max[ax];
+        if (
+          typeof lo !== 'number' ||
+          typeof hi !== 'number' ||
+          !Number.isFinite(lo) ||
+          !Number.isFinite(hi) ||
+          lo >= hi
+        ) {
+          throw new Error(
+            `Keep-out box '${name}' has invalid bounds on axis ${ax}: require finite min < max (got ${String(lo)} >= ${String(hi)}).`
+          );
+        }
+      }
+    }
+  }
+
+  private installKeepoutsOrThrow(boxes: KeepoutBoxSpec[]): void {
+    this.validateKeepoutBoxesPure(boxes);
+    if (!this.armdCore) return;
     const res = this.armdCore.setKeepoutSync(boxes);
     if (!res?.ok) {
       throw new Error(res?.message || res?.code || 'KEEPOUT_REJECTED');
@@ -2162,12 +2207,8 @@ export class PhysicsEngineWorker {
     const sm = bundle.scene_manifest || {};
     const tm = candidateActiveTm || {};
     const rawKeepoutBoxes = Array.isArray(sm.keepout_boxes) ? sm.keepout_boxes : [];
-    if (rawKeepoutBoxes.length > MAX_KEEPOUT_BOXES) {
-      throw new Error(
-        `Keep-out box count (${rawKeepoutBoxes.length}) exceeds max limit of ${MAX_KEEPOUT_BOXES}.`
-      );
-    }
-    let candidateBaseKeepouts = this.cloneKeepoutBoxes(rawKeepoutBoxes);
+    const candidateBaseKeepouts = this.cloneKeepoutBoxes(rawKeepoutBoxes);
+    this.validateKeepoutBoxesPure(candidateBaseKeepouts);
     let candidateTemplatePatchedKeepouts = this.cloneKeepoutBoxes(rawKeepoutBoxes);
     const candidateTemplateId = this.resolveActiveTemplateId(bundle, null);
     const newPolicyKey = `${bundle.bundle_id}:${bundle.model_onnx_rel ?? ''}:${candidateVideoEmbedding?.encoderOnnxRel ?? ''}:${bundle.mjcf_xml?.length ?? 0}:${JSON.stringify(bundle.policy_manifest ?? null)}`;
@@ -2221,11 +2262,7 @@ export class PhysicsEngineWorker {
         normCfgScene,
         matchingCustomKeepouts
       );
-      if (patched.keepouts.length > MAX_KEEPOUT_BOXES) {
-        throw new Error(
-          `Keep-out box count (${patched.keepouts.length}) exceeds max limit of ${MAX_KEEPOUT_BOXES}.`
-        );
-      }
+      this.validateKeepoutBoxesPure(patched.keepouts);
       validateMjcfXml(patched.xml);
       const activePackEntry = bundle.tool_packs?.[cleanBundleToolId];
       const activePreset =
@@ -2264,7 +2301,6 @@ export class PhysicsEngineWorker {
       }
       candidateEffectiveMjcfXml = recomposedXml;
       candidateWorldXml = patched.xml;
-      candidateBaseKeepouts = patched.keepouts;
       candidateTemplatePatchedKeepouts = patched.keepouts;
       candidateAppliedSceneKey = this.makeSandboxSceneKey(
         candidateTemplateId,
@@ -2421,6 +2457,8 @@ export class PhysicsEngineWorker {
     // Pure candidate tool & envelope validation (including overflow AABB limits) AFTER pack/STL checks
     // and BEFORE any VFS commit, armdCore.initProfileSync, or MuJoCo model/data load/dispose.
     if (tm && Object.keys(tm).length > 0) {
+      validateManifestCollectionTypes(tm);
+      validateToolRobots(tm.robots, candidateRobotHint, cleanBundleToolId);
       const tmKind = validateToolKind(tm.kind);
       validateToolAttachBody(tm.attach_body);
       const tmTcp = resolveEffectiveToolTcpOffset(tm, candidateToolXml, cleanBundleToolId);
@@ -2433,6 +2471,7 @@ export class PhysicsEngineWorker {
       }
     }
     this.validateCandidateToolEnvelope(tm, [], candidateToolXml, cleanBundleToolId, candidateRobotHint);
+    this.validateKeepoutBoxesPure(candidateTemplatePatchedKeepouts);
 
     // Ensure STL meshes, VFS mounts, XML staging, and compiled MJCF succeed atomically BEFORE touching live handles
     const xmlToLoad = this.ensureObjectCollisions(candidateEffectiveMjcfXml);
@@ -2524,9 +2563,9 @@ export class PhysicsEngineWorker {
           );
         }
         profileSwitched = true;
-        if (candidateBaseKeepouts.length > 0 && (matchingCfgScene || matchingCustomKeepouts.length > 0 || rawKeepoutBoxes.length > 0)) {
+        if (candidateTemplatePatchedKeepouts.length > 0 && (matchingCfgScene || matchingCustomKeepouts.length > 0 || rawKeepoutBoxes.length > 0)) {
           this.installKeepoutsOrThrow(
-            this.currentConfig?.keepoutActive === false ? [] : candidateBaseKeepouts
+            this.currentConfig?.keepoutActive === false ? [] : candidateTemplatePatchedKeepouts
           );
         } else if (rawKeepoutBoxes.length > 0) {
           this.installKeepoutsOrThrow(rawKeepoutBoxes);
@@ -2609,7 +2648,7 @@ export class PhysicsEngineWorker {
       if (!this.currentBundle.scene_manifest) {
         this.currentBundle.scene_manifest = {};
       }
-      this.currentBundle.scene_manifest.keepout_boxes = candidateBaseKeepouts;
+      this.currentBundle.scene_manifest.keepout_boxes = candidateTemplatePatchedKeepouts;
     }
     this.activeToolId = cleanBundleToolId;
     this.attachedObject = null;
@@ -2867,11 +2906,35 @@ export class PhysicsEngineWorker {
   }
 
   public async setConfig(config: JobRunConfig): Promise<void> {
+    const nextTemplateId = this.resolveActiveTemplateId(this.currentBundle, config);
+    if (config.toolId && config.toolId !== this.activeToolId && this.currentBundle?.base_xml) {
+      validatePackId(config.toolId, 'tool_id');
+    }
+    if (config.customKeepoutBoxes) {
+      this.validateKeepoutBoxesPure(config.customKeepoutBoxes);
+    }
+    if (nextTemplateId && this.rawSceneWorldXml) {
+      const normScene = normalizeSandboxSceneForTemplate(
+        nextTemplateId,
+        config.sandboxScene ?? defaultSandboxSceneForTemplate(nextTemplateId)
+      );
+      const patchedPreview = patchSceneWorldXmlAndKeepouts(
+        this.rawSceneWorldXml,
+        this.baseKeepouts,
+        nextTemplateId,
+        normScene,
+        config.customKeepoutBoxes ?? []
+      );
+      this.validateKeepoutBoxesPure(patchedPreview.keepouts);
+    } else if (this.currentBundle?.scene_manifest?.keepout_boxes || config.customKeepoutBoxes?.length) {
+      this.validateKeepoutBoxesPure(this.getEffectiveKeepouts(config));
+    }
+
     const prevConfig = this.currentConfig;
     const prevTemplateId = this.activeTemplateId;
     const prevToolId = this.activeToolId;
     this.currentConfig = config;
-    this.activeTemplateId = this.resolveActiveTemplateId(this.currentBundle, config);
+    this.activeTemplateId = nextTemplateId;
 
     try {
       if (config.toolId && config.toolId !== this.activeToolId && this.currentBundle?.base_xml) {
@@ -9229,9 +9292,23 @@ export class PhysicsEngineWorker {
     return pts;
   }
 
-  private getPermanentToolEnvelopePoints(toolManifest?: any): [number, number, number][] {
+  private getPermanentToolEnvelopePoints(
+    toolManifest?: any,
+    isStock = false
+  ): [number, number, number][] {
     const raw = toolManifest?.armd?.extra_check_points_end_m;
-    return this.validateEnvelopePoints(raw, 'armd.extra_check_points_end_m');
+    const pts = this.validateEnvelopePoints(raw, 'armd.extra_check_points_end_m');
+    const pcRaw = toolManifest?.armd?.physical_contact_end_m;
+    if (pcRaw !== undefined && pcRaw !== null) {
+      const pc = checkVec3(pcRaw, 'armd.physical_contact_end_m', MAX_CHECK_POINT_NORM_M);
+      if (!isStock || pc[0] !== 0 || pc[1] !== 0 || pc[2] !== 0) {
+        const key = `${pc[0]},${pc[1]},${pc[2]}`;
+        if (!pts.some((p) => `${p[0]},${p[1]},${p[2]}` === key)) {
+          pts.push(pc);
+        }
+      }
+    }
+    return pts;
   }
 
   private resolveActiveToolManifest(
@@ -9280,6 +9357,13 @@ export class PhysicsEngineWorker {
         ? packEntry.tool_manifest
         : null;
     const topTm = isPlainRecord(bundle.tool_manifest) ? bundle.tool_manifest : null;
+
+    if (packTm) {
+      validateManifestCollectionTypes(packTm);
+    }
+    if (topTm) {
+      validateManifestCollectionTypes(topTm);
+    }
 
     if (cleanBundleToolId === 'default') {
       validateReservedDefaultTool({
@@ -9342,7 +9426,10 @@ export class PhysicsEngineWorker {
           ? this.currentBundle.tool_packs[effectiveToolId].tool_xml
           : null;
     const tcpOffset = resolveEffectiveToolTcpOffset(tmObj, xmlStr, effectiveToolId);
-    const permanentPoints = this.getPermanentToolEnvelopePoints(tmObj);
+    const permanentPoints = this.getPermanentToolEnvelopePoints(
+      tmObj,
+      effectiveToolId === 'default'
+    );
     const payloadPoints = this.validateEnvelopePoints(
       transientPayloadPoints,
       'transient_payload_check_points_end_m'
@@ -9714,7 +9801,7 @@ export class PhysicsEngineWorker {
 
     const activeTm = this.resolveActiveToolManifest(this.currentBundle, this.activeToolId);
     const fGeoms: string[] =
-      activeTm?.finger_geoms && activeTm.finger_geoms.length > 0
+      Array.isArray(activeTm?.finger_geoms) && activeTm.finger_geoms.length > 0
         ? activeTm.finger_geoms
         : [
             'left_front',

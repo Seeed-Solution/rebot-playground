@@ -1796,6 +1796,16 @@ class App {
     this.viewport.setKeepoutBoxes(this.keepoutBoxes, this.config.keepoutActive, showInactiveGhost);
   }
 
+  private hasInvalidToolPacksDeclaration(): boolean {
+    return Boolean(
+      this.bundle &&
+        Object.prototype.hasOwnProperty.call(this.bundle, 'tool_packs') &&
+        (!this.bundle.tool_packs ||
+          typeof this.bundle.tool_packs !== 'object' ||
+          Array.isArray(this.bundle.tool_packs))
+    );
+  }
+
   private hasDeclaredToolPacks(): boolean {
     return Boolean(
       this.bundle?.tool_packs &&
@@ -1805,12 +1815,16 @@ class App {
   }
 
   private hasInvalidToolSelection(): boolean {
+    if (this.hasInvalidToolPacksDeclaration()) return true;
     if (!this.hasDeclaredToolPacks()) return false;
     const tools = this.availableTools();
     return tools.length === 0 || !tools.includes(this.config.toolId);
   }
 
   private availableTools(): string[] {
+    if (this.hasInvalidToolPacksDeclaration()) {
+      return [];
+    }
     if (this.hasDeclaredToolPacks()) {
       return resolveCompatibleBundleTools(this.bundle, this.config.robot).map((entry) => entry.id);
     }
