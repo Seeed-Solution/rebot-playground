@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { ArmdLiveAdapter } from '../src/adapters/ArmdLiveAdapter.ts';
 import {
   canonicalToolConfigJson,
+  canonicalToolConfigPayload,
   checkVec3,
   computeToolConfigDigest,
   computeToolConfigDigestSync,
@@ -19,6 +20,8 @@ import {
   validateToolAttachBody,
   validateToolKind,
 } from '../src/adapters/toolDigest.ts';
+// @ts-ignore JS CLI module exports testable helpers without executing CLI when imported
+import { atomicWriteBundleFiles, normalizeRobotAlias } from '../scripts/sync_tool_packs_and_bundles.mjs';
 import type { BundleFile, ToolManifest } from '../src/adapters/types.ts';
 import { ArmdCoreWasm } from '../src/engine/armdCore.ts';
 import { PhysicsEngineWorker } from '../src/engine/physics.worker.ts';
@@ -5510,4 +5513,408 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
       (globalThis as any).WebSocket = origWs;
     }
   });
+
+  it('R7: closes B1, B2, M1..M7, m1, and m2 security & concurrency regressions', async () => {
+    // 1. m1: toolDigest rejects unknown robotId (even when manifest.robots omitted) and non-string manifest.id
+    expect(() =>
+      canonicalToolConfigPayload(
+        { id: 'custom_probe', kind: 'gripper', tcp_offset: [0, 0, 0.05] },
+        'unknown_arm_9000'
+      )
+    ).toThrow(/Unknown robot_id/i);
+    expect(() =>
+      computeToolConfigDigestSync(
+        { id: ['s'] as any, kind: 'gripper', tcp_offset: [0, 0, 0.05] },
+        'b601dm'
+      )
+    ).toThrow(/id must be/i);
+    expect(() =>
+      computeToolConfigDigestSync(
+        { id: 123 as any, kind: 'gripper', tcp_offset: [0, 0, 0.05] },
+        'b601dm'
+      )
+    ).toThrow(/id must be/i);
+
+    // 2. M7: sync_tool_packs_and_bundles normalizes robot aliases consistently with toolDigest.ts
+    expect(normalizeRobotAlias('rebot_b601dm')).toBe('b601dm');
+    expect(normalizeRobotAlias('rebot_b601_rs')).toBe('b601rs');
+    expect(normalizeRobotAlias('so-arm101')).toBe('so101');
+    expect(normalizeRobotAlias('so_arm100')).toBe('so100');
+
+    // 3. m2: atomicWriteBundleFiles rolls back earlier files cleanly if a later rename fails
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rebot-r7-m2-'));
+    try {
+      const f1 = path.join(tmpRoot, 'b1.json');
+      const f2 = path.join(tmpRoot, 'b2.json');
+      fs.writeFileSync(f1, '{"v":1}\n');
+      fs.writeFileSync(f2, '{"v":1}\n');
+      const flakyFs = {
+        ...fs,
+        renameSync(src: fs.PathLike, dst: fs.PathLike) {
+          if (String(dst) === f2 && !String(src).includes('.bak-')) {
+            throw new Error('ENOSPC simulated rename failure on b2');
+          }
+          return fs.renameSync(src, dst);
+        },
+      };
+      expect(() =>
+        atomicWriteBundleFiles(
+          [
+            { name: 'b1', path: f1, content: '{"v":2}\n' },
+            { name: 'b2', path: f2, content: '{"v":2}\n' },
+          ],
+          flakyFs as typeof fs
+        )
+      ).toThrow(/ENOSPC simulated rename failure/);
+      expect(fs.readFileSync(f1, 'utf8')).toBe('{"v":1}\n');
+      expect(fs.readFileSync(f2, 'utf8')).toBe('{"v":1}\n');
+      expect(fs.readdirSync(tmpRoot).sort()).toEqual(['b1.json', 'b2.json']);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+
+    // 4. M6: recompileBundleScene retains top-level bundle.tool_manifest & extra_check_points_end_m
+    // even when tool_packs[id] carries only tool_xml without nested tool_manifest
+    const pcbBundlePath = path.resolve(BUNDLES_DIR, 'template_pcb', 'bundle.json');
+    const baseBundle = JSON.parse(fs.readFileSync(pcbBundlePath, 'utf8')) as BundleFile;
+    const finrayManifest = JSON.parse(
+      fs.readFileSync(path.join(COMPANION_TOOLS_DIR, 'soft_finray_gripper', 'tool.json'), 'utf8')
+    );
+    const finrayXml = fs.readFileSync(
+      path.join(COMPANION_TOOLS_DIR, 'soft_finray_gripper', 'tool.xml'),
+      'utf8'
+    );
+    const topManifestBundle: BundleFile = structuredClone(baseBundle);
+    topManifestBundle.tool_id = 'soft_finray_gripper';
+    topManifestBundle.tool_manifest = {
+      ...finrayManifest,
+      armd: {
+        ...finrayManifest.armd,
+        extra_check_points_end_m: [[0.14, 0.0, 0.03]],
+      },
+    };
+    topManifestBundle.tool_packs = {
+      default: { tool_preset: 'default' },
+      soft_finray_gripper: {
+        tool_xml: finrayXml,
+      } as any,
+    };
+    const worker = new PhysicsEngineWorker();
+    await worker.init('./public');
+    await worker.loadBundle(topManifestBundle, 42);
+    await (worker as any).recompileBundleScene('soft_finray_gripper', topManifestBundle.scene_world_xml, 42);
+    const afterRecompileManifest = (worker as any).currentBundle?.tool_manifest;
+    expect(afterRecompileManifest?.id).toBe('soft_finray_gripper');
+    expect(afterRecompileManifest?.armd?.extra_check_points_end_m).toEqual([[0.14, 0.0, 0.03]]);
+
+    // 5. M1, M2, M3, M5, B1, B2 on ArmdLiveAdapter
+    const origFetch = globalThis.fetch;
+    const origWs = (globalThis as any).WebSocket;
+
+    const finrayDigest = await computeToolConfigDigest(finrayManifest, 'b601dm', null, { toolXml: finrayXml });
+    const coffeeBundle = JSON.parse(
+      fs.readFileSync(path.resolve(BUNDLES_DIR, 'template_coffee', 'bundle.json'), 'utf8')
+    ) as BundleFile;
+    const finrayCoffee: BundleFile = structuredClone(coffeeBundle);
+    finrayCoffee.tool_id = 'soft_finray_gripper';
+    finrayCoffee.tool_manifest = { ...finrayManifest, config_digest: finrayDigest };
+    (finrayCoffee as any).tool_packs = {
+      ...(finrayCoffee as any).tool_packs,
+      soft_finray_gripper: { config_digest: finrayDigest, tool_manifest: finrayCoffee.tool_manifest, tool_xml: finrayXml },
+    };
+    const finrayPcb: BundleFile = structuredClone(baseBundle);
+    finrayPcb.tool_id = 'soft_finray_gripper';
+    finrayPcb.tool_manifest = { ...finrayManifest, config_digest: finrayDigest };
+    (finrayPcb as any).tool_packs = {
+      ...(finrayPcb as any).tool_packs,
+      soft_finray_gripper: { config_digest: finrayDigest, tool_manifest: finrayCoffee.tool_manifest, tool_xml: finrayXml },
+    };
+
+    const wsSent: any[] = [];
+    const wsInstances: any[] = [];
+    let activeBundleRef = finrayCoffee;
+    let activateMode: 'ok' | 'neterr' | 'hang_err_json' = 'ok';
+    let estopHttpStatus = 200;
+    let holdObsForCommand = false;
+    const obsWaiters: Array<() => void> = [];
+    let partialObsMode = false;
+
+    class MockWsR7 {
+      static OPEN = 1;
+      readyState = 1;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: any) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(public url: string) {
+        wsInstances.push(this);
+        queueMicrotask(() => this.onopen?.());
+      }
+      send(raw: string) {
+        const msg = JSON.parse(raw);
+        wsSent.push(msg);
+        if (msg.type === 'acquire_lease') {
+          queueMicrotask(() => {
+            this.onmessage?.({ data: JSON.stringify({ type: 'lease_granted', seq: msg.seq, generation: 9, client_id: msg.client_id }) });
+          });
+        } else if (msg.type === 'command') {
+          queueMicrotask(() => {
+            this.onmessage?.({ data: JSON.stringify({ type: 'command_ack', request_id: msg.request_id, ok: true }) });
+          });
+        }
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+
+    (globalThis as any).WebSocket = MockWsR7;
+    globalThis.fetch = (async (input: any, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input?.url || '';
+      if (urlStr.includes('api/v1/safety/describe')) {
+        return new Response(JSON.stringify({ device: { follower: 'sim' } }), { status: 200 });
+      }
+      if (urlStr.includes('api/v1/safety/e_stop')) {
+        return new Response(JSON.stringify({ code: estopHttpStatus === 403 ? 'OPERATOR_REQUIRED' : 'OK' }), { status: estopHttpStatus });
+      }
+      if (urlStr.includes('api/v1/sandbox/activate')) {
+        if (activateMode === 'neterr') {
+          throw new Error('ECONNRESET lost activate response');
+        }
+        if (activateMode === 'hang_err_json') {
+          return {
+            ok: false,
+            status: 500,
+            statusText: 'Internal Error',
+            json: () =>
+              new Promise((_res, rej) => {
+                init?.signal?.addEventListener(
+                  'abort',
+                  () => rej(Object.assign(new Error('Aborted'), { name: 'AbortError' })),
+                  { once: true }
+                );
+              }),
+          } as unknown as Response;
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (urlStr.includes('api/v1/sandbox/state')) {
+        if (partialObsMode) {
+          return new Response('', { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({
+            mode: 'sim',
+            active_scene: activeBundleRef.scene_id,
+            active_tool: activeBundleRef.tool_id,
+            io: { leaked_a: true },
+          }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('api/v1/sandbox/bundle')) {
+        return new Response(
+          JSON.stringify({
+            active_scene: activeBundleRef.scene_id,
+            active_tool: activeBundleRef.tool_id,
+            robot: 'b601dm',
+            tool_manifest: activeBundleRef.tool_manifest,
+            tool_xml: finrayXml,
+          }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('api/v1/observation/schema')) {
+        return new Response(
+          JSON.stringify({
+            active_tool: {
+              schema_version: 1,
+              id: 'soft_finray_gripper',
+              is_stock: false,
+              kind: 'gripper',
+              tcp_offset_m: finrayManifest.tcp_offset,
+              config_digest: finrayDigest,
+              commissioning_required: false,
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (urlStr.includes('api/v1/observation')) {
+        if (holdObsForCommand) {
+          await new Promise<void>((res) => {
+            obsWaiters.push(res);
+          });
+        }
+        return new Response(
+          JSON.stringify(
+            partialObsMode
+              ? { epoch_id: 1, positions: [0.1, 0, 0, 0, 0, 1.5, 0] }
+              : {
+                  epoch_id: 1,
+                  positions: [0, 0, 0, 0, 0, 1.5708, 0],
+                  tcp: [0.2, 0.1, 0.3],
+                  objects: { cup: [0.2, 0, 0.05] },
+                  task: { stage: 'old_a' },
+                  io: { leaked_a: true },
+                }
+          ),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as any;
+
+    try {
+      const adapter = new ArmdLiveAdapter();
+      await adapter.init('http://127.0.0.1:8765');
+      await adapter.loadBundle(finrayCoffee, 42);
+
+      // M5: Populate latestSnapshot under bundle A, switch to bundle B, receive partial WS + HTTP obs -> ZERO old A fields leak
+      await adapter.getSnapshot();
+      wsInstances[0].onmessage({
+        data: JSON.stringify({
+          positions: [0, 0, 0, 0, 0, 1.57, 0],
+          objects: { cup: [0.2, 0, 0.05] },
+          task: { stage: 'old_a' },
+          io: { leaked_a: true },
+        }),
+      });
+      expect((adapter as any).latestSnapshot?.io?.leaked_a).toBe(true);
+      await adapter.loadBundle(finrayPcb, 42, { skipRemoteActivate: true });
+      partialObsMode = true;
+      wsInstances[0].onmessage({ data: JSON.stringify({ positions: [0.1, 0, 0, 0, 0, 1.5, 0] }) });
+      expect((adapter as any).latestSnapshot?.io).toEqual({});
+      expect((adapter as any).latestSnapshot?.objects).toEqual({});
+      expect((adapter as any).latestSnapshot?.task).toBeNull();
+      const snapB = await adapter.getSnapshot();
+      expect(snapB?.io).toEqual({});
+      expect(snapB?.objects).toEqual({});
+      expect(snapB?.task).toBeNull();
+      partialObsMode = false;
+      activeBundleRef = finrayCoffee;
+      await adapter.loadBundle(finrayCoffee, 42);
+
+      // M1: 2 late lease_granted frames trigger 2 compensating release_leases; after acquiring lease 9,
+      // 2 bare lease_released ACKs + 1 spurious bare lease_released leave lease 9 & heartbeat intact!
+      wsInstances[0].onmessage({ data: JSON.stringify({ type: 'lease_granted', seq: 9991, generation: 2 }) });
+      wsInstances[0].onmessage({ data: JSON.stringify({ type: 'lease_granted', seq: 9992, generation: 3 }) });
+      await adapter.acquireLease(false);
+      expect(adapter.getGeneration()).toBe(9);
+      wsInstances[0].onmessage({ data: JSON.stringify({ type: 'lease_released' }) });
+      wsInstances[0].onmessage({ data: JSON.stringify({ type: 'lease_released' }) });
+      wsInstances[0].onmessage({ data: JSON.stringify({ type: 'lease_released' }) });
+      expect(adapter.getGeneration()).toBe(9);
+      expect((adapter as any).heartbeatTimer).not.toBeNull();
+      await adapter.releaseLease();
+      wsInstances[0].onmessage({ data: JSON.stringify({ type: 'lease_released' }) });
+      expect(adapter.getGeneration()).toBe(0);
+      expect((adapter as any).heartbeatTimer).toBeNull();
+
+      // M2 + M3: Network error during activate sets remoteBundleNeedsSync=true & clears confirmedSimIdentity while keeping P0-T0.4 confirmedBundle;
+      // and activeActivateAbortCtl is cleaned up even if !res.ok json() body read aborts
+      await adapter.runSandboxBlocksLive(
+        [{ id: 'm0', kind: 'move_pose', pose: 'scan' }],
+        { programId: 'template_coffee', toolId: 'soft_finray_gripper', speedScale: 0.3, keepoutActive: false }
+      );
+      expect((adapter as any).confirmedSimIdentity).not.toBeNull();
+      activateMode = 'neterr';
+      await expect(adapter.loadBundle(finrayPcb, 42)).rejects.toThrow(/ECONNRESET/);
+      expect(adapter.getConfirmedBundle()?.scene_id).toBe(coffeeBundle.scene_id);
+      expect((adapter as any).confirmedSimIdentity).toBeNull();
+      expect((adapter as any).remoteBundleNeedsSync).toBe(true);
+      activateMode = 'hang_err_json';
+      const hungJsonP = adapter.loadBundle(finrayPcb, 42);
+      await new Promise((r) => setTimeout(r, 15));
+      (adapter as any).activeActivateAbortCtl?.abort();
+      await expect(hungJsonP).rejects.toMatchObject({ code: 'CONNECTION' });
+      expect((adapter as any).activeActivateAbortCtl).toBeNull();
+      activateMode = 'ok';
+      await adapter.loadBundle(finrayCoffee, 42);
+
+      // B1: Failing run A entering catch cleanup does NOT send /api/v1/motion/stop if run B already owns activeRunOwnerId
+      await adapter.setConfig({
+        programId: 'template_coffee',
+        toolId: 'soft_finray_gripper',
+        speedScale: 0.3,
+        keepoutActive: false,
+      });
+      await adapter.stop(adapter.getEndpointGeneration(), 999999);
+      let holdHomeRejectA = true;
+      let rejectHomeA: (() => void) | null = null;
+      const wsOrigSend = MockWsR7.prototype.send;
+      MockWsR7.prototype.send = function (raw: string) {
+        const m = JSON.parse(raw);
+        if (m.type === 'command' && m.path === '/api/v1/motion/home' && holdHomeRejectA) {
+          wsSent.push(m);
+          holdHomeRejectA = false;
+          rejectHomeA = () => {
+            this.onmessage?.({
+              data: JSON.stringify({
+                type: 'command_reject',
+                request_id: m.request_id,
+                ok: false,
+                code: 'ACTION_FAILED',
+                message: 'Home failed',
+              }),
+            });
+          };
+          return;
+        }
+        return wsOrigSend.call(this, raw);
+      };
+      try {
+        const runAFailP = adapter.runCycle();
+        await new Promise((r) => setTimeout(r, 15));
+        const runBActiveP = adapter.runSandboxBlocksLive(
+          [{ id: 'b_takeover', kind: 'move_pose', pose: 'scan' }],
+          { programId: 'template_coffee', toolId: 'soft_finray_gripper', speedScale: 0.3, keepoutActive: false }
+        );
+        await new Promise((r) => setTimeout(r, 15));
+        const wsBeforeAReject = wsSent.length;
+        rejectHomeA?.();
+        const runAFailRes = await runAFailP;
+        const runBRes = await runBActiveP;
+        expect(runAFailRes.success).toBe(false);
+        expect(runBRes.success).toBe(true);
+        const sentByAFail = wsSent.slice(wsBeforeAReject);
+        expect(sentByAFail.filter((m) => m.path === '/api/v1/motion/stop')).toHaveLength(0);
+      } finally {
+        MockWsR7.prototype.send = wsOrigSend;
+      }
+
+      // B2: emergencyStop() (even when HTTP safety/e_stop returns 403 OPERATOR_REQUIRED) invalidates in-flight moveToPose & runSandboxBlocksLive
+      // so neither emits /api/v1/torque or /api/v1/action/move_to_pose
+      (adapter as any).epochSeen = false;
+      holdObsForCommand = true;
+      estopHttpStatus = 403;
+      const wsBeforeB2 = wsSent.length;
+      const movePreviewP = adapter.moveToPose('scan', 0.25, {
+        expectedToolId: 'soft_finray_gripper',
+        expectedToolManifest: finrayCoffee.tool_manifest,
+        expectedToolXml: finrayXml,
+        robotId: 'b601dm',
+      });
+      const firstCycleP = adapter.runSandboxBlocksLive(
+        [{ id: 's1', kind: 'move_pose', pose: 'scan' }],
+        { programId: 'template_coffee', toolId: 'soft_finray_gripper', speedScale: 0.3, keepoutActive: false }
+      );
+      await new Promise((r) => setTimeout(r, 15));
+      await expect(adapter.emergencyStop()).rejects.toMatchObject({ code: 'OPERATOR_REQUIRED' });
+      holdObsForCommand = false;
+      obsWaiters.splice(0).forEach((fn) => fn());
+      await expect(movePreviewP).rejects.toMatchObject({ code: 'PLAN_STALE' });
+      const firstCycleRes = await firstCycleP;
+      expect(firstCycleRes.success).toBe(false);
+      expect(firstCycleRes.code).toBe('PLAN_STALE');
+      const sentAfterEstop = wsSent.slice(wsBeforeB2);
+      expect(sentAfterEstop.filter((m) => m.path === '/api/v1/torque' || m.path === '/api/v1/action/move_to_pose')).toHaveLength(0);
+
+      estopHttpStatus = 200;
+      await adapter.destroy();
+    } finally {
+      globalThis.fetch = origFetch;
+      (globalThis as any).WebSocket = origWs;
+    }
+  }, 20000);
 });

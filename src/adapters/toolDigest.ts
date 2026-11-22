@@ -486,6 +486,9 @@ export function resolveEffectiveToolTcpOffset(
   _toolXml?: string | null,
   expectedToolId?: string | null
 ): [number, number, number] {
+  if (manifest?.id !== undefined && manifest?.id !== null && typeof manifest.id !== 'string') {
+    throw new Error(`tool manifest id must be a string, got ${JSON.stringify(manifest.id)}`);
+  }
   const manifestId = typeof manifest?.id === 'string' ? manifest.id.trim() : '';
   const packId = typeof expectedToolId === 'string' ? expectedToolId.trim() : '';
   if (packId && manifestId && manifestId !== packId) {
@@ -527,7 +530,10 @@ export function validateReservedDefaultTool(opts: {
   }
   validateManifestCollectionTypes(m);
   if (m.id !== undefined && m.id !== null) {
-    const id = String(m.id).trim();
+    if (typeof m.id !== 'string') {
+      throw new Error(`Reserved tool 'default' manifest id must be a string, got ${JSON.stringify(m.id)}`);
+    }
+    const id = m.id.trim();
     if (id.length > 0 && id !== 'default') {
       throw new Error(`Reserved tool 'default' manifest id must be 'default', got '${id}'`);
     }
@@ -1180,8 +1186,17 @@ export function canonicalToolConfigPayload(
   if (!robot) {
     throw new Error('robot_id must be a non-empty string');
   }
+  if (!KNOWN_CANONICAL_ROBOTS.has(robot)) {
+    throw new Error(`Unknown robot_id '${String(robotId)}'`);
+  }
 
-  const toolId = String(manifest.id || 'default').trim() || 'default';
+  let toolId = 'default';
+  if (manifest.id !== undefined && manifest.id !== null) {
+    if (typeof manifest.id !== 'string' || !manifest.id.trim()) {
+      throw new Error(`tool manifest id must be a non-empty string, got ${JSON.stringify(manifest.id)}`);
+    }
+    toolId = manifest.id.trim();
+  }
   const kind = validateToolKind(manifest.kind);
   validateToolAttachBody(manifest.attach_body);
   validateToolRobots(manifest.robots, robot, toolId);

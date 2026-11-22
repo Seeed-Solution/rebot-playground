@@ -44,6 +44,104 @@ const ARMD_BIN = path.resolve(process.env.ARMD_BIN || DEFAULT_ARMD_BIN);
 const SYNCED_B601_TOOL_IDS = ['screwdriver', 'wide_cup_gripper', 'soft_finray_gripper', 'suction'];
 const TOOL_DIGEST_RE = /^v1:[0-9a-f]{64}$/;
 
+export function normalizeRobotAlias(rawRobotId) {
+  const key = String(rawRobotId ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/-/g, '_');
+  switch (key) {
+    case 'rebot_b601dm':
+    case 'b601dm':
+    case 'rebot_dm':
+      return 'b601dm';
+    case 'rebot_b601_rs':
+    case 'rebot_b601rs':
+    case 'b601rs':
+    case 'b601_rs':
+    case 'rebot_rs':
+      return 'b601rs';
+    case 'so_arm101':
+    case 'so101':
+      return 'so101';
+    case 'so_arm100':
+    case 'so100':
+      return 'so100';
+    default:
+      return String(rawRobotId ?? '').trim();
+  }
+}
+
+export function atomicWriteBundleFiles(pendingWrites, fsOps = fs) {
+  const staged = [];
+  try {
+    for (let idx = 0; idx < pendingWrites.length; idx++) {
+      const w = pendingWrites[idx];
+      const tmpPath = `${w.path}.tmp-${process.pid}-${idx}`;
+      const bakPath = `${w.path}.bak-${process.pid}-${idx}`;
+      const hadOriginal = fsOps.existsSync(w.path);
+      fsOps.writeFileSync(tmpPath, w.content);
+      staged.push({
+        name: w.name,
+        targetPath: w.path,
+        tmpPath,
+        bakPath,
+        hadOriginal,
+        backupCreated: false,
+        overwritten: false,
+      });
+    }
+  } catch (err) {
+    for (const s of staged) {
+      try {
+        if (fsOps.existsSync(s.tmpPath)) fsOps.unlinkSync(s.tmpPath);
+      } catch (_) {}
+    }
+    throw err;
+  }
+
+  try {
+    for (const s of staged) {
+      if (s.hadOriginal) {
+        fsOps.copyFileSync(s.targetPath, s.bakPath);
+        s.backupCreated = true;
+      }
+      fsOps.renameSync(s.tmpPath, s.targetPath);
+      s.overwritten = true;
+    }
+  } catch (err) {
+    for (let i = staged.length - 1; i >= 0; i--) {
+      const s = staged[i];
+      if (s.overwritten) {
+        if (s.backupCreated) {
+          try {
+            fsOps.renameSync(s.bakPath, s.targetPath);
+          } catch (_) {}
+        } else {
+          try {
+            if (fsOps.existsSync(s.targetPath)) fsOps.unlinkSync(s.targetPath);
+          } catch (_) {}
+        }
+      } else if (s.backupCreated) {
+        try {
+          if (fsOps.existsSync(s.bakPath)) fsOps.unlinkSync(s.bakPath);
+        } catch (_) {}
+      }
+      try {
+        if (fsOps.existsSync(s.tmpPath)) fsOps.unlinkSync(s.tmpPath);
+      } catch (_) {}
+    }
+    throw err;
+  }
+
+  for (const s of staged) {
+    if (s.backupCreated) {
+      try {
+        if (fsOps.existsSync(s.bakPath)) fsOps.unlinkSync(s.bakPath);
+      } catch (_) {}
+    }
+  }
+}
+
 function queryArmdToolInfo(manifestPath, toolId, robotId) {
   let stdout;
   try {
@@ -111,180 +209,189 @@ function stabilizeCoffeeCylinders(xml) {
   return out;
 }
 
-if (!fs.existsSync(TOOLS_DIR)) {
-  throw new Error(`Canonical tools directory does not exist: ${TOOLS_DIR}`);
-}
-if (!fs.existsSync(ARMD_BIN)) {
-  throw new Error(`Rust armd binary does not exist at ${ARMD_BIN} (set ARMD_BIN to override)`);
-}
-
-const canonicalPacks = new Map();
-const toolInfoCache = new Map();
-for (const toolId of SYNCED_B601_TOOL_IDS) {
-  const pack = loadCanonicalToolPack(toolId);
-  canonicalPacks.set(toolId, pack);
-  const b601dmInfo = queryArmdToolInfo(pack.manifestPath, toolId, 'b601dm');
-  toolInfoCache.set(`${toolId}:b601dm`, b601dmInfo);
-  console.log(`[armd --tool-info b601dm] ${toolId}: config_digest=${b601dmInfo.config_digest}`);
-}
-
-const bundlesDir = path.resolve('public/bundles');
-const bundleNames = fs
-  .readdirSync(bundlesDir)
-  .filter((f) => fs.statSync(path.join(bundlesDir, f)).isDirectory())
-  .sort();
-
-const pendingWrites = [];
-
-for (const name of bundleNames) {
-  const p = path.join(bundlesDir, name, 'bundle.json');
-  if (!fs.existsSync(p)) continue;
-  const bundle = JSON.parse(fs.readFileSync(p, 'utf8'));
-
-  if (Object.prototype.hasOwnProperty.call(bundle, 'tool_packs')) {
-    if (!bundle.tool_packs || typeof bundle.tool_packs !== 'object' || Array.isArray(bundle.tool_packs)) {
-      throw new Error(`Invalid bundle.tool_packs in ${p}: expected plain object`);
-    }
+export function runSyncCli() {
+  if (!fs.existsSync(TOOLS_DIR)) {
+    throw new Error(`Canonical tools directory does not exist: ${TOOLS_DIR}`);
+  }
+  if (!fs.existsSync(ARMD_BIN)) {
+    throw new Error(`Rust armd binary does not exist at ${ARMD_BIN} (set ARMD_BIN to override)`);
   }
 
-  const isB601 = bundle.robot === 'b601dm' || bundle.robot === 'b601rs';
-  if (isB601) {
-    if (!bundle.tool_packs) {
-      bundle.tool_packs = { default: { tool_preset: 'default' } };
-    } else if (!Object.prototype.hasOwnProperty.call(bundle.tool_packs, 'default') || !bundle.tool_packs.default) {
-      bundle.tool_packs.default = { tool_preset: 'default' };
-    }
+  const canonicalPacks = new Map();
+  const toolInfoCache = new Map();
+  for (const toolId of SYNCED_B601_TOOL_IDS) {
+    const pack = loadCanonicalToolPack(toolId);
+    canonicalPacks.set(toolId, pack);
+    const b601dmInfo = queryArmdToolInfo(pack.manifestPath, toolId, 'b601dm');
+    toolInfoCache.set(`${toolId}:b601dm`, b601dmInfo);
+    console.log(`[armd --tool-info b601dm] ${toolId}: config_digest=${b601dmInfo.config_digest}`);
+  }
 
-    for (const [toolId, pack] of canonicalPacks.entries()) {
-      const robots = Array.isArray(pack.manifest.robots) ? pack.manifest.robots : [];
-      if (robots.length > 0 && !robots.includes(bundle.robot)) {
-        if (Object.prototype.hasOwnProperty.call(bundle.tool_packs, toolId)) {
-          delete bundle.tool_packs[toolId];
+  const bundlesDir = path.resolve('public/bundles');
+  const bundleNames = fs
+    .readdirSync(bundlesDir)
+    .filter((f) => fs.statSync(path.join(bundlesDir, f)).isDirectory())
+    .sort();
+
+  const pendingWrites = [];
+
+  return (async () => {
+    for (const name of bundleNames) {
+      const p = path.join(bundlesDir, name, 'bundle.json');
+      if (!fs.existsSync(p)) continue;
+      const bundle = JSON.parse(fs.readFileSync(p, 'utf8'));
+
+      if (Object.prototype.hasOwnProperty.call(bundle, 'tool_packs')) {
+        if (!bundle.tool_packs || typeof bundle.tool_packs !== 'object' || Array.isArray(bundle.tool_packs)) {
+          throw new Error(`Invalid bundle.tool_packs in ${p}: expected plain object`);
         }
-        continue;
       }
-      const cacheKey = `${toolId}:${bundle.robot}`;
-      const info = toolInfoCache.get(cacheKey) ?? queryArmdToolInfo(pack.manifestPath, toolId, bundle.robot);
-      toolInfoCache.set(cacheKey, info);
-      const manifestWithDigest = {
-        ...structuredClone(pack.manifest),
-        config_digest: info.config_digest,
-      };
-      bundle.tool_packs[toolId] = {
-        config_digest: info.config_digest,
-        tool_manifest: manifestWithDigest,
-        tool_xml: pack.xml,
-      };
-    }
 
-    if (
-      typeof bundle.tool_id === 'string' &&
-      bundle.tool_id !== 'default' &&
-      !Object.prototype.hasOwnProperty.call(bundle.tool_packs, bundle.tool_id)
-    ) {
-      throw new Error(`Bundle ${name} active tool_id '${bundle.tool_id}' is not supported for robot '${bundle.robot}'`);
-    }
+      const normalizedBundleRobot = normalizeRobotAlias(bundle.robot);
+      const isB601 = normalizedBundleRobot === 'b601dm' || normalizedBundleRobot === 'b601rs';
+      if (isB601) {
+        if (!bundle.tool_packs) {
+          bundle.tool_packs = { default: { tool_preset: 'default' } };
+        } else if (!Object.prototype.hasOwnProperty.call(bundle.tool_packs, 'default') || !bundle.tool_packs.default) {
+          bundle.tool_packs.default = { tool_preset: 'default' };
+        }
 
-    if (typeof bundle.tool_id === 'string' && bundle.tool_packs[bundle.tool_id]?.tool_manifest) {
-      bundle.tool_manifest = structuredClone(bundle.tool_packs[bundle.tool_id].tool_manifest);
-    }
-  } else if (bundle.tool_packs) {
-    for (const [toolId, pack] of canonicalPacks.entries()) {
-      const robots = Array.isArray(pack.manifest.robots) ? pack.manifest.robots : [];
+        for (const [toolId, pack] of canonicalPacks.entries()) {
+          const robots = Array.isArray(pack.manifest.robots) ? pack.manifest.robots.map(normalizeRobotAlias) : [];
+          if (robots.length > 0 && !robots.includes(normalizedBundleRobot)) {
+            if (Object.prototype.hasOwnProperty.call(bundle.tool_packs, toolId)) {
+              delete bundle.tool_packs[toolId];
+            }
+            continue;
+          }
+          const cacheKey = `${toolId}:${normalizedBundleRobot}`;
+          const info =
+            toolInfoCache.get(cacheKey) ?? queryArmdToolInfo(pack.manifestPath, toolId, normalizedBundleRobot);
+          toolInfoCache.set(cacheKey, info);
+          const manifestWithDigest = {
+            ...structuredClone(pack.manifest),
+            config_digest: info.config_digest,
+          };
+          bundle.tool_packs[toolId] = {
+            config_digest: info.config_digest,
+            tool_manifest: manifestWithDigest,
+            tool_xml: pack.xml,
+          };
+        }
+
+        if (
+          typeof bundle.tool_id === 'string' &&
+          bundle.tool_id !== 'default' &&
+          !Object.prototype.hasOwnProperty.call(bundle.tool_packs, bundle.tool_id)
+        ) {
+          throw new Error(
+            `Bundle ${name} active tool_id '${bundle.tool_id}' is not supported for robot '${bundle.robot}'`
+          );
+        }
+
+        if (typeof bundle.tool_id === 'string' && bundle.tool_packs[bundle.tool_id]?.tool_manifest) {
+          bundle.tool_manifest = structuredClone(bundle.tool_packs[bundle.tool_id].tool_manifest);
+        }
+      } else if (bundle.tool_packs) {
+        for (const [toolId, pack] of canonicalPacks.entries()) {
+          const robots = Array.isArray(pack.manifest.robots) ? pack.manifest.robots.map(normalizeRobotAlias) : [];
+          if (
+            robots.length > 0 &&
+            !robots.includes(normalizedBundleRobot) &&
+            Object.prototype.hasOwnProperty.call(bundle.tool_packs, toolId)
+          ) {
+            delete bundle.tool_packs[toolId];
+          }
+        }
+      }
+
+      if (bundle.tool_packs) {
+        if (
+          typeof bundle.tool_id === 'string' &&
+          bundle.tool_id !== 'default' &&
+          !Object.prototype.hasOwnProperty.call(bundle.tool_packs, bundle.tool_id)
+        ) {
+          throw new Error(
+            `Bundle ${name} active tool_id '${bundle.tool_id}' is not supported or missing in tool_packs for robot '${bundle.robot}'`
+          );
+        }
+        if (bundle.tool_manifest && typeof bundle.tool_manifest === 'object' && !Array.isArray(bundle.tool_manifest)) {
+          const topId = typeof bundle.tool_manifest.id === 'string' ? bundle.tool_manifest.id.trim() : '';
+          if (topId && topId !== 'default' && !Object.prototype.hasOwnProperty.call(bundle.tool_packs, topId)) {
+            throw new Error(
+              `Bundle ${name} top-level tool_manifest.id '${topId}' is dangling after pruning for robot '${bundle.robot}'`
+            );
+          }
+          if (
+            typeof bundle.tool_id === 'string' &&
+            bundle.tool_id.trim().length > 0 &&
+            topId &&
+            topId !== bundle.tool_id.trim()
+          ) {
+            throw new Error(
+              `Bundle ${name} top-level tool_manifest.id '${topId}' conflicts with active tool_id '${bundle.tool_id}'`
+            );
+          }
+        }
+      }
+
+      if (name === 'level1_coffee' || name === 'level2_speed' || name === 'template_coffee') {
+        if (bundle.scene_world_xml) {
+          bundle.scene_world_xml = stabilizeCoffeeCylinders(bundle.scene_world_xml);
+        }
+      }
+
+      const activeToolId = typeof bundle.tool_id === 'string' ? bundle.tool_id.trim() : '';
+      const activePack = activeToolId ? bundle.tool_packs?.[activeToolId] : null;
       if (
-        robots.length > 0 &&
-        !robots.includes(bundle.robot) &&
-        Object.prototype.hasOwnProperty.call(bundle.tool_packs, toolId)
+        bundle.base_xml &&
+        bundle.scene_world_xml &&
+        activeToolId &&
+        activeToolId !== 'default' &&
+        (activePack?.tool_xml || activePack?.tool_preset)
       ) {
-        delete bundle.tool_packs[toolId];
+        const callJson = await getArmdWasmCallJson();
+        const composeRes = callJson({
+          op: 'compose_mjcf',
+          base_xml: bundle.base_xml,
+          scene_world_xml: bundle.scene_world_xml,
+          tool_manifest: activePack.tool_manifest ?? bundle.tool_manifest,
+          tool_xml: activePack.tool_xml,
+          tool_preset: activePack.tool_preset,
+        });
+        const composedXml = composeRes?.mjcf_xml || composeRes?.xml;
+        if (!composeRes?.ok || typeof composedXml !== 'string' || !composedXml.trim()) {
+          throw new Error(
+            `WASM compose_mjcf failed for bundle '${name}' (tool='${activeToolId}'): ${composeRes?.message || composeRes?.code || 'unknown error'}`
+          );
+        }
+        bundle.mjcf_xml = composedXml;
+      } else if (name === 'level1_coffee' || name === 'level2_speed' || name === 'template_coffee') {
+        if (bundle.mjcf_xml) {
+          bundle.mjcf_xml = stabilizeCoffeeCylinders(bundle.mjcf_xml);
+        }
       }
-    }
-  }
 
-  if (bundle.tool_packs) {
-    if (
-      typeof bundle.tool_id === 'string' &&
-      bundle.tool_id !== 'default' &&
-      !Object.prototype.hasOwnProperty.call(bundle.tool_packs, bundle.tool_id)
-    ) {
-      throw new Error(
-        `Bundle ${name} active tool_id '${bundle.tool_id}' is not supported or missing in tool_packs for robot '${bundle.robot}'`
-      );
+      pendingWrites.push({
+        name,
+        path: p,
+        content: JSON.stringify(bundle, null, 2) + '\n',
+      });
     }
-    if (bundle.tool_manifest && typeof bundle.tool_manifest === 'object' && !Array.isArray(bundle.tool_manifest)) {
-      const topId = typeof bundle.tool_manifest.id === 'string' ? bundle.tool_manifest.id.trim() : '';
-      if (topId && topId !== 'default' && !Object.prototype.hasOwnProperty.call(bundle.tool_packs, topId)) {
-        throw new Error(
-          `Bundle ${name} top-level tool_manifest.id '${topId}' is dangling after pruning for robot '${bundle.robot}'`
-        );
-      }
-      if (
-        typeof bundle.tool_id === 'string' &&
-        bundle.tool_id.trim().length > 0 &&
-        topId &&
-        topId !== bundle.tool_id.trim()
-      ) {
-        throw new Error(
-          `Bundle ${name} top-level tool_manifest.id '${topId}' conflicts with active tool_id '${bundle.tool_id}'`
-        );
-      }
-    }
-  }
 
-  if (name === 'level1_coffee' || name === 'level2_speed' || name === 'template_coffee') {
-    if (bundle.scene_world_xml) {
-      bundle.scene_world_xml = stabilizeCoffeeCylinders(bundle.scene_world_xml);
+    atomicWriteBundleFiles(pendingWrites, fs);
+    for (const w of pendingWrites) {
+      console.log(`Updated bundle ${w.name} (tools from ${TOOLS_DIR})`);
     }
-  }
-
-  const activeToolId = typeof bundle.tool_id === 'string' ? bundle.tool_id.trim() : '';
-  const activePack = activeToolId ? bundle.tool_packs?.[activeToolId] : null;
-  if (
-    bundle.base_xml &&
-    bundle.scene_world_xml &&
-    activeToolId &&
-    activeToolId !== 'default' &&
-    (activePack?.tool_xml || activePack?.tool_preset)
-  ) {
-    const callJson = await getArmdWasmCallJson();
-    const composeRes = callJson({
-      op: 'compose_mjcf',
-      base_xml: bundle.base_xml,
-      scene_world_xml: bundle.scene_world_xml,
-      tool_manifest: activePack.tool_manifest ?? bundle.tool_manifest,
-      tool_xml: activePack.tool_xml,
-      tool_preset: activePack.tool_preset,
-    });
-    const composedXml = composeRes?.mjcf_xml || composeRes?.xml;
-    if (!composeRes?.ok || typeof composedXml !== 'string' || !composedXml.trim()) {
-      throw new Error(
-        `WASM compose_mjcf failed for bundle '${name}' (tool='${activeToolId}'): ${composeRes?.message || composeRes?.code || 'unknown error'}`
-      );
-    }
-    bundle.mjcf_xml = composedXml;
-  } else if (name === 'level1_coffee' || name === 'level2_speed' || name === 'template_coffee') {
-    if (bundle.mjcf_xml) {
-      bundle.mjcf_xml = stabilizeCoffeeCylinders(bundle.mjcf_xml);
-    }
-  }
-
-  pendingWrites.push({
-    name,
-    path: p,
-    content: JSON.stringify(bundle, null, 2) + '\n',
-  });
+  })();
 }
 
-for (const w of pendingWrites) {
-  const tmpPath = `${w.path}.tmp-${process.pid}`;
-  try {
-    fs.writeFileSync(tmpPath, w.content);
-    fs.renameSync(tmpPath, w.path);
-  } catch (err) {
-    try {
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-    } catch (_) {}
-    throw err;
-  }
-  console.log(`Updated bundle ${w.name} (tools from ${TOOLS_DIR})`);
+const isMainScript =
+  typeof process !== 'undefined' &&
+  Array.isArray(process.argv) &&
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMainScript) {
+  await runSyncCli();
 }

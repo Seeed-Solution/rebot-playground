@@ -551,6 +551,8 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
   let leasePreemptHolder: string | null = null;
   let preemptConfirmOpen = false;
   let runAbortCtl: AbortController | null = null;
+  let poseAbortCtl: AbortController | null = null;
+  let activeRunSeq = 0;
   let estopErrorSeq = 0;
   let closed = false;
   const poseBindings = new Map<string, ArmdPoseBinding>();
@@ -1249,6 +1251,9 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
         void (async () => {
           busyPoseName = poseName;
           actionError = null;
+          const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+          poseAbortCtl = ctrl;
+          const startEstopSeq = estopErrorSeq;
           render();
           try {
             const toolPack = resolveWizardToolPack(req.toolId);
@@ -1257,10 +1262,16 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
               expectedToolManifest: toolPack.manifest,
               expectedToolXml: toolPack.xml,
               robotId: req.robot,
+              signal: ctrl?.signal,
             });
           } catch (err) {
-            handleLeaseOrActionError(err);
+            if (estopErrorSeq === startEstopSeq) {
+              handleLeaseOrActionError(err);
+            }
           } finally {
+            if (poseAbortCtl === ctrl) {
+              poseAbortCtl = null;
+            }
             busyPoseName = null;
             if (!closed) render();
           }
@@ -1550,6 +1561,7 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
         return;
       }
       void (async () => {
+        const myRunSeq = ++activeRunSeq;
         runningFirstCycle = true;
         activeRunBlockIdx = 0;
         firstRunResult = null;
@@ -1595,7 +1607,7 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
             handleLeaseOrActionError(err);
           }
         } finally {
-          if (runAbortCtl === ctrl) {
+          if (runAbortCtl === ctrl && myRunSeq === activeRunSeq) {
             runningFirstCycle = false;
             activeRunBlockIdx = null;
             runAbortCtl = null;
@@ -1754,12 +1766,16 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
   };
 
   estopBtn.addEventListener('click', () => {
+    const estopRunSeq = activeRunSeq;
     runAbortCtl?.abort();
+    poseAbortCtl?.abort();
     void adapter.emergencyStop().then(
       () => {
         estopErrorSeq += 1;
         if (!closed) {
-          runningFirstCycle = false;
+          if (estopRunSeq === activeRunSeq) {
+            runningFirstCycle = false;
+          }
           actionError = { code: 'ESTOP', message: 'Emergency stop triggered by operator.' };
           render();
         }
@@ -1767,7 +1783,9 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
       (err: any) => {
         estopErrorSeq += 1;
         if (!closed) {
-          runningFirstCycle = false;
+          if (estopRunSeq === activeRunSeq) {
+            runningFirstCycle = false;
+          }
           actionError = {
             code: String(err?.code || 'ESTOP_FAILED'),
             message:
@@ -1790,6 +1808,7 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
       syncedUrl = null;
       syncedRevision = null;
       runAbortCtl?.abort();
+      poseAbortCtl?.abort();
       if (runningFirstCycle) {
         void adapter.stop().catch(() => {});
       }
@@ -1803,6 +1822,7 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
     unsubRevision?.();
     if (activeWizardClose === close) activeWizardClose = null;
     runAbortCtl?.abort();
+    poseAbortCtl?.abort();
     document.removeEventListener('keydown', onKeyDown);
     backdrop.remove();
     const lockPromise =

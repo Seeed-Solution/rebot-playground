@@ -1798,15 +1798,15 @@ export class PhysicsEngineWorker {
 
     const cleanToolId = validatePackId(toolId || 'default', 'tool_id');
 
-    let toolPack: any = null;
+    const resolvedPackManifest = this.resolveActiveToolManifest(this.currentBundle, cleanToolId);
+    let toolPack: any = resolvedPackManifest ? structuredClone(resolvedPackManifest) : null;
     let toolXml: string | undefined = undefined;
     let toolPreset: string | undefined = undefined;
-    if (this.currentBundle.tool_packs?.[cleanToolId]) {
-      const pack = this.currentBundle.tool_packs[cleanToolId];
-      toolPack = pack.tool_manifest;
-      toolXml = pack.tool_xml;
-      if (!toolXml && pack.tool_preset) {
-        toolPreset = pack.tool_preset;
+    const activePack = this.currentBundle.tool_packs?.[cleanToolId];
+    if (activePack) {
+      toolXml = activePack.tool_xml;
+      if (!toolXml && activePack.tool_preset) {
+        toolPreset = activePack.tool_preset;
       }
     } else if (cleanToolId === 'default' || cleanToolId === 'suction' || cleanToolId === 'screwdriver') {
       toolPreset = cleanToolId;
@@ -2014,8 +2014,8 @@ export class PhysicsEngineWorker {
 
     this.activeToolId = cleanToolId;
     this.inputChannels = candidateInputChannels;
-    if (composeToolManifest) {
-      this.currentBundle.tool_manifest = composeToolManifest;
+    if (toolPack) {
+      this.currentBundle.tool_manifest = activePack?.tool_manifest ? toolPack : composeToolManifest;
     } else {
       this.currentBundle.tool_manifest = composeRes.tool_manifest ?? null;
     }
@@ -9414,7 +9414,7 @@ export class PhysicsEngineWorker {
     if (!topTm) return null;
     const topId = typeof topTm.id === 'string' ? topTm.id.trim() : '';
     const bundleToolId = String(bundle.tool_id ?? '').trim() || 'default';
-    if (!topId || topId === cleanId || bundleToolId === cleanId) {
+    if (topId ? topId === cleanId : bundleToolId === cleanId) {
       return topTm;
     }
     return null;

@@ -1274,6 +1274,117 @@ describe('zipExporter targetLabel & RealArmWizard / Import Modal DOM', () => {
       expect(raceBanner!.textContent).toContain('ESTOP_FAILED');
       expect(raceBanner!.textContent).not.toContain('CANCELLED');
       raceWiz.close();
+
+      // R7 M4 + B2: Pending E-stop from run A MUST NOT clear runningFirstCycle after run B starts;
+      // and E-stop aborts an active pose preview (moveToPose receives signal.aborted === true).
+      let releaseEstopM4: (() => void) | null = null;
+      let releaseRunB: (() => void) | null = null;
+      let runCountM4 = 0;
+      let capturedPoseSignal: AbortSignal | undefined;
+      let releasePosePreview: (() => void) | null = null;
+      const r7Adapter = {
+        ...fakeAdapter,
+        moveToPose: async (_name: string, _speed?: number, mOpts?: any) => {
+          capturedPoseSignal = mOpts?.signal;
+          await new Promise<void>((res) => {
+            releasePosePreview = res;
+          });
+          return { ok: true };
+        },
+        runSandboxBlocksLive: async () => {
+          runCountM4 += 1;
+          if (runCountM4 === 1) {
+            return {
+              success: false,
+              code: 'CANCELLED',
+              message: 'Execution aborted by user.',
+              cycleTimeS: 0.05,
+              simTimeS: 0.05,
+              stagesCompleted: {},
+              collisionOccurred: false,
+              torqueHoldOccurred: false,
+              finalIo: {},
+            };
+          }
+          await new Promise<void>((res) => {
+            releaseRunB = res;
+          });
+          return {
+            success: true,
+            code: null,
+            cycleTimeS: 0.1,
+            simTimeS: 0.1,
+            stagesCompleted: { returned_home: true },
+            collisionOccurred: false,
+            torqueHoldOccurred: false,
+            finalIo: {},
+          };
+        },
+        emergencyStop: async () => {
+          await new Promise<void>((res) => {
+            releaseEstopM4 = res;
+          });
+        },
+      } as unknown as ArmdLiveAdapter;
+      const r7Wiz = openRealArmWizardModal({
+        templateId: 'template_coffee',
+        config: { ...tpl.initialConfig, toolId: 'default', keepoutActive: true },
+        scene: { dividerHeightMm: 50, aoiColumnEnabled: false, shuttleMode: 'off', jitterMm: 0, ngRatePct: 0 },
+        blocks: [{ id: 'd1', kind: 'detect', vision: 'yolo', targetLabel: 'cup' }],
+        baseKeepoutBoxes: baseBoxes,
+        sandboxPassed: true,
+        createAdapter: () => r7Adapter,
+        onExportZip: () => {},
+      });
+      const r7Modal = body.querySelector('[data-testid="real-arm-wizard-modal"]')!;
+      r7Modal.querySelector('[data-testid="wizard-step-1"]')!.click();
+      r7Modal.querySelector('[data-testid="wizard-probe-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      r7Modal.querySelector('[data-testid="wizard-step-2"]')!.click();
+      r7Modal.querySelector('[data-testid="wizard-sync-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      r7Modal.querySelector('[data-testid="wizard-step-3"]')!.click();
+      r7Modal.querySelector('[data-testid="wizard-pose-save-scan"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      r7Modal.querySelector('[data-testid="wizard-pose-save-home"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+
+      // B2 UI: Pose preview passes AbortSignal that E-stop aborts immediately
+      r7Modal.querySelector('[data-testid="wizard-pose-move-scan"]')!.click();
+      await new Promise((r) => setTimeout(r, 10));
+      expect(capturedPoseSignal).toBeDefined();
+      expect(capturedPoseSignal?.aborted).toBe(false);
+      r7Modal.querySelector('[data-testid="wizard-estop-btn"]')!.click();
+      expect(capturedPoseSignal?.aborted).toBe(true);
+      releaseEstopM4?.();
+      releasePosePreview?.();
+      await new Promise((r) => setTimeout(r, 15));
+
+      // M4 UI: Run A -> click E-stop (held) -> Run A settles & user starts Run B -> E-stop A resolves -> Run B stays runningFirstCycle=true!
+      r7Modal.querySelector('[data-testid="wizard-step-4"]')!.click();
+      const r7Ack = r7Modal.querySelector('[data-testid="wizard-safety-ack"]')!;
+      r7Ack.checked = true;
+      r7Ack.dispatchEvent({ type: 'change' });
+      expect((r7Modal.querySelector('[data-testid="wizard-run-first-btn"]') as any).disabled).toBe(false);
+      r7Modal.querySelector('[data-testid="wizard-run-first-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(runCountM4).toBe(1);
+      r7Modal.querySelector('[data-testid="wizard-estop-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      // Run A resolved CANCELLED, so button is enabled to start Run B while E-stop A HTTP is still pending
+      expect((r7Modal.querySelector('[data-testid="wizard-run-first-btn"]') as any).disabled).toBe(false);
+      r7Modal.querySelector('[data-testid="wizard-run-first-btn"]')!.click();
+      await new Promise((r) => setTimeout(r, 15));
+      expect(runCountM4).toBe(2);
+      expect((r7Modal.querySelector('[data-testid="wizard-run-first-btn"]') as any).disabled).toBe(true);
+      // Delayed E-stop A HTTP completes -> MUST NOT clear runningFirstCycle for active Run B
+      releaseEstopM4?.();
+      await new Promise((r) => setTimeout(r, 15));
+      expect((r7Modal.querySelector('[data-testid="wizard-run-first-btn"]') as any).disabled).toBe(true);
+      releaseRunB?.();
+      await new Promise((r) => setTimeout(r, 15));
+      expect((r7Modal.querySelector('[data-testid="wizard-run-first-btn"]') as any).disabled).toBe(false);
+      r7Wiz.close();
     });
   });
 
