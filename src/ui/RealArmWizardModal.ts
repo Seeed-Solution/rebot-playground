@@ -13,6 +13,7 @@ import type {
   ArmdDetectionResult,
   ArmdProbeResult,
   ArmdSandboxCatalogResult,
+  BundleFile,
   CustomSandboxAssetV1,
   EpisodeRunResult,
   JobRunConfig,
@@ -20,6 +21,7 @@ import type {
   PreflightCheckItem,
   SandboxBlock,
   SandboxSceneSpec,
+  ToolManifest,
 } from '../adapters/types.ts';
 import {
   SAMPLE_WORKSHOP_ASSET_JSON,
@@ -45,6 +47,7 @@ export interface CustomAssetImportOptions {
 export interface RealArmWizardOptions {
   templateId: string;
   config: JobRunConfig;
+  bundle?: BundleFile | null;
   scene: SandboxSceneSpec;
   blocks: SandboxBlock[];
   customAsset?: CustomSandboxAssetV1 | null;
@@ -629,6 +632,30 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
     'data-testid': 'real-arm-wizard-modal',
   }, [dialog]);
 
+  const resolveWizardToolPack = (
+    toolId: string
+  ): {
+    manifest: ToolManifest | Record<string, any> | null;
+    xml: string | null;
+  } => {
+    const b = opts.bundle;
+    if (!b) return { manifest: null, xml: null };
+    const pack = b.tool_packs?.[toolId];
+    const packManifest =
+      pack?.tool_manifest && typeof pack.tool_manifest === 'object' && !Array.isArray(pack.tool_manifest)
+        ? pack.tool_manifest
+        : null;
+    const topManifest =
+      b.tool_manifest &&
+      typeof b.tool_manifest === 'object' &&
+      !Array.isArray(b.tool_manifest) &&
+      (String(b.tool_manifest.id ?? '').trim() === toolId || String(b.tool_id ?? '').trim() === toolId)
+        ? b.tool_manifest
+        : null;
+    const xml = typeof pack?.tool_xml === 'string' && pack.tool_xml.trim() ? pack.tool_xml : null;
+    return { manifest: packManifest ?? topManifest, xml };
+  };
+
   const currentRequirements = () =>
     deriveRealArmRequirements({
       templateId: opts.templateId,
@@ -773,13 +800,22 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
     );
 
   const currentEvaluation = () => {
+    const req = currentRequirements();
+    const toolPack = opts.bundle?.tool_packs?.[req.toolId];
+    const expectedToolManifest =
+      toolPack?.tool_manifest ??
+      (opts.bundle?.tool_id === req.toolId ? opts.bundle?.tool_manifest : null) ??
+      null;
+    const expectedToolXml = toolPack?.tool_xml ?? null;
     const baseEval = evaluatePreflightChecks({
-      requirements: currentRequirements(),
+      requirements: req,
       probe,
       sandboxPassed: opts.sandboxPassed,
       safetyAck,
       profileSynced: isProfileSynced(),
       visionTestResult,
+      expectedToolManifest,
+      expectedToolXml,
     });
     if (!isStaleWorkspace()) {
       return baseEval;
@@ -1214,7 +1250,13 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
           actionError = null;
           render();
           try {
-            await adapter.moveToPose(poseName, req.firstRunSpeedScale);
+            const toolPack = resolveWizardToolPack(req.toolId);
+            await adapter.moveToPose(poseName, req.firstRunSpeedScale, {
+              expectedToolId: req.toolId,
+              expectedToolManifest: toolPack.manifest,
+              expectedToolXml: toolPack.xml,
+              robotId: req.robot,
+            });
           } catch (err) {
             handleLeaseOrActionError(err);
           } finally {
@@ -1515,6 +1557,7 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
         runAbortCtl = typeof AbortController !== 'undefined' ? new AbortController() : null;
         render();
         try {
+          const toolPack = resolveWizardToolPack(reqNow.toolId);
           const res = await adapter.runSandboxBlocksLive(
             blocks,
             {
@@ -1527,6 +1570,8 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
               targetLabel: req.targetLabel,
               customAsset: opts.customAsset,
               keepoutBoxes: req.keepoutBoxes,
+              expectedToolManifest: toolPack.manifest,
+              expectedToolXml: toolPack.xml,
               signal: runAbortCtl?.signal,
               onBlockStart: (idx) => {
                 activeRunBlockIdx = idx;

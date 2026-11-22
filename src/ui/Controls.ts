@@ -4,7 +4,19 @@
  * data-testid exists at most once.
  */
 
-import type { JobRunConfig, LevelControls, LoadoutSlotId } from '../adapters/types.ts';
+import type { BundleFile, JobRunConfig, LevelControls, LoadoutSlotId, RobotId } from '../adapters/types.ts';
+import {
+  TOOL_CONFIG_DIGEST_RE,
+  computeToolConfigDigestSync,
+  getImmutableRobotToolBaseline,
+  normalizeRobotIdForToolDigest,
+  resolveEffectiveToolTcpOffset,
+  validateArmdOverlay,
+  validateReservedDefaultTool,
+  validateToolAttachBody,
+  validateToolKind,
+} from '../adapters/toolDigest.ts';
+import { validatePackId } from '../engine/sandboxSpec.ts';
 import { pick, t, type StringKey } from '../i18n/index.ts';
 import { el, fmt } from './dom.ts';
 import { computeDynamicClearance, computeEffectiveLinearSpeedMps } from '../engine/levels.ts';
@@ -23,6 +35,14 @@ export const ALL_CONTROLS: Required<LevelControls> = {
   visionComposer: true,
 };
 
+export const TOOL_LABEL_KEYS: Record<string, StringKey> = {
+  default: 'toolDefault',
+  wide_cup_gripper: 'toolWide',
+  suction: 'toolSuction',
+  screwdriver: 'toolScrewdriver',
+  soft_finray_gripper: 'toolSoftFinray',
+};
+
 export const TOOLS: Array<{ id: string; label: StringKey }> = [
   { id: 'default', label: 'toolDefault' },
   { id: 'wide_cup_gripper', label: 'toolWide' },
@@ -34,6 +54,7 @@ export interface ControlsOptions {
   config: JobRunConfig;
   controls: LevelControls;
   availableTools: string[];
+  bundle?: BundleFile | null;
   disabled: boolean;
   sceneId?: string;
   isCampaign?: boolean;
@@ -789,17 +810,178 @@ function logicCard(spec: LogicCardSpec, o: ControlsOptions): HTMLElement {
 
 /* ------------------------------------------------------------- Slot 01: Tools */
 
+function resolveToolDisplayLabel(id: string, manifest?: Record<string, any> | null): string {
+  const key = TOOL_LABEL_KEYS[id];
+  if (key) return t(key);
+  if (manifest && typeof manifest.name === 'string' && manifest.name.trim().length > 0) {
+    return manifest.name.trim();
+  }
+  return id;
+}
+
+/** Validate and filter compatible `tool_packs` from a loaded bundle for dynamic tool selection. */
+export function resolveCompatibleBundleTools(
+  bundle?: BundleFile | null,
+  robotOverride?: RobotId
+): Array<{ id: string; label: string }> {
+  const packs = bundle?.tool_packs;
+  if (!packs || typeof packs !== 'object' || Array.isArray(packs)) return [];
+
+  const targetRobot = normalizeRobotIdForToolDigest(robotOverride ?? bundle?.robot ?? 'b601dm');
+  const baseline = getImmutableRobotToolBaseline(targetRobot);
+  const out: Array<{ id: string; label: string }> = [];
+
+  for (const [rawId, pack] of Object.entries(packs)) {
+    let cleanId: string;
+    try {
+      cleanId = validatePackId(rawId, 'tool_id');
+    } catch {
+      continue;
+    }
+    if (!pack || typeof pack !== 'object' || Array.isArray(pack)) continue;
+
+    const manifest =
+      pack.tool_manifest && typeof pack.tool_manifest === 'object' && !Array.isArray(pack.tool_manifest)
+        ? (pack.tool_manifest as Record<string, any>)
+        : null;
+
+    const toolXml = typeof pack.tool_xml === 'string' && pack.tool_xml.trim().length > 0 ? pack.tool_xml : null;
+    if (cleanId === 'default') {
+      try {
+        validateReservedDefaultTool({
+          manifest,
+          toolXml,
+          toolPreset: typeof pack.tool_preset === 'string' ? pack.tool_preset : null,
+        });
+      } catch {
+        continue;
+      }
+    } else {
+      const hasPreset = typeof pack.tool_preset === 'string' && pack.tool_preset.trim().length > 0;
+      if (!toolXml && !hasPreset) continue;
+      if (!manifest) continue;
+    }
+
+    if (manifest) {
+      if (typeof manifest.id === 'string' && manifest.id.trim().length > 0 && manifest.id.trim() !== cleanId) {
+        continue;
+      }
+      if (Array.isArray(manifest.robots) && manifest.robots.length > 0) {
+        const compatible = manifest.robots.some(
+          (r: unknown) => normalizeRobotIdForToolDigest(r) === targetRobot
+        );
+        if (!compatible) continue;
+      }
+      try {
+        const kind = validateToolKind(manifest.kind);
+        validateToolAttachBody(manifest.attach_body);
+        const effectiveTcp = resolveEffectiveToolTcpOffset(manifest, toolXml);
+        if (cleanId === 'default') {
+          if (kind !== 'gripper') continue;
+          if (effectiveTcp[0] !== 0 || effectiveTcp[1] !== 0 || effectiveTcp[2] !== 0) continue;
+        }
+        if (manifest.armd !== undefined && manifest.armd !== null) {
+          validateArmdOverlay(manifest.armd, {
+            tcpOffset: effectiveTcp,
+            closedRad: kind === 'gripper' ? (baseline?.gripper_policy.closed_rad ?? null) : null,
+            openRad: kind === 'gripper' ? (baseline?.gripper_policy.open_rad ?? null) : null,
+            kind,
+          });
+        }
+        if (manifest.config_digest !== undefined && manifest.config_digest !== null) {
+          if (
+            typeof manifest.config_digest !== 'string' ||
+            !TOOL_CONFIG_DIGEST_RE.test(manifest.config_digest.trim())
+          ) {
+            continue;
+          }
+          const manifestForDigest =
+            typeof manifest.id === 'string' && manifest.id.trim().length > 0
+              ? manifest
+              : { ...manifest, id: cleanId };
+          const computed = computeToolConfigDigestSync(manifestForDigest, targetRobot, null, { toolXml });
+          if (manifest.config_digest.trim().toLowerCase() !== computed.toLowerCase()) {
+            continue;
+          }
+        }
+      } catch {
+        continue;
+      }
+    }
+
+    out.push({ id: cleanId, label: resolveToolDisplayLabel(cleanId, manifest) });
+  }
+
+  out.sort((a, b) => {
+    if (a.id === 'default') return -1;
+    if (b.id === 'default') return 1;
+    return 0;
+  });
+  return out;
+}
+
 function toolPanel(o: ControlsOptions): HTMLElement[] {
-  const toolPills = TOOLS.map(({ id, label }) => {
-    const available = o.availableTools.includes(id);
+  const hasDeclaredToolPacks = Boolean(
+    o.bundle?.tool_packs &&
+      typeof o.bundle.tool_packs === 'object' &&
+      !Array.isArray(o.bundle.tool_packs)
+  );
+  const bundleTools = hasDeclaredToolPacks
+    ? resolveCompatibleBundleTools(o.bundle, o.config.robot)
+    : [];
+
+  if (hasDeclaredToolPacks && bundleTools.length === 0) {
+    return [
+      el('div', { class: 'ctl' }, [
+        el('span', { class: 'ctl-label' }, [t('tool')]),
+        el(
+          'div',
+          {
+            class: 'pill-row',
+            'data-testid': 'tool-packs-empty-error',
+            role: 'status',
+          },
+          [el('span', { class: 'ctl-status is-danger' }, [t('toolUnavailable')])]
+        ),
+      ]),
+    ];
+  }
+
+  const items: Array<{ id: string; labelText: string; available: boolean }> =
+    hasDeclaredToolPacks
+      ? bundleTools.map((entry) => ({
+          id: entry.id,
+          labelText: entry.label,
+          available: o.availableTools.includes(entry.id),
+        }))
+      : (() => {
+          const base = TOOLS.map(({ id, label }) => ({
+            id,
+            labelText: t(label),
+            available: o.availableTools.includes(id),
+          }));
+          const knownIds = new Set(TOOLS.map((item) => item.id));
+          for (const extraId of o.availableTools) {
+            if (knownIds.has(extraId)) continue;
+            knownIds.add(extraId);
+            base.push({
+              id: extraId,
+              labelText: resolveToolDisplayLabel(extraId, null),
+              available: true,
+            });
+          }
+          return base;
+        })();
+
+  const toolPills = items.map(({ id, labelText, available }) => {
     const active = o.config.toolId === id;
     const b = el('button', {
       type: 'button',
       class: `pill ${active ? 'is-active' : ''}`,
       'data-testid': `tool-select-${id}`,
       'aria-pressed': String(active),
-      title: available ? t(label) : t('toolUnavailable'),
-    }, [t(label)]);
+      title: available ? labelText : t('toolUnavailable'),
+    }, [labelText]);
     b.disabled = o.disabled || !available;
     b.addEventListener('click', () => {
       if (o.disabled || !available || active) return;

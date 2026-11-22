@@ -23,6 +23,7 @@ const STRINGS = {
   toolWide: { zh: '环口托杯夹爪', en: 'Cup Ring Holder' },
   toolSuction: { zh: '真空吸嘴', en: 'Vacuum Suction' },
   toolScrewdriver: { zh: '定扭螺丝刀', en: 'Torque Screwdriver' },
+  toolSoftFinray: { zh: 'FinRay 柔性夹爪', en: 'Soft FinRay Gripper' },
   toolUnavailable: { zh: '当前方案未提供该工具包', en: 'Tool pack not available in this cell' },
   speedScale: { zh: '关节速度比例', en: 'Joint Speed Scale' },
   speedScaleTip: { zh: '> 0.5 时伺服跟踪误差与碰撞风险上升', en: 'Above 0.5 raises following-error and collision risk' },
