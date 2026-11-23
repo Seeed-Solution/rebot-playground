@@ -3,7 +3,7 @@
   "note": "Visual meshes simplified by meshoptimizer to rbm1 format; layout documented in decodeRbm1Part",
   "format": "rbm1",
   "file": "tools.bin",
-  "bytes": 102212,
+  "bytes": 141992,
   "links": {
     "recamera_2002w": [
       {
@@ -542,6 +542,90 @@
           0.047,
           0.0,
           0.0055
+        ]
+      }
+    ],
+    "tool_soft_finray_left": [
+      {
+        "part": "finray_mount_L",
+        "rgb": [
+          0.13,
+          0.15,
+          0.18
+        ],
+        "offset": 102212,
+        "verts": 224,
+        "faces": 485,
+        "index_bytes": 2,
+        "bbox": [
+          -0.0648093,
+          0.00515,
+          -0.01675,
+          -0.0227796,
+          0.03415,
+          0.01675
+        ]
+      },
+      {
+        "part": "finray_finger_L",
+        "rgb": [
+          0.09,
+          0.64,
+          0.45
+        ],
+        "offset": 106468,
+        "verts": 844,
+        "faces": 1760,
+        "index_bytes": 2,
+        "bbox": [
+          -0.0605593,
+          0.0018865,
+          -0.01425,
+          0.0269266,
+          0.0318838,
+          0.01425
+        ]
+      }
+    ],
+    "tool_soft_finray_right": [
+      {
+        "part": "finray_mount_R",
+        "rgb": [
+          0.13,
+          0.15,
+          0.18
+        ],
+        "offset": 122092,
+        "verts": 225,
+        "faces": 487,
+        "index_bytes": 2,
+        "bbox": [
+          -0.0648093,
+          -0.03415,
+          -0.01675,
+          -0.0227676,
+          -0.00515,
+          0.01675
+        ]
+      },
+      {
+        "part": "finray_finger_R",
+        "rgb": [
+          0.09,
+          0.64,
+          0.45
+        ],
+        "offset": 126368,
+        "verts": 844,
+        "faces": 1760,
+        "index_bytes": 2,
+        "bbox": [
+          -0.0605593,
+          -0.0318838,
+          -0.01425,
+          0.0269112,
+          -0.0018865,
+          0.01425
         ]
       }
     ]

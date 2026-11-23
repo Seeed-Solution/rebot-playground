@@ -10,7 +10,7 @@
 
 import * as THREE from 'three';
 import type { SimSnapshot, ToolId } from '../adapters/types.ts';
-import { ResourceBag, canvasTexture, cylX, cylZ, latheX, mesh, rbox, box, std, torusX, setGlow } from './three/resources.ts';
+import { ResourceBag, canvasTexture, cylX, latheX, mesh, rbox, box, std, torusX, setGlow } from './three/resources.ts';
 
 // ------------------------------------------------------------------ data formats
 
@@ -240,14 +240,14 @@ export function parseUrdf(text: string): UrdfModel {
 // ------------------------------------------------------------------ asset loading
 
 /** Cache-buster shared with the preload tags in index.html. */
-const MODEL_ASSET_VERSION = '3';
+const MODEL_ASSET_VERSION = '4';
 const DEFAULT_MESH_FILE = 'arm.bin';
 
 export function loadB601Assets(baseUrl: string): Promise<B601Assets> {
   const cached = assetCache.get(baseUrl);
   if (cached) return cached;
   const p = (async (): Promise<B601Assets> => {
-    // Single round trip: URDF, manifest, arm.bin and tools_manifest/tools.bin in parallel. URLs (incl. ?v=3)
+    // Single round trip: URDF, manifest, arm.bin and tools_manifest/tools.bin in parallel. URLs (incl. ?v=4)
     // match the <link rel="preload" as="fetch" crossorigin="anonymous"> tags in index.html so Chrome reuses them.
     const [urdfRes, manRes, binGuess, tools] = await Promise.all([
       fetch(new URL(`models/reBot-DevArm_gripper.urdf?v=${MODEL_ASSET_VERSION}`, baseUrl).href),
@@ -809,66 +809,45 @@ export class B601RobotVisual {
   }
 
   /**
-   * Compliant Soft FinRay fingers bolted onto each rail carriage (finger link frames): rigid dark charcoal mount
-   * + M3 socket caps, inner contact wall with darker grip pad, tapered outer spine, 4 internal FinRay cross-ribs,
-   * and rounded tip cap matching soft_finray_gripper/tool.xml dimensions.
+   * Authentic Seeed Soft FinRay fingers (Soft_Gripper_Mount + Soft_Gripper_Finger CAD meshes from tools.bin):
+   * charcoal PA12 mount bolted flush to each B601 rail carriage + compliant matte teal TPU FinRay lattice finger
+   * with inward-facing contact wall + 3x M3 retention cap screws seated on the top mount face.
    */
   private buildSoftFinray(): THREE.Object3D[] {
     const b = this.bag;
-    const mountMat = b.mat(std(0x2d333d, 0.25, 0.52));
-    const tpuMat = b.mat(std(0x16a374, 0.05, 0.65));
-    const padMat = b.mat(std(0x0f7655, 0.04, 0.78));
+    const t = this.toolAssets;
+    const pa12 = b.mat(std(0x1f242c, 0.16, 0.56));
+    const tpu = b.mat(
+      new THREE.MeshPhysicalMaterial({
+        color: 0x159a6e,
+        metalness: 0.0,
+        roughness: 0.52,
+        sheen: 0.35,
+        sheenColor: new THREE.Color(0x5eead4),
+      })
+    );
     const steel = b.mat(std(0xd0d5db, 0.9, 0.22));
     const socket = b.mat(std(0x0b0d10, 0.4, 0.6));
-
-    const mountGeo = b.geo(rbox(0.050, 0.032, 0.034, 0.002));
-    const wallGeo = b.geo(rbox(0.0488, 0.0048, 0.022, 0.001));
-    const padGeo = b.geo(rbox(0.042, 0.001, 0.018, 0.0003));
-    const xStart = -0.020;
-    const xEnd = 0.0288;
-    const dx = xEnd - xStart;
-    const yOuterStart = 0.024;
-    const yOuterEnd = 0.0045;
-    const yInner = 0.0042;
-    const spineLen = Math.hypot(dx, yOuterEnd - yOuterStart);
-    const spineGeo = b.geo(rbox(spineLen, 0.004, 0.022, 0.001));
-    const tipGeo = b.geo(cylZ(0.0032, 0.0032, 0.022, 16));
-
-    const ribSpecs = [-0.012, -0.001, 0.010, 0.019].map((x) => {
-      const tNorm = (x - xStart) / dx;
-      const yOuter = yOuterStart + tNorm * (yOuterEnd - yOuterStart);
-      const span = Math.abs(yOuter - yInner);
-      return {
-        x,
-        yMidAbs: (yInner + yOuter) / 2,
-        geo: b.geo(box(0.0026, span, 0.020)),
-      };
-    });
+    const upZ = new THREE.Vector3(0, 0, 1);
 
     const out: THREE.Object3D[] = [];
-    for (const [link, name, side] of [
-      ['left_finger', 'tool_soft_finray_left', 1],
-      ['right_finger', 'tool_soft_finray_right', -1],
+    for (const [link, s, name, side] of [
+      ['left_finger', 'L', 'tool_soft_finray_left', 1],
+      ['right_finger', 'R', 'tool_soft_finray_right', -1],
     ] as const) {
       const g = new THREE.Group();
-      g.add(mesh(mountGeo, mountMat, -0.045, side * 0.022, 0));
-      for (const z of [0.009, -0.009]) {
-        g.add(capScrew(b, steel, socket, new THREE.Vector3(-0.058, side * 0.0183, z), new THREE.Vector3(1, 0, 0), 0.0026, 0.0028));
+      addParts(g, t, [
+        [`finray_mount_${s}`, pa12],
+        [`finray_finger_${s}`, tpu],
+      ]);
+      // 3x M3 retention cap screws on the top mount face (z = +0.01675 m) aligned to the CAD pin holes
+      for (const [x, y] of [
+        [-0.05696, 0.02878],
+        [-0.05696, 0.00878],
+        [-0.04296, 0.02878],
+      ] as const) {
+        g.add(capScrew(b, steel, socket, new THREE.Vector3(x, side * y, 0.01675), upZ, 0.0023, 0.0014));
       }
-
-      const midX = (xStart + xEnd) / 2;
-      g.add(mesh(wallGeo, tpuMat, midX, side * yInner, 0));
-      g.add(mesh(padGeo, padMat, midX, side * 0.002, 0));
-
-      const spine = mesh(spineGeo, tpuMat, midX, side * ((yOuterStart + yOuterEnd) / 2), 0);
-      spine.rotation.z = Math.atan2(side * (yOuterEnd - yOuterStart), dx);
-      g.add(spine);
-
-      for (const rib of ribSpecs) {
-        g.add(mesh(rib.geo, tpuMat, rib.x, side * rib.yMidAbs, 0));
-      }
-
-      g.add(mesh(tipGeo, padMat, 0.0265, side * 0.0052, 0));
       out.push(this.attach(link, g, name));
     }
     return out;

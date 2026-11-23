@@ -322,6 +322,60 @@ def build_cup_ring_fingers_step():
     return (jaw_L_v, jaw_L_f), (liner_L_v, liner_L_f), (jaw_R_v, jaw_R_f), (liner_R_v, liner_R_f)
 
 
+def build_soft_finray_step():
+    """Load Seeed official Soft_Gripper_Mount.step & Soft_Gripper_Finger.step into left/right finger frames."""
+    import build123d as bd
+
+    base_dir = Path("/home/harvest/project/reBot-DevArm/hardware/reBot_B601_DM/3D_Printed_Parts/Soft_Gripper")
+    mount_shape = bd.import_step(str(base_dir / "Soft_Gripper_Mount.step"))
+    finger_shape = bd.import_step(str(base_dir / "Soft_Gripper_Finger.step"))
+
+    vm, fm = mount_shape.tessellate(0.02, 0.1)
+    vf, ff = finger_shape.tessellate(0.02, 0.1)
+
+    vm_mm = np.array([[p.X, p.Y, p.Z] for p in vm], dtype=np.float64)
+    fm_arr = np.array(fm, dtype=np.uint32)
+    vf_mm = np.array([[p.X, p.Y, p.Z] for p in vf], dtype=np.float64)
+    ff_arr = np.array(ff, dtype=np.uint32)
+
+    # Align Finger into Mount frame (180 deg rotation about X -> det=+1, matching 3x M3 pin holes & 5.05 deg Z pocket)
+    vf_in_mount = np.column_stack([
+        vf_mm[:, 0] - 94.21288,
+        -vf_mm[:, 1] + 139.47576,
+        -vf_mm[:, 2],
+    ])
+
+    # Transform Mount frame -> left_finger frame (meters):
+    # - Rotate -90 deg about Z: (x_lf, y_lf, z_lf) = (y_m, -x_m, z_m) -> det=+1
+    # - Carriage front face at X_lf = -64.8093 mm mates flush with Mount Y_m = -15.0 mm
+    # - Carriage M3 holes at Y_lf = 14.8, 24.8 mm mate with Mount X_m = +4.85, -5.15 mm
+    def mount_to_left_finger_m(v_mm: np.ndarray) -> np.ndarray:
+        return np.column_stack([
+            (v_mm[:, 1] - 49.8093) / 1000.0,
+            (-v_mm[:, 0] + 19.65) / 1000.0,
+            v_mm[:, 2] / 1000.0,
+        ]).astype(np.float32)
+
+    mount_L_v = mount_to_left_finger_m(vm_mm)
+    finger_L_v = mount_to_left_finger_m(vf_in_mount)
+
+    # Mirror across XZ (Y -> -Y, flip triangle winding) for right_finger frame
+    def mirror_right(v: np.ndarray, f: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        vr = v.copy()
+        vr[:, 1] *= -1.0
+        return vr, f[:, [0, 2, 1]].copy()
+
+    mount_R_v, mount_R_f = mirror_right(mount_L_v, fm_arr)
+    finger_R_v, finger_R_f = mirror_right(finger_L_v, ff_arr)
+
+    return (
+        (mount_L_v, fm_arr),
+        (finger_L_v, ff_arr),
+        (mount_R_v, mount_R_f),
+        (finger_R_v, finger_R_f),
+    )
+
+
 # =====================================================================
 # MAIN PIPELINE
 # =====================================================================
@@ -495,6 +549,15 @@ def main() -> None:
     parts_raw["cup_ring_liner_L"] = ("tool_wide_cup_left", liner_L_v, liner_L_f, [0.06, 0.46, 0.43], TOL_M)
     parts_raw["cup_ring_jaw_R"] = ("tool_wide_cup_right", jaw_R_v, jaw_R_f, [0.72, 0.76, 0.80], TOL_M)
     parts_raw["cup_ring_liner_R"] = ("tool_wide_cup_right", liner_R_v, liner_R_f, [0.06, 0.46, 0.43], TOL_M)
+
+    # 7. Soft FinRay Gripper: 4 parts (Seeed Soft_Gripper_Mount & Soft_Gripper_Finger)
+    (fm_L_v, fm_L_f), (ff_L_v, ff_L_f), (fm_R_v, fm_R_f), (ff_R_v, ff_R_f) = build_soft_finray_step()
+
+    finray_tol = 0.00025  # 0.25 mm keeps FinRay lattice ribs crisp
+    parts_raw["finray_mount_L"] = ("tool_soft_finray_left", fm_L_v, fm_L_f, [0.13, 0.15, 0.18], finray_tol)
+    parts_raw["finray_finger_L"] = ("tool_soft_finray_left", ff_L_v, ff_L_f, [0.09, 0.64, 0.45], finray_tol)
+    parts_raw["finray_mount_R"] = ("tool_soft_finray_right", fm_R_v, fm_R_f, [0.13, 0.15, 0.18], finray_tol)
+    parts_raw["finray_finger_R"] = ("tool_soft_finray_right", ff_R_v, ff_R_f, [0.09, 0.64, 0.45], finray_tol)
 
     print(f"Total raw parts extracted: {len(parts_raw)}")
 

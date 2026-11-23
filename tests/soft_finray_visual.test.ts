@@ -79,8 +79,16 @@ function makeSyntheticB601Assets(): B601AssetsFixture {
     urdf: { root: 'base_link', links, joints },
     partsByLink,
     tools: {
-      parts: new Map(),
-      links: new Map(),
+      parts: new Map([
+        ['finray_mount_L', dummyGeo()],
+        ['finray_finger_L', dummyGeo()],
+        ['finray_mount_R', dummyGeo()],
+        ['finray_finger_R', dummyGeo()],
+      ]),
+      links: new Map([
+        ['tool_soft_finray_left', ['finray_mount_L', 'finray_finger_L']],
+        ['tool_soft_finray_right', ['finray_mount_R', 'finray_finger_R']],
+      ]),
       poses: {
         b601_cam_in_end_link: { position: [0, 0, 0], quaternion: [0, 0, 0, 1] },
         so101_cam_in_wrist_geom: { position: [0, 0, 0], quaternion: [0, 0, 0, 1] },
@@ -138,11 +146,15 @@ describe('soft_finray_gripper UI and 3D visual wiring', () => {
       expect(rightFinray.parent).toBe(rightFinger);
       expect(leftFinray.visible).toBe(true);
       expect(rightFinray.visible).toBe(true);
-      // mount + 2 capScrews + inner wall + grip pad + outer spine + 4 cross-ribs + tip cap
-      expect(leftFinray.children.length).toBeGreaterThanOrEqual(11);
-      expect(rightFinray.children.length).toBeGreaterThanOrEqual(11);
-      expect(countMeshes(leftFinray)).toBeGreaterThanOrEqual(9);
-      expect(countMeshes(rightFinray)).toBeGreaterThanOrEqual(9);
+      // CAD mount + CAD FinRay finger + 3x M3 retention cap screws
+      expect(leftFinray.getObjectByName('finray_mount_L')).toBeTruthy();
+      expect(leftFinray.getObjectByName('finray_finger_L')).toBeTruthy();
+      expect(rightFinray.getObjectByName('finray_mount_R')).toBeTruthy();
+      expect(rightFinray.getObjectByName('finray_finger_R')).toBeTruthy();
+      expect(leftFinray.children.length).toBe(5);
+      expect(rightFinray.children.length).toBe(5);
+      expect(countMeshes(leftFinray)).toBe(8);
+      expect(countMeshes(rightFinray)).toBe(8);
 
       visual.setTool('default');
       expect(leftFinray.visible).toBe(false);

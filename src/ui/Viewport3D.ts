@@ -77,10 +77,12 @@ const ARM_BODIES = new Set([
   'finger_right',
   'cup_jaw_left',
   'cup_jaw_right',
+  'finray_jaw_left',
+  'finray_jaw_right',
   'driver_spindle',
   'suction_valve_body',
 ]);
-const ARM_GEOM_RE = /^(base_link|link\d|end_link|finger_(left|right)|palm|motor_housing|left_\w+|right_\w+|cup_(palm|motor_housing|carriage_\w+|pad_\w+|nose_(left|right)|chord_\w+)|suction_\w+|driver_\w+|wrist\w*)$/;
+const ARM_GEOM_RE = /^(base_link|link\d|end_link|finger_(left|right)|palm|motor_housing|left_\w+|right_\w+|cup_(palm|motor_housing|carriage_\w+|pad_\w+|nose_(left|right)|chord_\w+)|finray_\w+|suction_\w+|driver_\w+|wrist\w*)$/;
 
 function isArmGeom(m: GeomMeta): boolean {
   return ARM_BODIES.has(m.bodyName || '') || ARM_GEOM_RE.test(m.name || '');
