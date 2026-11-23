@@ -45,6 +45,14 @@ export const TOOL_LABEL_KEYS: Record<string, StringKey> = {
   soft_finray_gripper: 'toolSoftFinray',
 };
 
+export const TOOL_TIP_KEYS: Record<string, StringKey> = {
+  default: 'toolDefaultTip',
+  wide_cup_gripper: 'toolWideTip',
+  suction: 'toolSuctionTip',
+  screwdriver: 'toolScrewdriverTip',
+  soft_finray_gripper: 'toolSoftFinrayTip',
+};
+
 export const TOOLS: Array<{ id: string; label: StringKey }> = [
   { id: 'default', label: 'toolDefault' },
   { id: 'wide_cup_gripper', label: 'toolWide' },
@@ -985,13 +993,20 @@ function toolPanel(o: ControlsOptions): HTMLElement[] {
 
   const toolPills = items.map(({ id, labelText, available }) => {
     const active = o.config.toolId === id;
+    const tipKey = Object.prototype.hasOwnProperty.call(TOOL_TIP_KEYS, id)
+      ? TOOL_TIP_KEYS[id]
+      : undefined;
+    const children: Array<HTMLElement> = [el('span', { class: 'tool-card-name' }, [labelText])];
+    if (tipKey) {
+      children.push(el('span', { class: 'tool-card-tip' }, [t(tipKey)]));
+    }
     const b = el('button', {
       type: 'button',
-      class: `pill ${active ? 'is-active' : ''}`,
+      class: `tool-card pill ${active ? 'is-active' : ''}`,
       'data-testid': `tool-select-${id}`,
       'aria-pressed': String(active),
       title: available ? labelText : t('toolUnavailable'),
-    }, [labelText]);
+    }, children);
     b.disabled = o.disabled || !available;
     b.addEventListener('click', () => {
       if (o.disabled || !available || active) return;
@@ -999,7 +1014,13 @@ function toolPanel(o: ControlsOptions): HTMLElement[] {
     });
     return b;
   });
-  return [el('div', { class: 'ctl' }, [el('span', { class: 'ctl-label' }, [t('tool')]), el('div', { class: 'pill-row' }, toolPills)])];
+  return [
+    el('div', { class: 'ctl' }, [
+      el('span', { class: 'ctl-label' }, [t('tool')]),
+      el('p', { class: 'slot-guide-intro' }, [t('toolGuideIntro')]),
+      el('div', { class: 'tool-cards' }, toolPills),
+    ]),
+  ];
 }
 
 /* ------------------------------------------------------------- Slot Builder */

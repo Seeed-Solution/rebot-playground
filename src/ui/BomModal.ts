@@ -3,8 +3,90 @@
  */
 
 import type { FeasibilitySummary } from '../adapters/types.ts';
-import { pick, t } from '../i18n/index.ts';
+import { getLang, pick, t } from '../i18n/index.ts';
 import { el, fmt, money } from './dom.ts';
+
+export interface BomModalOptions {
+  inquiryUrl?: string;
+  copyText?: (text: string) => Promise<void>;
+}
+
+function normalizeHttpUrl(raw?: string): string | null {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href;
+    }
+  } catch {
+    // ignore malformed URL
+  }
+  return null;
+}
+
+const BOM_CATEGORY_ZH: Record<string, string> = {
+  Robot: '机械臂',
+  'End-Effector': '末端夹具',
+  Vision: '视觉',
+  Compute: '算力',
+  'Vision & Compute': '视觉与算力',
+  Safety: '安全套件',
+  Accessories: '配件',
+};
+
+export function formatBomCategory(category: string): string {
+  if (getLang() === 'zh') {
+    return BOM_CATEGORY_ZH[category] ?? category;
+  }
+  return category;
+}
+
+export function formatBomDisclaimer(disclaimer: string): string {
+  if (getLang() === 'zh' && disclaimer.startsWith('Estimated Reference Price')) {
+    return t('bomDisclaimerDefault');
+  }
+  return disclaimer;
+}
+
+export function formatBomQuoteText(summary: FeasibilitySummary): string {
+  const isZh = getLang() === 'zh';
+  const verdict = summary.pass ? (summary.safetyMargin === 'Warn' ? 'WARN' : 'PASS') : 'FAIL';
+  const lines: string[] = [
+    t('bomTitle'),
+    `${t('bomVerdict')}: ${verdict}`,
+    `${t('kpiCycle')}: ${fmt(summary.cycleTimeS)} s | ${t('kpiUph')}: ${summary.uph} | ${t('kpiSafety')}: ${summary.safetyMargin.toUpperCase()}`,
+    '',
+    `${t('bomTable')}:`,
+  ];
+
+  for (const item of summary.bom) {
+    const name = pick(item.nameZh, item.nameEn);
+    const reason = pick(item.reasonZh, item.reasonEn);
+    const qtyLabel = isZh ? `×${item.qty}` : `x${item.qty}`;
+    lines.push(
+      `- [${formatBomCategory(item.category)}] ${item.sku} | ${name} ${qtyLabel} | ¥${money(item.unitPriceRmb)} / $${money(item.unitPriceUsd)} — ${reason}`
+    );
+  }
+
+  lines.push('');
+  lines.push(`${t('bomTotal')}: ¥${money(summary.totalCostRmb)} · $${money(summary.totalCostUsd)}`);
+
+  if (summary.recommendations.length > 0) {
+    lines.push('');
+    lines.push(`${t('bomRecs')}:`);
+    for (const rec of summary.recommendations) {
+      lines.push(`- ${pick(rec.zh, rec.en)}`);
+    }
+  }
+
+  if (summary.disclaimer) {
+    lines.push('');
+    lines.push(formatBomDisclaimer(summary.disclaimer));
+  }
+
+  return lines.join('\n');
+}
 
 const FOCUSABLE =
   'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])';
@@ -41,8 +123,12 @@ export class BomModal {
   private readonly dialog: HTMLElement;
   private summary: FeasibilitySummary | null = null;
   private lastFocus: HTMLElement | null = null;
+  private copyResetTimer = 0;
 
-  constructor(private readonly onExport: () => void) {
+  constructor(
+    private readonly onExport: () => void,
+    private readonly options: BomModalOptions = {}
+  ) {
     this.dialog = el('div', { class: 'modal-dialog', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'bom-modal-title' });
     this.root = el('div', { class: 'modal-backdrop', 'data-testid': 'bom-modal', hidden: '' }, [this.dialog]);
     this.root.addEventListener('click', (e) => {
@@ -74,6 +160,8 @@ export class BomModal {
 
   close(): void {
     if (this.root.hidden) return;
+    globalThis.clearTimeout(this.copyResetTimer);
+    this.copyResetTimer = 0;
     this.root.hidden = true;
     const prev = this.lastFocus;
     this.lastFocus = null;
@@ -87,8 +175,10 @@ export class BomModal {
   }
 
   private renderContent(): void {
+    globalThis.clearTimeout(this.copyResetTimer);
+    this.copyResetTimer = 0;
     const s = this.summary;
-    const exportBtn = el('button', { class: 'btn btn-primary', 'data-testid': 'modal-export-zip-btn', type: 'button' }, [t('bomExport')]);
+    const exportBtn = el('button', { class: 'btn', 'data-testid': 'modal-export-zip-btn', type: 'button' }, [t('bomExport')]);
     exportBtn.addEventListener('click', () => this.onExport());
     if (!s) exportBtn.setAttribute('disabled', '');
     const closeBtn = el('button', { class: 'modal-close', type: 'button', 'aria-label': t('close') }, ['×']);
@@ -99,12 +189,62 @@ export class BomModal {
       return;
     }
 
+    const copyQuoteBtn = el('button', {
+      class: 'btn btn-primary',
+      'data-testid': 'modal-copy-quote-btn',
+      type: 'button',
+    }, [t('bomCopyQuote')]);
+    copyQuoteBtn.addEventListener('click', () => {
+      globalThis.clearTimeout(this.copyResetTimer);
+      const quoteText = formatBomQuoteText(s);
+      const copyFn =
+        this.options.copyText ??
+        (async (text: string) => {
+          if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+            throw new Error('Clipboard API unavailable');
+          }
+          await navigator.clipboard.writeText(text);
+        });
+      void Promise.resolve(copyFn(quoteText))
+        .then(() => {
+          copyQuoteBtn.textContent = t('bomCopied');
+          this.copyResetTimer = Number(
+            globalThis.setTimeout(() => {
+              copyQuoteBtn.textContent = t('bomCopyQuote');
+            }, 2000)
+          );
+        })
+        .catch(() => {
+          copyQuoteBtn.textContent = t('bomCopyFailed');
+          this.copyResetTimer = Number(
+            globalThis.setTimeout(() => {
+              copyQuoteBtn.textContent = t('bomCopyQuote');
+            }, 2000)
+          );
+        });
+    });
+
+    const rawInquiryUrl =
+      this.options.inquiryUrl !== undefined
+        ? this.options.inquiryUrl
+        : ((import.meta as any).env?.VITE_INQUIRY_URL || '');
+    const validInquiryUrl = normalizeHttpUrl(rawInquiryUrl);
+    const inquiryLink = validInquiryUrl
+      ? el('a', {
+          class: 'btn',
+          'data-testid': 'modal-inquiry-link',
+          href: validInquiryUrl,
+          target: '_blank',
+          rel: 'noopener noreferrer',
+        }, [t('bomInquiryBtn')])
+      : null;
+
     const verdict = s.pass ? (s.safetyMargin === 'Warn' ? 'WARN' : 'PASS') : 'FAIL';
     const verdictCls = verdict === 'PASS' ? 'badge-pass' : verdict === 'WARN' ? 'badge-warn' : 'badge-fail';
 
     const rows = s.bom.map((b) =>
       el('tr', {}, [
-        el('td', {}, [b.category]),
+        el('td', {}, [formatBomCategory(b.category)]),
         el('td', { class: 'mono' }, [b.sku]),
         el('td', {}, [pick(b.nameZh, b.nameEn)]),
         el('td', { class: 'num' }, [String(b.qty)]),
@@ -145,8 +285,13 @@ export class BomModal {
         el('span', {}, [t('bomTotal')]),
         el('span', { class: 'mono' }, [`¥${money(s.totalCostRmb)} · $${money(s.totalCostUsd)}`]),
       ]),
-      el('p', { class: 'disclaimer' }, [s.disclaimer]),
-      el('footer', { class: 'modal-foot' }, [exportBtn])
+      el('p', { class: 'disclaimer' }, [formatBomDisclaimer(s.disclaimer)]),
+      el('p', { class: 'bom-si-hint' }, [t('bomSiHint')]),
+      el('footer', { class: 'modal-foot' }, [
+        copyQuoteBtn,
+        ...(inquiryLink ? [inquiryLink] : []),
+        exportBtn,
+      ])
     );
   }
 }

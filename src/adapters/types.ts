@@ -571,6 +571,21 @@ export interface LevelPassCriteria {
   customCheck?: (result: EpisodeRunResult) => boolean;
 }
 
+export interface LevelSiGuide {
+  phase: 'hardware' | 'cell' | 'deploy';
+  problemZh: string;
+  problemEn: string;
+  focusZh: string;
+  focusEn: string;
+  goalZh: string;
+  goalEn: string;
+  takeawayZh: string;
+  takeawayEn: string;
+  realScenesZh: string;
+  realScenesEn: string;
+  sandboxTemplateId?: string;
+}
+
 export interface LevelSpec {
   id: string;
   index: number;
@@ -580,6 +595,7 @@ export interface LevelSpec {
   subtitleEn: string;
   industrialScenarioZh: string;
   industrialScenarioEn: string;
+  siGuide?: LevelSiGuide;
   bundlePath: string;
   initialConfig: JobRunConfig;
   recommendedConfig: Partial<JobRunConfig>;

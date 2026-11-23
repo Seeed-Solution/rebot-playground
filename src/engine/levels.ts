@@ -21,6 +21,7 @@ import type {
   WorkflowRouteMode,
   WorkflowStationMode,
 } from '../adapters/types.ts';
+export type { LevelSiGuide } from '../adapters/types.ts';
 import { ensureFailureVisual } from './failureCatalog.ts';
 
 export const SG2002_ION = {
@@ -251,6 +252,20 @@ export const LEVELS: LevelSpec[] = [
       '无人咖啡亭出杯工位：采用分体式环口托杯夹爪（带机械限位）360° 抱托 48mm 锥形纸杯，不滑脱、不挤瘪，直立送达取杯台。',
     industrialScenarioEn:
       'Unmanned coffee kiosk: cradle 48mm tapered paper cups with a mechanical-stop split-ring holder—zero slip, zero crush—and serve upright.',
+    siGuide: {
+      phase: 'hardware',
+      problemZh: '咖啡纸杯软且带锥度，默认二指爪容易压瘪或打滑。',
+      problemEn: 'Tapered paper coffee cups are soft and conical; stock parallel jaws easily crush or slip on them.',
+      focusZh: '机械臂本体是通用“手臂”，末端夹具才决定它能做什么活；根据工件外形选对专用夹具，能直接大幅提高抓取成功率。',
+      focusEn: 'The robot arm is a general-purpose mover, while the end-effector defines what jobs it can do. Picking tooling that matches the part geometry boosts grasp reliability.',
+      goalZh: '稳妥抓起纸杯完成接液，不压瘪、不洒漏，直立送达取杯台。',
+      goalEn: 'Pick the paper cup cleanly for dispensing without crushing or spilling, and deliver it upright to the serving counter.',
+      takeawayZh: '面对异形或易变形工件，优先选配专用末端夹具，比强行靠软件调参更稳定、成本更低。',
+      takeawayEn: 'For irregular or deformable parts, matching a dedicated end-effector is more reliable and cheaper than tuning motion parameters alone.',
+      realScenesZh: '无人饮品/咖啡亭、药瓶与试剂管搬运、食品与异形件上下料。',
+      realScenesEn: 'Unmanned beverage/coffee kiosks, vial and reagent handling, food and irregular-part tending.',
+      sandboxTemplateId: 'template_coffee',
+    },
     bundlePath: './bundles/level1_coffee/bundle.json',
     unlockedSlots: ['tool'],
     autoOpenSlot: 'tool',
@@ -293,6 +308,20 @@ export const LEVELS: LevelSpec[] = [
       '无人咖啡亭出杯工位：纸杯偏离标称取杯垫，固定点盲抓失败。需为腕部 reCamera 匹配正确的视觉算法，实现动态手眼位姿补偿与直立出杯。',
     industrialScenarioEn:
       'Unmanned coffee kiosk: paper cup sits off the nominal mat; fixed blind pose misses. Equip wrist reCamera with the right vision algorithm for dynamic pose compensation and upright serving.',
+    siGuide: {
+      phase: 'hardware',
+      problemZh: '现场纸杯没放在固定坐标点上，按死坐标“盲抓”会直接抓空。',
+      problemEn: 'Cups do not arrive at a fixed coordinate on site; blind-picking a hardcoded pose misses completely.',
+      focusZh: '视觉的作用是解决“来料位置不固定”——对比盲抓、贴二维码靶标、AI 识别纠偏各自的适用现场。',
+      focusEn: 'Vision solves inconsistent part placement—compare blind picking, fiducial tags, and AI detection for your field constraints.',
+      goalZh: '为腕部相机选配合适的视觉方案，自动定位偏移的纸杯并完成出杯。',
+      goalEn: 'Select the right wrist-camera vision mode to locate displaced cups automatically and complete serving.',
+      takeawayZh: '现场无法做精密定位治具时，加一颗腕部 reCamera 即可自动纠偏，大幅降低工装改造成本。',
+      takeawayEn: 'When tight mechanical fixtures are impractical, adding a wrist reCamera automates offset correction and cuts tooling cost.',
+      realScenesZh: '人工摆料上下料、无人零售取放、无卡槽桌面零件拾取。',
+      realScenesEn: 'Manual tray tending, unmanned retail pick-and-place, unfixtured tabletop part picking.',
+      sandboxTemplateId: 'template_coffee',
+    },
     bundlePath: './bundles/level2_speed/bundle.json',
     unlockedSlots: ['tool', 'vision'],
     autoOpenSlot: 'vision',
@@ -339,6 +368,20 @@ export const LEVELS: LevelSpec[] = [
       'SMT 隔板上下料工位：过快会触发伺服跟随滞后（拐角下垂吃掉过板净高），直连捷径挡有 150mm 扫码立柱需电子围栏绕行，绕行通道旁有周期伸出的协同气动滑台需接触防撞驻留续跑。',
     industrialScenarioEn:
       'SMT transfer cell: high speed induces servo lag (corner-cutting sag eats into divider clearance); direct path crosses a 150mm AOI pillar requiring keep-out bypass, while a co-working shuttle periodically enters the bypass corridor requiring collision guard hold-and-resume.',
+    siGuide: {
+      phase: 'cell',
+      problemZh: '电子产线搬运 PCB 需跨过中间隔板，同时要避开 150mm 扫码立柱和周期伸出的协同滑台。',
+      problemEn: 'Moving PCBs in an electronics cell requires clearing a central divider while avoiding a 150mm scanner pillar and a periodic co-working shuttle.',
+      focusZh: '平整板件用真空吸嘴；跑太快会因轨迹滞后擦撞隔板，需同时权衡抬升高度、速度、电子围栏与防撞保护。',
+      focusEn: 'Use vacuum suction for flat boards; excess speed causes corner sag over the divider, so balance lift height, pace, keep-out fence, and collision guard.',
+      goalZh: '安全绕开立柱与隔板，遇到滑台自动暂停避让并续跑，把 PCB 稳妥放到目标位。',
+      goalEn: 'Clear the pillar and divider safely, hold-and-resume for the shuttle, and place the PCB accurately.',
+      takeawayZh: '产线落地不能只追求单次最快，需用“合理节拍 + 电子围栏 + 防撞暂停”换取连续无故障量产。',
+      takeawayEn: 'Production deployment is not just peak speed—combine balanced pace, keep-out fences, and collision hold-and-resume for trouble-free uptime.',
+      realScenesZh: '3C/SMT 产线上下料、带安全隔板工位、与 AGV/滑台协同接驳。',
+      realScenesEn: '3C/SMT line tending, partitioned workcells, and handoffs with AGVs or pneumatic shuttles.',
+      sandboxTemplateId: 'template_pcb',
+    },
     bundlePath: './bundles/level3_pcb/bundle.json',
     unlockedSlots: ['tool', 'motion', 'safety'],
     autoOpenSlot: 'motion',
@@ -387,6 +430,20 @@ export const LEVELS: LevelSpec[] = [
       '主板下线电气测试：PCB 放入治具后需保压驻留 1.2s 以上使探针可靠接触，否则测报 NG 导致误剔废。',
     industrialScenarioEn:
       'Mainboard electrical test: PCB must dwell in fixture >=1.2s for reliable probe contact, or fails test as NG.',
+    siGuide: {
+      phase: 'cell',
+      problemZh: '主板放进 ICT 测试治具后，压紧时间不够会导致探针接触不良，误判或把不良品混入良品仓。',
+      problemEn: 'After placing a mainboard in the ICT fixture, insufficient dwell time causes poor probe contact, false fails, or NG boards mixing into the pass bin.',
+      focusZh: '机械臂不只是搬运工，还要配合工艺节拍（保压驻留）并依据测试信号自动把 OK/NG 分流。',
+      focusEn: 'The arm is part of the process—match fixture dwell timing and route OK/NG boards automatically from test signals.',
+      goalZh: '设好足够的测试驻留时间并开启 NG 分选，确保测试通过且不污染良品料仓。',
+      goalEn: 'Set sufficient probe dwell time and enable NG sorting so boards pass test without contaminating the good bin.',
+      takeawayZh: '对接质检/测试工位时，把“工艺等待时间”和“OK/NG 双料仓分流”做成标准闭环，避免不良品流出。',
+      takeawayEn: 'For inspection cells, standardize process dwell timing and dual OK/NG bin routing to prevent defect escapes.',
+      realScenesZh: '主板/模组电气测试、外观质检分选、老化测试治具上下料。',
+      realScenesEn: 'Mainboard/module electrical testing, visual QC sorting, and burn-in fixture tending.',
+      sandboxTemplateId: 'template_pcb',
+    },
     bundlePath: './bundles/level4_inspection/bundle.json',
     unlockedSlots: ['tool', 'motion', 'safety'],
     autoOpenSlot: 'motion',
@@ -433,6 +490,20 @@ export const LEVELS: LevelSpec[] = [
       '来料位置微漂移工位：通过端载相机与 ONNX 神经网络策略实时闭环对准吸取。',
     industrialScenarioEn:
       'Feeder position drift: real-time wrist camera and ONNX policy closed-loop visual alignment.',
+    siGuide: {
+      phase: 'cell',
+      problemZh: '来料在机械臂下降抓取过程中仍会继续滑动偏移，只拍一次照（开环）还是会吸偏。',
+      problemEn: 'Incoming boards keep drifting while the arm descends to pick, so a single open-loop snapshot still misses.',
+      focusZh: '理解“单帧拍照定位”与“边降边看持续追踪（闭环伺服）”的边界，并兼顾越障与安全围栏。',
+      focusEn: 'Understand when single-shot alignment breaks down vs continuous closed-loop servoing during descent, alongside obstacle clearance and keep-outs.',
+      goalZh: '启用实时闭环视觉追踪，动态跟住漂移的 PCB 并安全越障放置。',
+      goalEn: 'Enable real-time closed-loop visual servoing to track drifting PCBs and clear obstacles to placement.',
+      takeawayZh: '当来料在抓取瞬间仍会移动或抖动时，单帧识别不够用，需上实时闭环伺服策略。',
+      takeawayEn: 'When parts shift or vibrate up to the grasp instant, single-frame detection is insufficient—deploy closed-loop visual servoing.',
+      realScenesZh: '传送带微漂移抓取、柔性供料器拾取、易滑动平面件搬运。',
+      realScenesEn: 'Conveyor micro-drift picking, flexible bowl/tray feeders, and sliding flat-part handling.',
+      sandboxTemplateId: 'template_pcb',
+    },
     bundlePath: './bundles/level5_policy/bundle.json',
     unlockedSlots: ['tool', 'vision', 'motion', 'safety'],
     autoOpenSlot: 'vision',
@@ -526,6 +597,20 @@ export const EXTENDED_LEVELS: ExtendedLevelSpec[] = [
       'lab_desktop 桌面教学与原型工位：SO-ARM101（5 个机械臂关节 + 1 个平行夹爪，无重力补偿与机械零点校验，无物理急停仅靠软件停机与断电开关）。俯仰与滚转可直接控制，偏航角由 5-DOF 运动学耦合——规划直线运动时启用 auto_yaw=True，并在首跑保持 speed_scale <= 0.3，退出时自动折叠回到 park() 姿态。',
     industrialScenarioEn:
       'lab_desktop teaching & prototyping cell: SO-ARM101 (5 arm DOF + 1 parallel gripper, no gravity compensation or mechanical zero-check, no physical E-stop—software stops only). Pitch and roll are directly controlled while yaw is coupled, so pass auto_yaw=True for Cartesian moves, keep speed_scale <= 0.3 for first runs, and finish in folded park() posture.',
+    siGuide: {
+      phase: 'deploy',
+      problemZh: '预算有限、负载轻的桌面或教学/实验室场景，如何用入门级 5 轴桌面臂完成分拣。',
+      problemEn: 'How to automate light-payload lab, teaching, or budget-constrained desktop sorting with an entry 5-DOF arm.',
+      focusZh: '了解轻量 5 轴臂与 6 轴工业臂的能力边界（无物理急停、偏航角自动解算、首跑低速）。',
+      focusEn: 'Know the boundary between a light 5-DOF arm and a 6-DOF industrial arm (no physical E-stop, auto_yaw coupling, slow first runs).',
+      goalZh: '在安全低速下完成桌面方块抓取并准确放入目标分选盒。',
+      goalEn: 'Pick the desktop cube at safe low speed and place it accurately into the target sorting bin.',
+      takeawayZh: '轻负载与概念验证项目可选 SO-ARM101 降低前期投入；上现场时务必预留外部断电开关。',
+      takeawayEn: 'Choose SO-ARM101 to lower upfront cost on light-duty PoCs, and always wire an accessible external power cutoff on site.',
+      realScenesZh: '实验室样本轻载搬运、桌面分拣演示、高校与展厅原型验证。',
+      realScenesEn: 'Light lab sample handling, desktop sorting demos, and university or showroom PoC prototypes.',
+      sandboxTemplateId: 'template_so101_pick',
+    },
     objectivesZh: [
       '认识 SO-ARM101 构型：5 轴机械臂 + 1 夹爪（共 6 舵机），与 6+1 轴 B601-DM 区分',
       '在 5-DOF 笛卡尔运动中启用 auto_yaw=True 自动解算偏航角',
@@ -597,6 +682,19 @@ export const EXTENDED_LEVELS: ExtendedLevelSpec[] = [
       '真实设备联调前安全门禁：程序不得把 Operator PIN 写入脚本或 Cookie（解锁必须携带 set_cookie: false，仅内存 Bearer 持证并在完成后 lock()）；同一时刻仅允许单一客户端持有控制租约（acquire_lease / release_lease）；任何真机首跑强制 speed_scale <= 0.3；仅可恢复超时类故障允许调用 arm.recover()，锁存碰撞/急停须停机人工清错；导出与执行前必须完成基于 content_sha256 的两阶段点位预检。',
     industrialScenarioEn:
       'Pre-hardware safety gate: never hardcode Operator PIN or persist auth cookies (unlock via set_cookie: false with in-memory Bearer token and lock() afterward); only one client may hold the motion lease (acquire_lease / release_lease); enforce speed_scale <= 0.3 for first runs; call arm.recover() ONLY on recoverable faults while stopping for manual cockpit clear on latched collisions/E-stops; and complete two-phase content_sha256 pose preflight before real-arm handoff.',
+    siGuide: {
+      phase: 'deploy',
+      problemZh: '设备买回现场后，第一天上电联调如何防止误操作、抢控或撞机。',
+      problemEn: 'On day-one hardware commissioning at a customer site, how do you prevent misoperation, lease hijacking, or crashes?',
+      focusZh: '走一遍真机上线前的 5 项标准安全动作：口令鉴权、单人控臂、首跑限速、故障分级与点位核验。',
+      focusEn: 'Practice the 5 standard pre-hardware safety checks: PIN auth, single-client lease, first-run speed cap, fault triage, and pose verification.',
+      goalZh: '完成 5 项安全预演并保持低速，通过受控空跑验收。',
+      goalEn: 'Complete all 5 safety drills and keep speed capped to pass the controlled dry-run check.',
+      takeawayZh: '建立标准化的首跑限速与故障处理 SOP，是把仿真方案安全交付到客户现场的最后一公里。',
+      takeawayEn: 'A standardized slow-first-run and fault-triage SOP is the last mile for handing over a simulated cell safely to a live customer site.',
+      realScenesZh: '客户现场首日开箱联调、多终端并发防抢控、交付前安全验收。',
+      realScenesEn: 'Customer day-one commissioning, multi-terminal lease safety, and pre-handover acceptance testing.',
+    },
     objectivesZh: [
       'Operator PIN 解锁/上锁演练：set_cookie: false 仅内存持证，退出前 lock()',
       '单客户端控制租约演练：acquire_lease 获取与洁净 release_lease 释放（不滥用 force=True）',
@@ -622,35 +720,35 @@ export const EXTENDED_LEVELS: ExtendedLevelSpec[] = [
     rehearsalSteps: [
       {
         id: 'operator_pin',
-        titleZh: '1. Operator PIN 解锁 / 上锁 (set_cookie: false)',
-        titleEn: '1. Operator PIN Unlock / Lock (set_cookie: false)',
-        detailZh: 'POST /api/v1/auth/unlock 仅返回内存 Bearer Token，禁止落盘 Cookie 或硬编码进脚本。',
+        titleZh: '1. 操作员口令鉴权（防未授权误触）',
+        titleEn: '1. Operator PIN Auth (Prevent Unauthorized Motion)',
+        detailZh: 'POST /api/v1/auth/unlock 仅返回内存 Bearer Token（set_cookie: false），禁止落盘 Cookie 或硬编码进脚本。',
         detailEn: 'POST /api/v1/auth/unlock uses set_cookie: false for memory-only Bearer auth; never hardcode PINs.',
         actionLabelZh: '演练解锁 → 上锁',
         actionLabelEn: 'Drill Unlock → Lock',
       },
       {
         id: 'single_lease',
-        titleZh: '2. 单客户端控制租约 (acquire / release_lease)',
-        titleEn: '2. Single-Client Lease (acquire / release_lease)',
-        detailZh: '同一时刻仅有一个客户端持有运动控制权；任务结束或异常退出须洁净释放租约。',
-        detailEn: 'Only one client holds the motion lease at a time; release cleanly on completion or exit.',
+        titleZh: '2. 单人控臂防抢控',
+        titleEn: '2. Single-Operator Arm Control (No Competing Clients)',
+        detailZh: '同一时刻仅有一个客户端持有运动控制权（acquire / release_lease）；任务结束或异常退出须洁净释放租约。',
+        detailEn: 'Only one client holds the motion lease at a time (acquire / release_lease); release cleanly on completion or exit.',
         actionLabelZh: '演练申请 → 释放',
         actionLabelEn: 'Drill Acquire → Release',
       },
       {
         id: 'first_run_speed',
-        titleZh: '3. 首跑限速纪律 (speed_scale <= 0.3)',
-        titleEn: '3. First-Run Speed Discipline (speed_scale <= 0.3)',
-        detailZh: '真机首次运行或点位未知时，须将关节速度比例限制在 0.30× 以内并手扶急停开关。',
+        titleZh: '3. 首跑低速安全纪律 (≤ 0.30×)',
+        titleEn: '3. First-Run Slow Speed Discipline (≤ 0.30×)',
+        detailZh: '真机首次运行或点位未知时，须将关节速度比例限制在 speed_scale <= 0.30 以内并手扶急停开关。',
         detailEn: 'Clamp speed_scale <= 0.30 on first real-arm runs with an operator ready at the E-stop.',
         actionLabelZh: '校验当前限速',
         actionLabelEn: 'Verify Speed Cap',
       },
       {
         id: 'fault_recovery',
-        titleZh: '4. recover() 与不可恢复故障边界',
-        titleEn: '4. recover() vs Non-Recoverable Fault Stop',
+        titleZh: '4. 故障分级处理（自动恢复 vs 必须停机）',
+        titleEn: '4. Fault Triage (Auto-Recover vs Mandatory Stop)',
         detailZh: '仅 WATCHDOG_TIMEOUT / CONTROL_DEADLINE / HANDOVER_UNSETTLED 允许 arm.recover()；锁存 COLLISION 与急停须停机检查并在驾驶舱人工清除。',
         detailEn: 'Call arm.recover() ONLY on recoverable faults; latched COLLISION / E-stop must halt for manual cockpit clear.',
         actionLabelZh: '确认故障判别',
@@ -658,8 +756,8 @@ export const EXTENDED_LEVELS: ExtendedLevelSpec[] = [
       },
       {
         id: 'pose_sha256_preflight',
-        titleZh: '5. content_sha256 两阶段点位预检',
-        titleEn: '5. content_sha256 Two-Phase Pose Preflight',
+        titleZh: '5. 上电前点位一致性核验（防漂移误跑）',
+        titleEn: '5. Pre-Motion Pose Consistency Check (Prevent Drift)',
         detailZh: '导出期绑定 pose_id + 64 位 content_sha256；运行前只读核验 GET /api/v1/poses 摘要一致且 stale=false。',
         detailEn: 'Bind pose_id + 64-char content_sha256 at export; verify exact digest & stale=false via GET /api/v1/poses before motion.',
         actionLabelZh: '执行两阶段预检',
@@ -1539,7 +1637,7 @@ export function computeFeasibilityAndBom(
 
   if (result.collisionOccurred) {
     recommendations.push({
-      zh: '发生碰撞停机！请检查工作区禁捕区配置或降低关节速度比例。',
+      zh: '发生碰撞停机！请检查工作区禁入区配置或降低关节速度比例。',
       en: 'Collision stop triggered. Check workspace keepout boundaries or reduce speed scale.',
     });
   }
@@ -1557,7 +1655,7 @@ export function computeFeasibilityAndBom(
   }
   if (result.code === 'WORKSPACE_VIOLATION') {
     recommendations.push({
-      zh: '越界违规或触碰禁捕区！请调整抬升高度（Via Point Z）或校准路径点。',
+      zh: '越界违规或触碰禁入区！请调整抬升高度（Via Point Z）或校准路径点。',
       en: 'Keepout box or workspace violation. Increase viaPointZ or adjust trajectory waypoints.',
     });
   }
@@ -1575,7 +1673,7 @@ export function computeFeasibilityAndBom(
   }
   if (uph < 30) {
     recommendations.push({
-      zh: `生产节拍偏低（当前 UPH: ${uph} < 30）。在确保安全禁捕区与夹持稳固的前提下，可适当优化路径或提升速度比例。`,
+      zh: `生产节拍偏低（当前 UPH: ${uph} < 30）。在确保安全禁入区与夹持稳固的前提下，可适当优化路径或提升速度比例。`,
       en: `Production throughput is low (${uph} UPH < 30). Consider trajectory optimization or moderate speed increase within safe keepout boundaries.`,
     });
   }

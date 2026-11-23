@@ -34,6 +34,7 @@ import type { PageBridgeStatus } from '../adapters/pageBridgeClient.ts';
 import { generateSandboxPythonScript } from '../exporter/zipExporter.ts';
 import { pick, t } from '../i18n/index.ts';
 import { trapFocus } from './BomModal.ts';
+import { resolveToolDisplayLabel } from './Controls.ts';
 import { el } from './dom.ts';
 
 export type SandboxWorkbenchTab = 'blocks' | 'cell';
@@ -248,7 +249,7 @@ function blockSummaryChip(block: SandboxBlock, config: JobRunConfig): string {
       return m !== 'fixed' && block.targetLabel ? `${base} · ${block.targetLabel}` : base;
     }
     case 'pick':
-      return config.toolId;
+      return resolveToolDisplayLabel(config.toolId);
     case 'via': {
       if (block.clearance === 'bypass') return 'Bypass';
       const mm = Math.round((block.viaZ ?? (block.clearance === 'low' ? 0.06 : 0.11)) * 1000);

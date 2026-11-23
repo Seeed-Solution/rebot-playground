@@ -109,6 +109,7 @@ export class OnboardingTour {
   private readonly progressEl: HTMLElement;
   private readonly titleEl: HTMLElement;
   private readonly bodyEl: HTMLElement;
+  private readonly visualEl: HTMLElement;
   private readonly hintEl: HTMLElement;
   private readonly dotsRow: HTMLElement;
   private readonly actionBtn: HTMLButtonElement;
@@ -183,6 +184,9 @@ export class OnboardingTour {
     this.bodyEl.style.fontSize = '12.5px';
     this.bodyEl.style.lineHeight = '1.45';
     this.bodyEl.style.color = 'var(--text, #f4f8fc)';
+
+    this.visualEl = el('div', { class: 'onboarding-visual' });
+    this.visualEl.hidden = true;
 
     this.hintEl = el('p', {
       class: 'onboarding-hint',
@@ -263,7 +267,7 @@ export class OnboardingTour {
       'aria-labelledby': 'onboarding-step-title',
       'aria-live': 'polite',
       hidden: '',
-    }, [head, this.titleEl, this.bodyEl, this.hintEl, this.dotsRow, footer]);
+    }, [head, this.titleEl, this.bodyEl, this.visualEl, this.hintEl, this.dotsRow, footer]);
 
     this.root.addEventListener('keydown', (ev: Event) => {
       const ke = ev as KeyboardEvent;
@@ -444,6 +448,39 @@ export class OnboardingTour {
     });
     this.titleEl.textContent = t(current.titleKey);
     this.bodyEl.textContent = t(current.bodyKey);
+    if (current.id === 'observe') {
+      const pillarKeys: readonly StringKey[] = [
+        'onboarding.pillarArm',
+        'onboarding.pillarTool',
+        'onboarding.pillarVision',
+        'onboarding.pillarSafety',
+      ];
+      this.visualEl.hidden = false;
+      this.visualEl.replaceChildren(
+        el(
+          'div',
+          { class: 'onboarding-pillars' },
+          pillarKeys.map((k) => el('span', { class: 'onboarding-chip' }, [t(k)]))
+        )
+      );
+    } else if (current.id === 'handoff') {
+      const roadKeys: readonly StringKey[] = [
+        'onboarding.road1',
+        'onboarding.road2',
+        'onboarding.road3',
+      ];
+      this.visualEl.hidden = false;
+      this.visualEl.replaceChildren(
+        el(
+          'div',
+          { class: 'onboarding-roadmap' },
+          roadKeys.map((k) => el('span', { class: 'onboarding-chip' }, [t(k)]))
+        )
+      );
+    } else {
+      this.visualEl.hidden = true;
+      this.visualEl.replaceChildren();
+    }
     this.hintEl.textContent = t(current.hintKey);
 
     this.skipBtn.textContent = t('onboarding.skip');

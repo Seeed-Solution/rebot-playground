@@ -257,7 +257,17 @@ class App {
   /** A pointer is held inside the drawer (slider drag): defer control rebuilds until release. */
   private slotPointerDown = false;
   private slotDirty = false;
-  private missionCollapsed = window.matchMedia('(max-width: 767px), (max-height: 500px)').matches;
+  private missionCollapsed = this.defaultMissionCollapsed();
+
+  private defaultMissionCollapsed(): boolean {
+    return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 767px), (max-height: 500px)').matches
+      : false;
+  }
+
+  private syncOnboardingOpenSlotClass(): void {
+    this.onboardingTour.root.classList.toggle('has-open-slot', this.openSlot !== null);
+  }
 
   // Sandbox workbench session state & versioned IndexedDB persistence
   private readonly sandboxStore = createSandboxStore();
@@ -389,6 +399,9 @@ class App {
           void this.setMode('sandbox');
         }
       },
+      onStepChange: () => this.syncOnboardingOpenSlotClass(),
+      onComplete: () => this.syncOnboardingOpenSlotClass(),
+      onDismiss: () => this.syncOnboardingOpenSlotClass(),
     });
 
     const pipWrap = el('div', { class: 'pip-anchor' }, [this.pip.root]);
@@ -1147,16 +1160,27 @@ class App {
 
   private async setMode(m: AppMode): Promise<void> {
     if (m === this.mode) return;
+    if (m === 'sandbox') {
+      await this.enterSandbox();
+      return;
+    }
     this.cancelPendingSandboxAutoSave();
     this.mode = m;
     this.header.setMode(m);
-    if (m === 'sandbox') {
-      this.onboardingTour.close();
-    }
-    await this.loadSpec(m === 'campaign' ? LEVELS[0] : SANDBOX_TEMPLATES[0]);
-    if (m === 'sandbox') {
-      void this.initSandboxPersistence(!this.initialSandboxRestored);
-    }
+    await this.loadSpec(LEVELS[0]);
+  }
+
+  private async enterSandbox(templateId?: string): Promise<void> {
+    const targetTpl =
+      (templateId ? SANDBOX_TEMPLATES.find((tp) => tp.id === templateId) : undefined) ??
+      SANDBOX_TEMPLATES[0];
+    this.cancelPendingSandboxAutoSave();
+    this.mode = 'sandbox';
+    this.header.setMode('sandbox');
+    this.onboardingTour.close();
+    this.syncOnboardingOpenSlotClass();
+    await this.loadSpec(targetTpl);
+    void this.initSandboxPersistence(!templateId && !this.initialSandboxRestored);
   }
 
   private cancelPendingSandboxAutoSave(): void {
@@ -1538,9 +1562,14 @@ class App {
     this.diag.show(null, spec.id);
     this.viewport?.showFailureFocus(null);
     this.viewport?.clearActualTrail();
-    // Desktop and tablet/split-screen windows: open the level's primary slot; narrow phones stay collapsed over the 3D scene.
+    this.missionCollapsed = this.defaultMissionCollapsed();
+    this.onboardingTour.syncForLevel(this.mode === 'campaign' && isLevel(spec) ? spec.index : null);
+    this.syncOnboardingOpenSlotClass();
+    // Desktop and tablet/split-screen windows: open the level's primary slot unless L1 tour is open; narrow phones stay collapsed over the 3D scene.
     const auto = isLevel(spec) ? spec.autoOpenSlot : undefined;
-    const nextSlot = auto && window.innerWidth >= 520 && this.unlockedSlots().has(auto) ? auto : null;
+    const tourBlocksAutoSlot = isLevel(spec) && spec.index === 1 && this.onboardingTour.isOpen();
+    const nextSlot =
+      auto && window.innerWidth >= 520 && this.unlockedSlots().has(auto) && !tourBlocksAutoSlot ? auto : null;
     if (nextSlot && nextSlot === this.openSlot) {
       this.slotPointerDown = false;
       this.slotKey = '';
@@ -1548,10 +1577,10 @@ class App {
     } else {
       this.setSlotOpen(nextSlot, false);
     }
+    this.syncOnboardingOpenSlotClass();
     this.renderDock();
 
     if (!this.isArmd) {
-      this.onboardingTour.syncForLevel(this.mode === 'campaign' && isLevel(spec) ? spec.index : null);
       await this.loadSpecWasm(spec, token);
       return;
     }
@@ -2377,6 +2406,8 @@ class App {
         } catch (_) {
           // storage unavailable
         }
+        this.missionCollapsed = true;
+        this.renderMission();
         recordFunnelEvent('level_pass', { levelId: s.id, estimatedUph: uph, toolId: this.config.toolId });
       } else {
         recordFunnelEvent('level_fail', { levelId: s.id, failureCode: resolved.code ?? undefined, toolId: this.config.toolId });
@@ -2994,13 +3025,17 @@ class App {
   }
 
   private setSlotOpen(slot: LoadoutSlotId | null, returnFocus: boolean, focusInside = false): void {
-    if (slot === this.openSlot) return;
+    if (slot === this.openSlot) {
+      this.syncOnboardingOpenSlotClass();
+      return;
+    }
     const prev = this.openSlot;
     this.openSlot = slot;
     this.slotPointerDown = false;
     this.slotPopover.hidden = !slot;
+    this.syncOnboardingOpenSlotClass();
     if (!slot) this.slotContextKey = '';
-    if (slot && !isLevel(this.spec) && window.innerWidth < 768 && !this.missionCollapsed) {
+    if (slot !== null && typeof window !== 'undefined' && window.innerWidth <= 767 && !this.missionCollapsed) {
       this.missionCollapsed = true;
       this.renderMission();
     }
@@ -3457,6 +3492,18 @@ class App {
 
     const s = this.spec;
     const kicker = isLevel(s) ? `LEVEL ${s.index} / ${ALL_LEVELS.length}` : s.robot === 'so-arm101' ? 'SO-ARM101' : 'reBot B601-DM';
+    const phaseTag =
+      isLevel(s) && s.siGuide
+        ? el('span', { class: 'mission-phase-tag' }, [
+            t(
+              s.siGuide.phase === 'hardware'
+                ? 'guidePhaseHardware'
+                : s.siGuide.phase === 'cell'
+                  ? 'guidePhaseCell'
+                  : 'guidePhaseDeploy'
+            ),
+          ])
+        : null;
     const title = isLevel(s) ? pick(s.titleZh, s.titleEn) : pick(s.nameZh, s.nameEn);
     const toggle = el('button', {
       type: 'button',
@@ -3482,11 +3529,26 @@ class App {
       this.missionSlot.replaceChildren(chip);
       return;
     }
+    const guideRow = (labelKey: 'guideProblem' | 'guideFocus' | 'guideGoal', valueText: string) =>
+      el('div', { class: 'mission-guide-row' }, [
+        el('span', { class: 'mission-guide-k' }, [t(labelKey)]),
+        el('span', { class: 'mission-guide-v' }, [valueText]),
+      ]);
     const body: HTMLElement[] = isLevel(s)
       ? [
-          el('p', { class: 'mission-sub' }, [pick(s.subtitleZh, s.subtitleEn)]),
-          el('div', { class: 'mission-label' }, [t('scenario')]),
-          el('p', { class: 'mission-body' }, [pick(s.industrialScenarioZh, s.industrialScenarioEn)]),
+          ...(s.siGuide
+            ? [
+                el('div', { class: 'mission-guide' }, [
+                  guideRow('guideProblem', pick(s.siGuide.problemZh, s.siGuide.problemEn)),
+                  guideRow('guideFocus', pick(s.siGuide.focusZh, s.siGuide.focusEn)),
+                  guideRow('guideGoal', pick(s.siGuide.goalZh, s.siGuide.goalEn)),
+                ]),
+              ]
+            : [
+                el('p', { class: 'mission-sub' }, [pick(s.subtitleZh, s.subtitleEn)]),
+                el('div', { class: 'mission-label' }, [t('scenario')]),
+                el('p', { class: 'mission-body' }, [pick(s.industrialScenarioZh, s.industrialScenarioEn)]),
+              ]),
           ...this.buildLevelMissionExtras(s),
         ]
       : [
@@ -3603,7 +3665,11 @@ class App {
     this.missionSlot.replaceChildren(
       el('section', { class: 'glass-card mission' }, [
         el('div', { class: 'mission-head' }, [
-          el('div', { class: 'mission-kicker mono' }, [el('span', { class: 'brand-dot', 'aria-hidden': 'true' }), kicker]),
+          el('div', { class: 'mission-kicker mono' }, [
+            el('span', { class: 'brand-dot', 'aria-hidden': 'true' }),
+            kicker,
+            phaseTag,
+          ]),
           toggle,
         ]),
         el('h2', { class: 'mission-title' }, [title]),
@@ -3677,6 +3743,7 @@ class App {
     );
 
     // Pass card / KPI card, batch card
+    const ready = this.reportReady();
     const results: HTMLElement[] = [];
     let nextOffered = false;
     if (this.result && this.result.success && !this.running) {
@@ -3693,15 +3760,70 @@ class App {
           el('div', { class: `kpi ${safetyCls}` }, [el('span', { class: 'kpi-label' }, [t('kpiSafety')]), el('span', { class: 'kpi-value mono' }, [sum.safetyMargin.toUpperCase()])]),
         ]),
       ]);
+      if (isLevel(s) && s.siGuide) {
+        const guide = s.siGuide;
+        card.append(
+          el('div', { class: 'pass-takeaway' }, [
+            el('div', { class: 'pass-takeaway-row' }, [
+              el('span', { class: 'mission-guide-k' }, [t('passTakeawayTitle')]),
+              el('span', { class: 'mission-guide-v' }, [pick(guide.takeawayZh, guide.takeawayEn)]),
+            ]),
+            el('div', { class: 'pass-takeaway-row' }, [
+              el('span', { class: 'mission-guide-k' }, [t('passRealScenesLabel')]),
+              el('span', { class: 'mission-guide-v' }, [pick(guide.realScenesZh, guide.realScenesEn)]),
+            ]),
+          ])
+        );
+      }
       if (isLevel(s)) {
         const next = ALL_LEVELS.find((l) => l.index === s.index + 1);
+        const bomBtn = el(
+          'button',
+          {
+            type: 'button',
+            class: 'glass-btn',
+            'data-testid': 'pass-view-bom-btn',
+          },
+          [t('passViewBom')]
+        );
+        bomBtn.disabled = !ready;
+        bomBtn.addEventListener('click', () => this.openBom());
+
+        const sandboxTplId = s.siGuide?.sandboxTemplateId;
         if (next) {
           nextOffered = true;
           const nb = el('button', { type: 'button', class: 'glass-btn btn-primary btn-block', 'data-testid': 'next-level-btn' }, [`${t('nextLevel')} → L${next.index}`]);
           nb.addEventListener('click', () => void this.loadSpec(next));
           card.append(nb);
+
+          const secondaryActions: HTMLElement[] = [bomBtn];
+          if (s.id === 'level5_policy') {
+            const sandboxBtn = el(
+              'button',
+              {
+                type: 'button',
+                class: 'glass-btn',
+                'data-testid': 'pass-try-sandbox-btn',
+              },
+              [t('passTrySandbox')]
+            );
+            sandboxBtn.addEventListener('click', () => void this.enterSandbox(sandboxTplId));
+            secondaryActions.push(sandboxBtn);
+          }
+          card.append(el('div', { class: 'pass-actions' }, secondaryActions));
         } else {
-          card.append(el('p', { class: 'pass-note' }, [t('allLevelsPassed')]));
+          card.append(el('p', { class: 'pass-note' }, [t('passAllSummaryNote')]));
+          const sandboxBtn = el(
+            'button',
+            {
+              type: 'button',
+              class: 'glass-btn btn-primary',
+              'data-testid': 'pass-try-sandbox-btn',
+            },
+            [t('passTrySandbox')]
+          );
+          sandboxBtn.addEventListener('click', () => void this.enterSandbox(sandboxTplId));
+          card.append(el('div', { class: 'pass-actions' }, [sandboxBtn, bomBtn]));
         }
       } else if (!this.isArmd) {
         const deployBtn = el('button', {
@@ -3767,7 +3889,6 @@ class App {
       b.addEventListener('click', onClick);
       return b;
     };
-    const ready = this.reportReady();
     const runLabel = this.running ? t('running') : nextOffered ? t('runAgain') : t('runCycle');
     const liveBlocked = this.isLiveHardwareBlockedForSpec();
     const toolBlocked = this.hasInvalidToolSelection();

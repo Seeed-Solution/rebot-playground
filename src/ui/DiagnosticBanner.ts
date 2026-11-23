@@ -318,6 +318,11 @@ export class DiagnosticBanner {
       });
       this.root.append(el('div', { class: 'diag-row diag-slots' }, [el('b', {}, [t('diagCheckSlots') + colon]), ...slotBtns]));
     }
-    if (r.message) this.root.append(el('p', { class: 'diag-msg mono' }, [r.message]));
+    const hasLocalizedCause =
+      Boolean(fv && pick(fv.detailZh, fv.detailEn).trim()) ||
+      (cause !== '任务工序未全部完成。' && !cause.includes('具体接触信息见下方引擎消息'));
+    if (r.message && (lang !== 'zh' || !hasLocalizedCause)) {
+      this.root.append(el('p', { class: 'diag-msg mono' }, [r.message]));
+    }
   }
 }
