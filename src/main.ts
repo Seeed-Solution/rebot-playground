@@ -266,7 +266,7 @@ class App {
   }
 
   private syncOnboardingOpenSlotClass(): void {
-    this.onboardingTour.root.classList.toggle('has-open-slot', this.openSlot !== null);
+    this.slotPopover.classList.toggle('below-tour', this.onboardingTour.isOpen());
   }
 
   // Sandbox workbench session state & versioned IndexedDB persistence
@@ -3131,13 +3131,14 @@ class App {
       if (valEl) valEl.style.color = '#fbbf24';
     }
     const r = this.result;
+    const displayTimeS = this.running ? (s?.simTimeS ?? 0) : (r && r.cycleTimeS > 0 ? r.cycleTimeS : (s?.simTimeS ?? 0));
     const slot = this.header.telemetrySlot;
     slot.setAttribute('aria-label', t('hudAria'));
     slot.replaceChildren(
-      pill(t('hudTcp'), `${fmt(tcp[0], 3)}, ${fmt(tcp[1], 3)}, ${fmt(tcp[2], 3)}`, 'tele-tcp'),
-      pill(t('hudSimTime'), `${fmt(s?.simTimeS ?? 0, 2)} s`),
       stagePill,
-      ...(r && r.cycleTimeS > 0 ? [pill(t('hudCycleUph'), `${fmt(r.cycleTimeS, 2)} s · ${Math.round(3600 / r.cycleTimeS)}`)] : [])
+      pill(t('hudSimTime'), `${fmt(displayTimeS, 2)} s`),
+      ...(r && r.cycleTimeS > 0 ? [pill(t('hudOutput'), t('hudOutputUnit', { n: Math.round(3600 / r.cycleTimeS) }))] : []),
+      ...(this.isArmd ? [pill(t('hudTcp'), `${fmt(tcp[0], 3)}, ${fmt(tcp[1], 3)}, ${fmt(tcp[2], 3)} m`, 'tele-tcp')] : [])
     );
   }
 
@@ -3221,7 +3222,12 @@ class App {
   private buildLevelMissionExtras(s: LevelSpec): HTMLElement[] {
     const extras: HTMLElement[] = [];
     if (s.index === 1 && !this.isArmd) {
-      extras.push(OnboardingTour.createReplayButton(() => this.onboardingTour.replay()));
+      extras.push(
+        OnboardingTour.createReplayButton(() => {
+          this.onboardingTour.replay();
+          this.syncOnboardingOpenSlotClass();
+        })
+      );
     }
 
     const ext = s as Partial<ExtendedLevelSpec>;

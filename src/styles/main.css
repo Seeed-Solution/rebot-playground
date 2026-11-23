@@ -415,9 +415,11 @@ p {
 
 .telemetry {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  align-items: center;
   gap: 6px;
   min-width: 0;
+  white-space: nowrap;
 }
 
 .tele {
@@ -4863,9 +4865,25 @@ p {
   pointer-events: auto;
 }
 
-@media (min-width: 1180px) {
-  .onboarding-tour.has-open-slot {
-    right: calc(var(--edge-r, 16px) + 452px);
+@media (min-width: 1024px) {
+  .onboarding-tour {
+    width: min(436px, calc(100vw - 390px));
+    max-height: 272px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.24) transparent;
+  }
+  .slot-popover.below-tour {
+    max-height: calc(100% - 284px);
+  }
+}
+
+@media (min-width: 1024px) and (max-height: 760px) {
+  .onboarding-tour {
+    max-height: 228px;
+  }
+  .slot-popover.below-tour {
+    max-height: calc(100% - 240px);
   }
 }
 
