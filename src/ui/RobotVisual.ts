@@ -10,7 +10,7 @@
 
 import * as THREE from 'three';
 import type { SimSnapshot, ToolId } from '../adapters/types.ts';
-import { ResourceBag, canvasTexture, cylX, latheX, mesh, rbox, box, std, torusX, setGlow } from './three/resources.ts';
+import { ResourceBag, canvasTexture, cylX, cylZ, latheX, mesh, rbox, box, std, torusX, setGlow } from './three/resources.ts';
 
 // ------------------------------------------------------------------ data formats
 
@@ -542,7 +542,7 @@ export function buildAuthenticReCameraUnit(tools: ToolAssets, bag: ResourceBag, 
   return root;
 }
 
-type ToolKind = 'default' | 'wide_cup_gripper' | 'suction' | 'screwdriver';
+type ToolKind = 'default' | 'wide_cup_gripper' | 'suction' | 'screwdriver' | 'soft_finray_gripper';
 
 export class B601RobotVisual {
   /** Robot root in MuJoCo world coordinates (add under the Z-up root group). */
@@ -676,7 +676,13 @@ export class B601RobotVisual {
   }
 
   setTool(toolId: ToolId): void {
-    const kind: ToolKind = toolId === 'wide_cup_gripper' || toolId === 'suction' || toolId === 'screwdriver' ? toolId : 'default';
+    const kind: ToolKind =
+      toolId === 'wide_cup_gripper' ||
+      toolId === 'suction' ||
+      toolId === 'screwdriver' ||
+      toolId === 'soft_finray_gripper'
+        ? toolId
+        : 'default';
     this.kind = kind;
     // gripper_base rail + carriages stay mounted for every rail tool; the screwdriver replaces the whole gripper
     const housing = this.linkMeshes.get('end_link');
@@ -687,7 +693,14 @@ export class B601RobotVisual {
     }
     for (const m of this.fingerBladeMeshes) m.visible = kind === 'default';
     if (kind !== 'default' && !this.tools.has(kind)) {
-      const built = kind === 'wide_cup_gripper' ? this.buildWideCup() : kind === 'suction' ? this.buildSuction() : this.buildScrewdriver();
+      const built =
+        kind === 'wide_cup_gripper'
+          ? this.buildWideCup()
+          : kind === 'suction'
+            ? this.buildSuction()
+            : kind === 'soft_finray_gripper'
+              ? this.buildSoftFinray()
+              : this.buildScrewdriver();
       this.tools.set(kind, built);
     }
     this.tools.forEach((objs, k) => objs.forEach((o) => (o.visible = k === kind)));
@@ -791,6 +804,72 @@ export class B601RobotVisual {
       // 2x M3 socket caps seated in the flange counterbores (floor x = -0.058, y = ±0.0183, z = ±0.009), axis +X
       for (const z of [0.009, -0.009]) g.add(capScrew(b, steel, socket, new THREE.Vector3(-0.058, side * 0.0183, z), new THREE.Vector3(1, 0, 0), 0.0026, 0.0028));
       out.push(this.attach(link, g, `tool_wide_cup_${s === 'L' ? 'left' : 'right'}`));
+    }
+    return out;
+  }
+
+  /**
+   * Compliant Soft FinRay fingers bolted onto each rail carriage (finger link frames): rigid dark charcoal mount
+   * + M3 socket caps, inner contact wall with darker grip pad, tapered outer spine, 4 internal FinRay cross-ribs,
+   * and rounded tip cap matching soft_finray_gripper/tool.xml dimensions.
+   */
+  private buildSoftFinray(): THREE.Object3D[] {
+    const b = this.bag;
+    const mountMat = b.mat(std(0x2d333d, 0.25, 0.52));
+    const tpuMat = b.mat(std(0x16a374, 0.05, 0.65));
+    const padMat = b.mat(std(0x0f7655, 0.04, 0.78));
+    const steel = b.mat(std(0xd0d5db, 0.9, 0.22));
+    const socket = b.mat(std(0x0b0d10, 0.4, 0.6));
+
+    const mountGeo = b.geo(rbox(0.050, 0.032, 0.034, 0.002));
+    const wallGeo = b.geo(rbox(0.0488, 0.0048, 0.022, 0.001));
+    const padGeo = b.geo(rbox(0.042, 0.001, 0.018, 0.0003));
+    const xStart = -0.020;
+    const xEnd = 0.0288;
+    const dx = xEnd - xStart;
+    const yOuterStart = 0.024;
+    const yOuterEnd = 0.0045;
+    const yInner = 0.0042;
+    const spineLen = Math.hypot(dx, yOuterEnd - yOuterStart);
+    const spineGeo = b.geo(rbox(spineLen, 0.004, 0.022, 0.001));
+    const tipGeo = b.geo(cylZ(0.0032, 0.0032, 0.022, 16));
+
+    const ribSpecs = [-0.012, -0.001, 0.010, 0.019].map((x) => {
+      const tNorm = (x - xStart) / dx;
+      const yOuter = yOuterStart + tNorm * (yOuterEnd - yOuterStart);
+      const span = Math.abs(yOuter - yInner);
+      return {
+        x,
+        yMidAbs: (yInner + yOuter) / 2,
+        geo: b.geo(box(0.0026, span, 0.020)),
+      };
+    });
+
+    const out: THREE.Object3D[] = [];
+    for (const [link, name, side] of [
+      ['left_finger', 'tool_soft_finray_left', 1],
+      ['right_finger', 'tool_soft_finray_right', -1],
+    ] as const) {
+      const g = new THREE.Group();
+      g.add(mesh(mountGeo, mountMat, -0.045, side * 0.022, 0));
+      for (const z of [0.009, -0.009]) {
+        g.add(capScrew(b, steel, socket, new THREE.Vector3(-0.058, side * 0.0183, z), new THREE.Vector3(1, 0, 0), 0.0026, 0.0028));
+      }
+
+      const midX = (xStart + xEnd) / 2;
+      g.add(mesh(wallGeo, tpuMat, midX, side * yInner, 0));
+      g.add(mesh(padGeo, padMat, midX, side * 0.002, 0));
+
+      const spine = mesh(spineGeo, tpuMat, midX, side * ((yOuterStart + yOuterEnd) / 2), 0);
+      spine.rotation.z = Math.atan2(side * (yOuterEnd - yOuterStart), dx);
+      g.add(spine);
+
+      for (const rib of ribSpecs) {
+        g.add(mesh(rib.geo, tpuMat, rib.x, side * rib.yMidAbs, 0));
+      }
+
+      g.add(mesh(tipGeo, padMat, 0.0265, side * 0.0052, 0));
+      out.push(this.attach(link, g, name));
     }
     return out;
   }

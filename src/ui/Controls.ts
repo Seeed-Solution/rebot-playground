@@ -58,6 +58,7 @@ export const TOOLS: Array<{ id: string; label: StringKey }> = [
   { id: 'wide_cup_gripper', label: 'toolWide' },
   { id: 'suction', label: 'toolSuction' },
   { id: 'screwdriver', label: 'toolScrewdriver' },
+  { id: 'soft_finray_gripper', label: 'toolSoftFinray' },
 ];
 
 export interface ControlsOptions {
