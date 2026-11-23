@@ -299,11 +299,10 @@ export class DiagnosticBanner {
     this.root.hidden = false;
     this.root.replaceChildren(
       el('div', { class: 'diag-head' }, [
-        el('span', { class: 'badge badge-fail mono' }, [code]),
         el('span', { class: 'diag-title' }, [t('diagTitle')]),
+        el('span', { class: 'badge badge-fail mono' }, [code]),
       ]),
-      el('p', { class: 'diag-row' }, [el('b', {}, [t('diagCause') + colon]), cause]),
-      el('p', { class: 'diag-row' }, [el('b', {}, [t('diagFix') + colon]), fix]),
+      el('p', { class: 'diag-row diag-fix' }, [el('b', {}, [t('diagFix') + colon]), fix]),
     );
     if (slots.length) {
       const openSlot = this.ctx.onOpenSlot ?? this.defaultOnOpenSlot;
@@ -318,6 +317,7 @@ export class DiagnosticBanner {
       });
       this.root.append(el('div', { class: 'diag-row diag-slots' }, [el('b', {}, [t('diagCheckSlots') + colon]), ...slotBtns]));
     }
+    this.root.append(el('p', { class: 'diag-row diag-cause' }, [el('b', {}, [t('diagCause') + colon]), cause]));
     const hasLocalizedCause =
       Boolean(fv && pick(fv.detailZh, fv.detailEn).trim()) ||
       (cause !== '任务工序未全部完成。' && !cause.includes('具体接触信息见下方引擎消息'));

@@ -267,7 +267,7 @@ describe('SI Onboarding, Pre-Selection Guidance & BOM Quote Conversion', () => {
     expect(l1.siGuide!.sandboxTemplateId).toBe('template_coffee');
   });
 
-  it('renders tool-card tips and intro in tool slot while keeping exact tool-select-* testids', async () => {
+  it('renders tool-card tips in tool slot without redundant intro prose while keeping exact tool-select-* testids', async () => {
     await withMockDom((body) => {
       const prevLang = getLang();
       try {
@@ -294,9 +294,8 @@ describe('SI Onboarding, Pre-Selection Guidance & BOM Quote Conversion', () => {
           }) as unknown as MockDomNode;
           body.replaceChildren(root);
 
-          const intro = root.querySelector('.slot-guide-intro');
-          expect(intro).not.toBeNull();
-          expect(intro!.textContent).toBe(t('toolGuideIntro'));
+          expect(root.querySelector('.slot-guide-intro')).toBeNull();
+          expect(root.querySelector('.ctl-label')).toBeNull();
 
           expect(collectTestIds(root)).toEqual([
             'tool-select-default',
@@ -333,7 +332,7 @@ describe('SI Onboarding, Pre-Selection Guidance & BOM Quote Conversion', () => {
     });
   });
 
-  it('renders visionGuideIntro and SI field-condition tips in vision slot', async () => {
+  it('renders SI field-condition tips in vision slot without redundant intro prose and places ION meter above X-Ray', async () => {
     await withMockDom((body) => {
       const prevLang = getLang();
       try {
@@ -354,9 +353,12 @@ describe('SI Onboarding, Pre-Selection Guidance & BOM Quote Conversion', () => {
           }) as unknown as MockDomNode;
           body.replaceChildren(root);
 
-          const intro = root.querySelector('.slot-guide-intro');
-          expect(intro).not.toBeNull();
-          expect(intro!.textContent).toBe(t('visionGuideIntro'));
+          expect(root.querySelector('.slot-guide-intro')).toBeNull();
+          const nodes = walkNodes(root);
+          const ionIdx = nodes.findIndex((n) => n.getAttribute('data-testid') === 'vision-ion-meter');
+          const xrayIdx = nodes.findIndex((n) => n.getAttribute('data-testid') === 'vision-preset-xray');
+          expect(ionIdx).toBeGreaterThan(-1);
+          expect(xrayIdx).toBeGreaterThan(ionIdx);
 
           expect(root.querySelector('[data-testid="vision-select-blind"]')!.querySelector('.vision-card-tip')!.textContent).toBe(
             t('visionBlindTip')
@@ -377,7 +379,7 @@ describe('SI Onboarding, Pre-Selection Guidance & BOM Quote Conversion', () => {
     });
   });
 
-  it('renders OnboardingTour pillars on step 0, hides visual on step 1, and renders roadmap on step 2', async () => {
+  it('renders OnboardingTour without fake chip strips and places actionable hint before body across all steps', async () => {
     await withMockDom((body) => {
       const prevLang = getLang();
       const storeMap = new Map<string, string>();
@@ -393,46 +395,38 @@ describe('SI Onboarding, Pre-Selection Guidance & BOM Quote Conversion', () => {
 
         expect(ONBOARDING_STEPS).toHaveLength(3);
         const root = tour.root as unknown as MockDomNode;
-        const visual = root.querySelector('.onboarding-visual')!;
 
-        // Step 0: 4 building-block pillars
-        expect(tour.getState().step).toBe(0);
-        expect(visual.hidden).toBe(false);
-        const pillars = visual.querySelector('.onboarding-pillars');
-        expect(pillars).not.toBeNull();
-        expect(pillars!.querySelectorAll('.onboarding-chip')).toHaveLength(4);
-        expect(pillars!.textContent).toContain(t('onboarding.pillarTool'));
+        const assertStepLayout = (expectedStep: number) => {
+          expect(tour.getState().step).toBe(expectedStep);
+          expect(root.querySelector('.onboarding-visual')).toBeNull();
+          expect(root.querySelector('.onboarding-pillars')).toBeNull();
+          expect(root.querySelector('.onboarding-roadmap')).toBeNull();
+          expect(root.querySelectorAll('.onboarding-chip')).toHaveLength(0);
+          const nodes = walkNodes(root);
+          const hintIdx = nodes.findIndex((n) => n.getAttribute('data-testid') === 'onboarding-step-hint');
+          const bodyIdx = nodes.findIndex((n) => n.getAttribute('data-testid') === 'onboarding-step-body');
+          expect(hintIdx).toBeGreaterThan(-1);
+          expect(bodyIdx).toBeGreaterThan(hintIdx);
+        };
 
-        // Step 1: visual aid hidden
+        assertStepLayout(0);
         tour.next();
-        expect(tour.getState().step).toBe(1);
-        expect(visual.hidden).toBe(true);
-        expect(visual.querySelectorAll('.onboarding-chip')).toHaveLength(0);
-
-        // Step 2: 3 roadmap chips
+        assertStepLayout(1);
         tour.next();
-        expect(tour.getState().step).toBe(2);
-        expect(visual.hidden).toBe(false);
-        const roadmap = visual.querySelector('.onboarding-roadmap');
-        expect(roadmap).not.toBeNull();
-        expect(roadmap!.querySelectorAll('.onboarding-chip')).toHaveLength(3);
-        expect(roadmap!.textContent).toContain(t('onboarding.road1'));
+        assertStepLayout(2);
 
         // Back & complete
         tour.back();
-        expect(tour.getState().step).toBe(1);
-        expect(visual.hidden).toBe(true);
+        assertStepLayout(1);
         tour.next();
         tour.next();
         expect(tour.getState().completed).toBe(true);
         expect(tour.isOpen()).toBe(false);
 
-        // Replay returns to step 0 with pillars visible
+        // Replay returns to step 0 cleanly
         tour.replay();
         expect(tour.isOpen()).toBe(true);
-        expect(tour.getState().step).toBe(0);
-        expect(visual.hidden).toBe(false);
-        expect(visual.querySelector('.onboarding-pillars')).not.toBeNull();
+        assertStepLayout(0);
 
         tour.skip();
         expect(tour.getState().dismissed).toBe(true);
@@ -516,6 +510,16 @@ describe('SI Onboarding, Pre-Selection Guidance & BOM Quote Conversion', () => {
         expect(rootNoLink.querySelector('.bom-si-hint')!.textContent).toBe(t('bomSiHint'));
         expect(rootNoLink.querySelector('[data-testid="modal-inquiry-link"]')).toBeNull();
         expect(rootNoLink.querySelector('[data-testid="modal-export-zip-btn"]')).not.toBeNull();
+
+        // Hero total + hardware table precede engineering recommendations
+        const modalNodes = walkNodes(rootNoLink);
+        const heroIdx = modalNodes.findIndex((n) => n.classList.contains('bom-hero'));
+        const tableIdx = modalNodes.findIndex((n) => n.classList.contains('bom-table'));
+        const recsIdx = modalNodes.findIndex((n) => n.classList.contains('recs'));
+        expect(heroIdx).toBeGreaterThan(-1);
+        expect(tableIdx).toBeGreaterThan(heroIdx);
+        expect(recsIdx).toBeGreaterThan(tableIdx);
+        expect(modalNodes[heroIdx].textContent).toContain('$1,998');
 
         const copyBtn = rootNoLink.querySelector('[data-testid="modal-copy-quote-btn"]')!;
         copyBtn.click();
@@ -666,7 +670,7 @@ describe('SI Onboarding, Pre-Selection Guidance & BOM Quote Conversion', () => {
         expect(unarmed.badgeZh).toContain('安全禁入区');
         expect(intercepted.badgeZh).toContain('安全禁入区');
 
-        // DiagnosticBanner suppresses redundant English r.message in zh when localized cause exists
+        // DiagnosticBanner puts title left / code right, fix & slot buttons before cause, and suppresses redundant English r.message in zh
         setLang('zh');
         const diag = new DiagnosticBanner();
         body.append(diag.root as unknown as MockDomNode);
@@ -682,11 +686,23 @@ describe('SI Onboarding, Pre-Selection Guidance & BOM Quote Conversion', () => {
             torqueHoldOccurred: false,
             finalIo: {},
           },
-          'level1_coffee'
+          'level1_coffee',
+          { faultSlots: new Set(['tool']) }
         );
         const diagRoot = diag.root as unknown as MockDomNode;
         expect(diagRoot.querySelector('.badge-fail')!.textContent).toBe('NOT_HOLDING');
         expect(diagRoot.querySelector('.diag-msg')).toBeNull();
+        const diagNodes = walkNodes(diagRoot);
+        const titleIdx = diagNodes.findIndex((n) => n.classList.contains('diag-title'));
+        const badgeIdx = diagNodes.findIndex((n) => n.classList.contains('badge-fail'));
+        const fixIdx = diagNodes.findIndex((n) => n.classList.contains('diag-fix'));
+        const slotBtnIdx = diagNodes.findIndex((n) => n.getAttribute('data-testid') === 'diag-open-slot-tool');
+        const causeIdx = diagNodes.findIndex((n) => n.classList.contains('diag-cause'));
+        expect(titleIdx).toBeGreaterThan(-1);
+        expect(badgeIdx).toBeGreaterThan(titleIdx);
+        expect(fixIdx).toBeGreaterThan(-1);
+        expect(slotBtnIdx).toBeGreaterThan(fixIdx);
+        expect(causeIdx).toBeGreaterThan(slotBtnIdx);
       } finally {
         setLang(prevLang);
       }

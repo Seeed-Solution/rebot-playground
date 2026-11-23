@@ -193,10 +193,7 @@ function presetCards(o: ControlsOptions, current: VisionPipelineSpec): HTMLEleme
     return b;
   });
   return el('div', { class: 'ctl' }, [
-    el('span', { class: 'ctl-label' }, [t('visionTier1')]),
-    el('p', { class: 'slot-guide-intro' }, [t('visionGuideIntro')]),
     el('div', { class: 'vision-cards' }, cards),
-    presetXray(o, current),
   ]);
 }
 
@@ -289,5 +286,6 @@ export function buildVisionPanel(o: ControlsOptions): HTMLElement[] {
     out.push(buildDepthOnlyHint());
   }
   out.push(buildIonMeter(p));
+  out.push(presetXray(o, p));
   return out;
 }

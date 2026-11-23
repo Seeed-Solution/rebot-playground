@@ -3245,27 +3245,29 @@ class App {
       extras.push(note);
     }
 
-    const appendBulletList = (
-      zhItems: string[] | undefined,
-      enItems: string[] | undefined,
-      labelKey: 'level.objectives' | 'level.hints',
-      className: string,
-      testId: string,
-      muted = false
-    ) => {
-      const items = pick(zhItems?.join('\n') ?? '', enItems?.join('\n') ?? '').split('\n').filter(Boolean);
-      if (items.length === 0) return;
-      extras.push(el('div', { class: 'mission-label' }, [t(labelKey)]));
-      const list = el('ul', { class: className, 'data-testid': testId }, items.map((item) => el('li', {}, [item])));
-      list.style.margin = '4px 0 0';
-      list.style.paddingLeft = '18px';
-      list.style.fontSize = '12px';
-      if (muted) list.style.color = 'var(--muted, #cbd5e1)';
-      else list.style.lineHeight = '1.45';
-      extras.push(list);
-    };
-    appendBulletList(ext.objectivesZh, ext.objectivesEn, 'level.objectives', 'mission-objectives', 'level-objectives');
-    appendBulletList(ext.hintsZh, ext.hintsEn, 'level.hints', 'mission-hints', 'level-hints', true);
+    if (s.id !== 'level6_so101' && s.id !== 'level7_safety') {
+      const appendBulletList = (
+        zhItems: string[] | undefined,
+        enItems: string[] | undefined,
+        labelKey: 'level.objectives' | 'level.hints',
+        className: string,
+        testId: string,
+        muted = false
+      ) => {
+        const items = pick(zhItems?.join('\n') ?? '', enItems?.join('\n') ?? '').split('\n').filter(Boolean);
+        if (items.length === 0) return;
+        extras.push(el('div', { class: 'mission-label' }, [t(labelKey)]));
+        const list = el('ul', { class: className, 'data-testid': testId }, items.map((item) => el('li', {}, [item])));
+        list.style.margin = '4px 0 0';
+        list.style.paddingLeft = '18px';
+        list.style.fontSize = '12px';
+        if (muted) list.style.color = 'var(--muted, #cbd5e1)';
+        else list.style.lineHeight = '1.45';
+        extras.push(list);
+      };
+      appendBulletList(ext.objectivesZh, ext.objectivesEn, 'level.objectives', 'mission-objectives', 'level-objectives');
+      appendBulletList(ext.hintsZh, ext.hintsEn, 'level.hints', 'mission-hints', 'level-hints', true);
+    }
 
     if (s.id === 'level7_safety' && ext.rehearsalSteps && ext.rehearsalSteps.length > 0) {
       const checklist = this.getL7ChecklistState();
@@ -3281,7 +3283,7 @@ class App {
         class: 'l7-rehearsal',
         'data-testid': 'l7-safety-rehearsal',
       });
-      box.style.marginTop = '10px';
+      box.style.marginTop = '6px';
       box.style.padding = '10px';
       box.style.borderRadius = '12px';
       box.style.background = 'rgba(255, 255, 255, 0.04)';
@@ -3542,19 +3544,25 @@ class App {
       ]);
     const body: HTMLElement[] = isLevel(s)
       ? [
-          ...(s.siGuide
+          ...(s.id === 'level7_safety' && s.siGuide
             ? [
-                el('div', { class: 'mission-guide' }, [
-                  guideRow('guideProblem', pick(s.siGuide.problemZh, s.siGuide.problemEn)),
-                  guideRow('guideFocus', pick(s.siGuide.focusZh, s.siGuide.focusEn)),
-                  guideRow('guideGoal', pick(s.siGuide.goalZh, s.siGuide.goalEn)),
+                el('p', { class: 'mission-sub mission-goal-compact' }, [
+                  pick(s.siGuide.goalZh, s.siGuide.goalEn),
                 ]),
               ]
-            : [
-                el('p', { class: 'mission-sub' }, [pick(s.subtitleZh, s.subtitleEn)]),
-                el('div', { class: 'mission-label' }, [t('scenario')]),
-                el('p', { class: 'mission-body' }, [pick(s.industrialScenarioZh, s.industrialScenarioEn)]),
-              ]),
+            : s.siGuide
+              ? [
+                  el('div', { class: 'mission-guide' }, [
+                    guideRow('guideProblem', pick(s.siGuide.problemZh, s.siGuide.problemEn)),
+                    guideRow('guideFocus', pick(s.siGuide.focusZh, s.siGuide.focusEn)),
+                    guideRow('guideGoal', pick(s.siGuide.goalZh, s.siGuide.goalEn)),
+                  ]),
+                ]
+              : [
+                  el('p', { class: 'mission-sub' }, [pick(s.subtitleZh, s.subtitleEn)]),
+                  el('div', { class: 'mission-label' }, [t('scenario')]),
+                  el('p', { class: 'mission-body' }, [pick(s.industrialScenarioZh, s.industrialScenarioEn)]),
+                ]),
           ...this.buildLevelMissionExtras(s),
         ]
       : [

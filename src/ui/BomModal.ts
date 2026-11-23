@@ -256,14 +256,18 @@ export class BomModal {
 
     this.dialog.replaceChildren(
       el('header', { class: 'modal-head' }, [el('h2', { id: 'bom-modal-title' }, [t('bomTitle')]), closeBtn]),
-      el('div', { class: 'modal-kpis' }, [
-        el('div', { class: 'kpi' }, [el('span', { class: 'kpi-label' }, [t('bomVerdict')]), el('span', { class: `badge ${verdictCls} mono` }, [verdict])]),
-        el('div', { class: 'kpi' }, [el('span', { class: 'kpi-label' }, [t('kpiCycle')]), el('span', { class: 'kpi-value mono' }, [fmt(s.cycleTimeS)])]),
-        el('div', { class: 'kpi' }, [el('span', { class: 'kpi-label' }, [t('kpiUph')]), el('span', { class: 'kpi-value mono' }, [String(s.uph)])]),
-        el('div', { class: 'kpi' }, [el('span', { class: 'kpi-label' }, [t('kpiSafety')]), el('span', { class: 'kpi-value mono' }, [s.safetyMargin.toUpperCase()])]),
+      el('div', { class: 'bom-hero', 'data-testid': 'bom-hero' }, [
+        el('div', { class: 'bom-hero-total' }, [
+          el('span', { class: 'bom-hero-label' }, [t('bomTotal')]),
+          el('span', { class: 'bom-hero-price mono' }, [`¥${money(s.totalCostRmb)} · $${money(s.totalCostUsd)}`]),
+        ]),
+        el('div', { class: 'bom-hero-kpis' }, [
+          el('span', { class: `badge ${verdictCls} mono` }, [verdict]),
+          el('span', { class: 'bom-hero-pill mono' }, [`${t('kpiCycle')}: ${fmt(s.cycleTimeS)}`]),
+          el('span', { class: 'bom-hero-pill mono' }, [`${t('kpiUph')}: ${s.uph}`]),
+          el('span', { class: 'bom-hero-pill mono' }, [`${t('kpiSafety')}: ${s.safetyMargin.toUpperCase()}`]),
+        ]),
       ]),
-      el('h3', {}, [t('bomRecs')]),
-      el('ul', { class: 'recs' }, s.recommendations.map((r) => el('li', {}, [pick(r.zh, r.en)]))),
       el('h3', {}, [t('bomTable')]),
       el('div', { class: 'table-wrap' }, [
         el('table', { class: 'bom-table' }, [
@@ -281,10 +285,8 @@ export class BomModal {
           el('tbody', {}, rows),
         ]),
       ]),
-      el('div', { class: 'bom-total' }, [
-        el('span', {}, [t('bomTotal')]),
-        el('span', { class: 'mono' }, [`¥${money(s.totalCostRmb)} · $${money(s.totalCostUsd)}`]),
-      ]),
+      el('h3', {}, [t('bomRecs')]),
+      el('ul', { class: 'recs' }, s.recommendations.map((r) => el('li', {}, [pick(r.zh, r.en)]))),
       el('p', { class: 'disclaimer' }, [formatBomDisclaimer(s.disclaimer)]),
       el('p', { class: 'bom-si-hint' }, [t('bomSiHint')]),
       el('footer', { class: 'modal-foot' }, [

@@ -263,7 +263,7 @@ const STRINGS = {
 
   // slot 03: clearance (viaZ)
   viaZTitle: { zh: '跨隔板抬升高度', en: 'Obstacle Clearance Height' },
-  viaZSub: { zh: '吸起 PCB 后横向跨越中间隔板的安全净高（隔板 + 板厚安全线 ≥ 75 mm）', en: 'Lift height to clear the central divider wall with held PCB (safe >= 75 mm)' },
+  viaZSub: { zh: '搬运跨越 50 mm 隔板的安全净高（安全线 ≥ 75 mm）', en: 'Lift height to clear 50 mm divider (safe >= 75 mm)' },
   viaZPreset40: { zh: '40 mm 穿墙撞击', en: '40 mm Hit Wall' },
   viaZPreset110: { zh: '110 mm 安全越障', en: '110 mm Safe Clear' },
   viaZPreset145: { zh: '145 mm 高空绕行', en: '145 mm High Clear' },

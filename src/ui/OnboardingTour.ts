@@ -108,9 +108,8 @@ export class OnboardingTour {
   private readonly badgeEl: HTMLElement;
   private readonly progressEl: HTMLElement;
   private readonly titleEl: HTMLElement;
-  private readonly bodyEl: HTMLElement;
-  private readonly visualEl: HTMLElement;
   private readonly hintEl: HTMLElement;
+  private readonly bodyEl: HTMLElement;
   private readonly dotsRow: HTMLElement;
   private readonly actionBtn: HTMLButtonElement;
   private readonly backBtn: HTMLButtonElement;
@@ -175,27 +174,26 @@ export class OnboardingTour {
     });
     this.titleEl.style.fontSize = '14px';
     this.titleEl.style.fontWeight = '700';
-    this.titleEl.style.margin = '8px 0 4px';
-
-    this.bodyEl = el('p', {
-      class: 'onboarding-body',
-      'data-testid': 'onboarding-step-body',
-    });
-    this.bodyEl.style.fontSize = '12.5px';
-    this.bodyEl.style.lineHeight = '1.45';
-    this.bodyEl.style.color = 'var(--text, #f4f8fc)';
-
-    this.visualEl = el('div', { class: 'onboarding-visual' });
-    this.visualEl.hidden = true;
+    this.titleEl.style.margin = '6px 0 4px';
 
     this.hintEl = el('p', {
       class: 'onboarding-hint',
       'data-testid': 'onboarding-step-hint',
     });
-    this.hintEl.style.fontSize = '12px';
+    this.hintEl.style.fontSize = '12.5px';
+    this.hintEl.style.fontWeight = '600';
     this.hintEl.style.lineHeight = '1.4';
-    this.hintEl.style.margin = '6px 0 0';
-    this.hintEl.style.color = 'var(--muted, #cbd5e1)';
+    this.hintEl.style.margin = '0 0 4px';
+    this.hintEl.style.color = 'var(--text, #f4f8fc)';
+
+    this.bodyEl = el('p', {
+      class: 'onboarding-body',
+      'data-testid': 'onboarding-step-body',
+    });
+    this.bodyEl.style.fontSize = '12px';
+    this.bodyEl.style.lineHeight = '1.4';
+    this.bodyEl.style.margin = '0';
+    this.bodyEl.style.color = 'var(--muted, #cbd5e1)';
 
     this.dotsRow = el('div', {
       class: 'onboarding-dots',
@@ -204,7 +202,7 @@ export class OnboardingTour {
     this.dotsRow.style.display = 'flex';
     this.dotsRow.style.alignItems = 'center';
     this.dotsRow.style.gap = '6px';
-    this.dotsRow.style.margin = '10px 0';
+    this.dotsRow.style.margin = '8px 0';
 
     this.actionBtn = el('button', {
       type: 'button',
@@ -251,7 +249,7 @@ export class OnboardingTour {
     footer.style.justifyContent = 'space-between';
     footer.style.flexWrap = 'wrap';
     footer.style.gap = '8px';
-    footer.style.marginTop = '8px';
+    footer.style.marginTop = '6px';
     const navBtns = footer.lastElementChild as HTMLElement | null;
     if (navBtns) {
       navBtns.style.display = 'flex';
@@ -267,7 +265,7 @@ export class OnboardingTour {
       'aria-labelledby': 'onboarding-step-title',
       'aria-live': 'polite',
       hidden: '',
-    }, [head, this.titleEl, this.bodyEl, this.visualEl, this.hintEl, this.dotsRow, footer]);
+    }, [head, this.titleEl, this.hintEl, this.bodyEl, this.dotsRow, footer]);
 
     this.root.addEventListener('keydown', (ev: Event) => {
       const ke = ev as KeyboardEvent;
@@ -447,41 +445,8 @@ export class OnboardingTour {
       total,
     });
     this.titleEl.textContent = t(current.titleKey);
-    this.bodyEl.textContent = t(current.bodyKey);
-    if (current.id === 'observe') {
-      const pillarKeys: readonly StringKey[] = [
-        'onboarding.pillarArm',
-        'onboarding.pillarTool',
-        'onboarding.pillarVision',
-        'onboarding.pillarSafety',
-      ];
-      this.visualEl.hidden = false;
-      this.visualEl.replaceChildren(
-        el(
-          'div',
-          { class: 'onboarding-pillars' },
-          pillarKeys.map((k) => el('span', { class: 'onboarding-chip' }, [t(k)]))
-        )
-      );
-    } else if (current.id === 'handoff') {
-      const roadKeys: readonly StringKey[] = [
-        'onboarding.road1',
-        'onboarding.road2',
-        'onboarding.road3',
-      ];
-      this.visualEl.hidden = false;
-      this.visualEl.replaceChildren(
-        el(
-          'div',
-          { class: 'onboarding-roadmap' },
-          roadKeys.map((k) => el('span', { class: 'onboarding-chip' }, [t(k)]))
-        )
-      );
-    } else {
-      this.visualEl.hidden = true;
-      this.visualEl.replaceChildren();
-    }
     this.hintEl.textContent = t(current.hintKey);
+    this.bodyEl.textContent = t(current.bodyKey);
 
     this.skipBtn.textContent = t('onboarding.skip');
     this.skipBtn.setAttribute('aria-label', t('onboarding.skip'));

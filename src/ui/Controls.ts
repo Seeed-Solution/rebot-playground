@@ -131,7 +131,6 @@ function viaZCard(o: ControlsOptions, coupled?: MotionCoupledState): HTMLElement
   const warnMm = noDivider ? 0 : (hasExplicitDivider ? safeMm + 20 : VIA_Z_WARN_MM);
 
   const readout = el('output', { class: 'ctl-value mono' });
-  const status = el('div', { class: 'ctl-status' });
 
   const lagSpan = el('span', { class: 'clearance-lag-span', 'aria-hidden': 'true' });
   lagSpan.hidden = true;
@@ -176,7 +175,7 @@ function viaZCard(o: ControlsOptions, coupled?: MotionCoupledState): HTMLElement
   ]);
 
   const coupledEq = el('div', { class: 'coupled-eq mono' });
-  const coupledMsg = el('div', { class: 'coupled-msg' });
+  const coupledMsg = el('div', { class: 'coupled-msg ctl-status' });
   const coupledLegend = el('div', { class: 'coupled-legend' }, [t('dualTrackLegend')]);
   coupledLegend.hidden = true;
   const coupledStrip = el('div', { class: 'coupled-clearance-strip', 'data-testid': 'coupled-clearance-strip' }, [
@@ -244,7 +243,6 @@ function viaZCard(o: ControlsOptions, coupled?: MotionCoupledState): HTMLElement
       readout,
     ]),
     el('p', { class: 'ctl-card-sub' }, [subText]),
-    status,
     meter,
     coupledStrip,
     el('div', { class: 'preset-row' }, presetBtns.map((p) => p.btn)),
@@ -267,49 +265,7 @@ function viaZCard(o: ControlsOptions, coupled?: MotionCoupledState): HTMLElement
           ? 'is-warn'
           : 'is-ok';
     setTone(card, tone);
-    setTone(status, tone);
-
-    if (noDivider) {
-      status.textContent =
-        dyn.cornerSagMm >= 4
-          ? pick(
-              `⚠ 无中央隔板 · 拐角内切 −${dyn.cornerSagMm} mm（实测 ${dyn.effectiveMm} mm）`,
-              `⚠ No divider · −${dyn.cornerSagMm} mm corner sag (effective ${dyn.effectiveMm} mm)`
-            )
-          : pick(
-              `✓ 无中央隔板 · 实测净高 ${dyn.effectiveMm} mm`,
-              `✓ No divider wall · ${dyn.effectiveMm} mm clearance`
-            );
-    } else if (!dyn.staticSafe) {
-      status.textContent =
-        !hasExplicitDivider || dividerHeightMm === 50
-          ? t('viaZStatusDanger')
-          : pick(
-              `✕ 低于 ${safeMm}mm 安全线，必撞 ${dividerHeightMm}mm 隔板`,
-              `✕ Below ${safeMm} mm limit — hits ${dividerHeightMm}mm wall`
-            );
-    } else if (dyn.lagInducedClip) {
-      status.textContent =
-        !hasExplicitDivider || dividerHeightMm === 50
-          ? t('coupledLagClipWarn', {
-              sag: dyn.cornerSagMm,
-              eff: dyn.effectiveMm,
-            })
-          : pick(
-              `⚠ 静态高于 ${safeMm}mm，但超速内切下垂 −${dyn.cornerSagMm}mm → 实测 ${dyn.effectiveMm}mm 擦撞隔板`,
-              `⚠ Static >${safeMm}mm, but speed sag −${dyn.cornerSagMm}mm -> ${dyn.effectiveMm}mm hits divider`
-            );
-    } else if (mm < warnMm || dyn.effectiveMm < warnMm) {
-      status.textContent =
-        !hasExplicitDivider || dividerHeightMm === 50
-          ? t('viaZStatusWarn')
-          : pick(
-              `⚠ 贴近 ${dividerHeightMm}mm 隔板顶缘，建议 ≥ ${warnMm} mm`,
-              `⚠ Close to ${dividerHeightMm}mm wall top — recommend >= ${warnMm} mm`
-            );
-    } else {
-      status.textContent = t('viaZStatusOk', { mm: Math.max(0, dyn.marginMm) });
-    }
+    setTone(coupledMsg, tone);
 
     coupledEq.textContent = t('coupledEquation', {
       via: dyn.viaMm,
@@ -1016,8 +972,6 @@ function toolPanel(o: ControlsOptions): HTMLElement[] {
   });
   return [
     el('div', { class: 'ctl' }, [
-      el('span', { class: 'ctl-label' }, [t('tool')]),
-      el('p', { class: 'slot-guide-intro' }, [t('toolGuideIntro')]),
       el('div', { class: 'tool-cards' }, toolPills),
     ]),
   ];
