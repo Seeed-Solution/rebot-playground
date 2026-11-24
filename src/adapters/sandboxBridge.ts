@@ -208,7 +208,7 @@ export const SANDBOX_BRIDGE_METHODS: MethodDescriptor[] = [
       properties: {
         templateId: {
           type: 'string',
-          enum: ['template_coffee', 'template_pcb', 'template_so101_pick', 'template_screwdriver', 'template_module_assembly'],
+          enum: ['template_coffee', 'template_pcb', 'template_so101_pick', 'template_screwdriver', 'template_module_assembly', 'template_dual_cable'],
         },
         scene: {
           type: 'object',

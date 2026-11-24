@@ -892,6 +892,98 @@ export const EXTENDED_LEVELS: ExtendedLevelSpec[] = [
       requireNoHold: true,
     },
   },
+  {
+    id: 'level9_dual_cable',
+    index: 9,
+    titleZh: '第九关：双臂协同柔性线缆穿夹（双 reCamera ACT）',
+    titleEn: 'Level 9: Dual-Arm Flexible Cable Routing (Dual-reCamera ACT)',
+    subtitleZh: '双 B601-DM 14 轴协同 · 双 48° 腕部相机 + 共享 128-d 视觉编码',
+    subtitleEn: 'Dual B601-DM 14-DOF · Dual 48° Wrist Cameras + Shared 128-d Encoder',
+    industrialScenarioZh:
+      '双臂柔性线缆布线工位：左右两台 B601-DM 机械臂协同抓取柔性 3-Pin 舵机线缆，将其卡入 1 号卡扣、牵引线缆插头端并穿夹压入 2 号固定卡扣。',
+    industrialScenarioEn:
+      'Dual-arm flexible cable routing cell: twin B601-DM arms coordinate to seat a flexible 3-pin servo cable into clip 1, grasp the plug tip, and route it cleanly into clip 2.',
+    siGuide: {
+      phase: 'cell',
+      problemZh:
+        '单臂难以同时固定柔性线缆中段并拉直穿夹插头端，盲抓固定点位与普通宽爪也无法应对线缆柔性形变与双臂协同空间干涉。',
+      problemEn:
+        'A single arm cannot hold cable slack while routing the plug tip, and blind waypoints or wide jaws fail under cable compliance and dual-arm clearance constraints.',
+      focusZh:
+        '01 末端换装「薄壁柔性精密指」（3mm TPU 高摩擦避让卡扣），02 视觉切至「ONNX 闭环视觉伺服 (ACT)」启用双 48° 腕部相机 + 14 轴协同策略。',
+      focusEn:
+        'Switch Slot 01 to Thin Compliant Tips (3mm TPU clip clearance) and Slot 02 to ONNX Visual Servo (ACT) for dual 48° wrist cameras + 14-DOF coordinated control.',
+      goalZh:
+        '依次完成 1 号卡扣压入 (clip1_seated) → 插头端抓取 (tip_grasped) → 2 号卡扣穿夹到位 (clip2_routed)。',
+      goalEn:
+        'Complete all 3 stages: seat clip 1 (clip1_seated) -> grasp plug tip (tip_grasped) -> route into clip 2 (clip2_routed).',
+      takeawayZh:
+        '柔性线缆实时位姿难以用刚体脚本解析；双腕部 48° reCamera 共享 128-d MobileNetV3 视觉编码器驱动 14 轴 ACT-lite 动作块策略，实现双臂闭环穿夹。',
+      takeawayEn:
+        'Deformable cable state resists rigid scripting; dual 48° wrist reCameras feed a shared 128-d MobileNetV3 encoder driving a 14-DOF ACT-lite chunked policy.',
+      realScenesZh: '线束装配与穿夹、汽车/机器人内部排线固定、双臂柔性物体协同操作。',
+      realScenesEn: 'Wire harness routing & clipping, chassis cable dressing, and bimanual deformable manipulation.',
+      sandboxTemplateId: 'template_dual_cable',
+    },
+    objectivesZh: [
+      '选配 3mm 薄壁柔性精密指，稳定夹持柔性线缆并避让卡扣立柱',
+      '启用双 reCamera ACT-lite 14 轴闭环视觉策略（双 48° 腕部画面 + 共享 128-d 视觉编码）',
+      '双臂协同完成 clip1 压入、插头端抓取与 clip2 穿夹固定三阶段',
+    ],
+    objectivesEn: [
+      'Equip 3mm Thin Compliant Tips for high-friction cable grip and clip clearance',
+      'Enable dual-reCamera 14-DOF ACT-lite policy (dual 48° wrist views + shared 128-d encoder)',
+      'Coordinate both arms through clip1_seated, tip_grasped, and clip2_routed',
+    ],
+    hintsZh: [
+      '当前默认使用盲抓 + 原厂标准二指爪，无法观测柔性线缆形变且易在卡扣处打滑。',
+      '切换「薄壁柔性精密指」并启用「ONNX 闭环视觉伺服」即可运行双臂 14 轴 ACT-lite 策略。',
+    ],
+    hintsEn: [
+      'Default blind mode + stock jaws cannot track cable deformation and slip at the clips.',
+      'Select Thin Compliant Tips and ONNX Visual Servo to run the 14-DOF dual-arm ACT-lite policy.',
+    ],
+    bundlePath: './bundles/template_dual_cable/bundle.json',
+    unlockedSlots: ['tool', 'vision', 'motion'],
+    autoOpenSlot: 'tool',
+    initialConfig: {
+      programId: 'level9_dual_cable',
+      robot: 'b601dm',
+      toolId: 'default',
+      visionPreset: 'blind',
+      visionPipeline: presetToPipeline('blind'),
+      speedScale: 0.35,
+      linearSpeedMps: 0.05,
+      keepoutActive: true,
+      collisionGuard: true,
+      policyEnabled: false,
+    },
+    recommendedConfig: {
+      programId: 'level9_dual_cable',
+      robot: 'b601dm',
+      toolId: 'thin_compliant_gripper',
+      visionPreset: 'closed_loop',
+      visionPipeline: presetToPipeline('closed_loop'),
+      speedScale: 0.35,
+      linearSpeedMps: 0.05,
+      keepoutActive: true,
+      collisionGuard: true,
+      policyEnabled: true,
+    },
+    controls: {
+      toolSelector: true,
+      visionSelector: true,
+      policyToggle: true,
+      speedSliders: true,
+      collisionGuard: true,
+    },
+    passCriteria: {
+      maxCycleTimeS: 180.0,
+      requireTaskCompleted: true,
+      requireNoCollision: true,
+      requireNoHold: true,
+    },
+  },
 ];
 
 export const ALL_LEVELS: LevelSpec[] = [...LEVELS, ...EXTENDED_LEVELS];
@@ -1008,6 +1100,32 @@ export const SANDBOX_TEMPLATES: SandboxTemplateSpec[] = [
     recommendedTools: ['thin_compliant_gripper', 'soft_finray_gripper', 'default'],
     initialConfig: {
       programId: 'template_module_assembly',
+      toolId: 'thin_compliant_gripper',
+      visionPreset: 'closed_loop',
+      visionPipeline: presetToPipeline('closed_loop'),
+      speedScale: 0.35,
+      linearSpeedMps: 0.05,
+      keepoutActive: true,
+      collisionGuard: true,
+      policyEnabled: true,
+    },
+  },
+  {
+    id: 'template_dual_cable',
+    nameZh: '双臂协同柔性线缆穿夹工作站 (双 reCamera ACT)',
+    nameEn: 'Dual-Arm Flexible Cable Routing Cell (Dual-reCamera ACT)',
+    shortNameZh: '双臂穿线 ACT',
+    shortNameEn: 'Dual-Arm Cable',
+    descriptionZh:
+      '双 B601-DM 14 轴协同模仿学习工位：双 48° 腕部 reCamera 共享 128-d 视觉编码驱动 ACT-lite 策略，完成 1 号卡扣压入 → 插头牵引 → 2 号卡扣穿夹固定。',
+    descriptionEn:
+      'Dual B601-DM 14-DOF ACT imitation-learning cell: dual 48° wrist reCameras with a shared 128-d encoder drive clip 1 seating, tip grasping, and clip 2 routing.',
+    bundlePath: './bundles/template_dual_cable/bundle.json',
+    robot: 'b601dm',
+    defaultTool: 'thin_compliant_gripper',
+    recommendedTools: ['thin_compliant_gripper', 'soft_finray_gripper', 'default'],
+    initialConfig: {
+      programId: 'template_dual_cable',
       toolId: 'thin_compliant_gripper',
       visionPreset: 'closed_loop',
       visionPipeline: presetToPipeline('closed_loop'),
@@ -1700,6 +1818,8 @@ export function computeFeasibilityAndBom(
       (levelOrTemplate.id === 'level5_policy' ||
         levelOrTemplate.id === 'level8_assembly' ||
         levelOrTemplate.id === 'template_module_assembly' ||
+        levelOrTemplate.id === 'level9_dual_cable' ||
+        levelOrTemplate.id === 'template_dual_cable' ||
         levelOrTemplate.id === 'level4_inspection' ||
         levelOrTemplate.id === 'level2_vision'));
   if (robot !== 'so-arm101') {

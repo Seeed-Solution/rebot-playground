@@ -141,6 +141,7 @@ function getSandboxBasePoints(templateId: SandboxTemplateId): SandboxBaseControl
     case 'template_so101_pick':
       return { pick: [0.22, -0.068, 0.015], place: [0.22, 0.08, 0.045], ng: [0.16, 0.14, 0.045] };
     case 'template_module_assembly':
+    case 'template_dual_cable':
       return { pick: [0.25, -0.09, 0.025], place: [0.26, 0.07, 0.032], ng: [0.16, 0.14, 0.035] };
     case 'template_pcb':
     default:
@@ -1729,7 +1730,9 @@ class App {
             ? () => this.viewport.capturePolicyCamFrame()
             : spec.id === 'level8_assembly' || spec.id === 'template_module_assembly'
               ? () => this.viewport.captureWristCamFrame(224)
-              : null
+              : spec.id === 'level9_dual_cable' || spec.id === 'template_dual_cable'
+                ? () => this.viewport.captureDualWristCamFrames(224)
+                : null
         );
       }
       if (isLevel(spec)) recordFunnelEvent('level_start', { levelId: spec.id, toolId: this.config.toolId });
@@ -1855,7 +1858,9 @@ class App {
             ? () => this.viewport.capturePolicyCamFrame()
             : spec.id === 'level8_assembly' || spec.id === 'template_module_assembly'
               ? () => this.viewport.captureWristCamFrame(224)
-              : null
+              : spec.id === 'level9_dual_cable' || spec.id === 'template_dual_cable'
+                ? () => this.viewport.captureDualWristCamFrames(224)
+                : null
         );
       }
       this.engineReady = true;

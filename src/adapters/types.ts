@@ -217,7 +217,8 @@ export type SandboxTemplateId =
   | 'template_pcb'
   | 'template_so101_pick'
   | 'template_screwdriver'
-  | 'template_module_assembly';
+  | 'template_module_assembly'
+  | 'template_dual_cable';
 
 export type DividerHeightMm = 0 | 50 | 80 | 110;
 export type ShuttleMode = 'off' | 'normal' | 'fast';

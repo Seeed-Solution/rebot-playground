@@ -267,8 +267,8 @@ describe('Levels & BOM Feasibility Calculation', () => {
     expect(l5.recommendedConfig.policyEnabled).toBe(true);
   });
 
-  it('defines the 5 sandbox templates correctly', () => {
-    expect(SANDBOX_TEMPLATES).toHaveLength(5);
+  it('defines the 6 sandbox templates correctly', () => {
+    expect(SANDBOX_TEMPLATES).toHaveLength(6);
     const tmplIds = SANDBOX_TEMPLATES.map((t) => t.id);
     expect(tmplIds).toEqual([
       'template_coffee',
@@ -276,6 +276,7 @@ describe('Levels & BOM Feasibility Calculation', () => {
       'template_so101_pick',
       'template_screwdriver',
       'template_module_assembly',
+      'template_dual_cable',
     ]);
 
     const coffeeTmpl = getTemplate('template_coffee')!;

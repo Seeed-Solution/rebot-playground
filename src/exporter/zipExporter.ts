@@ -931,7 +931,7 @@ export function renderSandboxPython38Script(params: {
         ? [0.23, -0.025, 0.022]
         : templateId === 'template_so101_pick'
           ? [0.22, -0.068, 0.015]
-          : templateId === 'template_module_assembly'
+          : templateId === 'template_module_assembly' || templateId === 'template_dual_cable'
             ? [0.25, -0.09, 0.025]
             : [0.23, -0.14, 0.018];
   const stationXyz: [number, number, number] =
@@ -941,7 +941,7 @@ export function renderSandboxPython38Script(params: {
         ? [0.27, 0.025, 0.022]
         : templateId === 'template_so101_pick'
           ? [0.22, 0.01, 0.085]
-          : templateId === 'template_module_assembly'
+          : templateId === 'template_module_assembly' || templateId === 'template_dual_cable'
             ? [0.26, 0.07, 0.028]
             : [0.27, 0.01, 0.03];
   const primaryXyz: [number, number, number] =
@@ -951,7 +951,7 @@ export function renderSandboxPython38Script(params: {
         ? [0.25, 0.0, 0.09]
         : templateId === 'template_so101_pick'
           ? [0.22, 0.08, 0.045]
-          : templateId === 'template_module_assembly'
+          : templateId === 'template_module_assembly' || templateId === 'template_dual_cable'
             ? [0.265, 0.07, 0.054]
             : [0.26, 0.14, 0.03];
   const ngBinXyz: [number, number, number] = [0.16, 0.14, 0.03];

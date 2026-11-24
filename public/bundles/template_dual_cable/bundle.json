@@ -1,0 +1,622 @@
+{
+  "format": "rebot-playground-bundle/v1",
+  "bundle_id": "template_dual_cable",
+  "robot": "b601dm",
+  "scene_id": "dual_cable_routing",
+  "tool_id": "thin_compliant_gripper",
+  "dual_arm": true,
+  "base_xml": "<mujoco model=\"dual_cable_routing\">\n  <compiler angle=\"radian\"/>\n\n  <option impratio=\"10\" integrator=\"implicitfast\" cone=\"elliptic\"/>\n\n  <size memory=\"32M\"/>\n\n  <visual>\n    <global azimuth=\"180\" elevation=\"-32\"/>\n    <headlight ambient=\"0.32 0.32 0.32\" diffuse=\"0.65 0.65 0.65\" specular=\"0.12 0.12 0.12\"/>\n  </visual>\n\n  <default>\n    <default class=\"L_main\">\n      <joint armature=\"0.01\" damping=\"0.8\" frictionloss=\"0.05\"/>\n      <geom contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"link_mat\"/>\n      <default class=\"L_world\">\n        <geom contype=\"1\"/>\n      </default>\n      <default class=\"L_jaw\">\n        <geom condim=\"6\" friction=\"1.5 0.04 0.01\" solref=\"0.002\" solimp=\"0.98 0.995 0.0005\" material=\"gripper_mat\"/>\n      </default>\n    </default>\n    <default class=\"R_main\">\n      <joint armature=\"0.01\" damping=\"0.8\" frictionloss=\"0.05\"/>\n      <geom contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"link_mat\"/>\n      <default class=\"R_world\">\n        <geom contype=\"1\"/>\n      </default>\n      <default class=\"R_jaw\">\n        <geom condim=\"6\" friction=\"1.5 0.04 0.01\" solref=\"0.002\" solimp=\"0.98 0.995 0.0005\" material=\"gripper_mat\"/>\n      </default>\n    </default>\n  </default>\n\n  <asset>\n    <texture type=\"2d\" colorspace=\"auto\" name=\"grid_tex\" builtin=\"checker\" rgb1=\"0.88 0.9 0.92\" rgb2=\"0.82 0.84 0.87\" width=\"128\" height=\"128\"/>\n    <texture type=\"skybox\" colorspace=\"auto\" name=\"L_sky_tex\" builtin=\"gradient\" rgb1=\"0.8 0.81 0.82\" rgb2=\"0.52 0.53 0.54\" width=\"512\" height=\"3072\"/>\n    <texture type=\"2d\" colorspace=\"auto\" name=\"L_floor_tex\" builtin=\"checker\" rgb1=\"0.26 0.45 0.58\" rgb2=\"0.12 0.3 0.43\" width=\"256\" height=\"256\"/>\n    <texture type=\"skybox\" colorspace=\"auto\" name=\"R_sky_tex\" builtin=\"gradient\" rgb1=\"0.8 0.81 0.82\" rgb2=\"0.52 0.53 0.54\" width=\"512\" height=\"3072\"/>\n    <texture type=\"2d\" colorspace=\"auto\" name=\"R_floor_tex\" builtin=\"checker\" rgb1=\"0.26 0.45 0.58\" rgb2=\"0.12 0.3 0.43\" width=\"256\" height=\"256\"/>\n    <material name=\"table_mat\" texture=\"grid_tex\" texrepeat=\"6 6\" roughness=\"0.6\"/>\n    <material name=\"L_floor_mat\" texture=\"L_floor_tex\" texrepeat=\"8 8\" texuniform=\"true\"/>\n    <material name=\"L_table_mat\" rgba=\"0.34 0.36 0.34 1\"/>\n    <material name=\"L_link_mat\" rgba=\"0.78 0.8 0.78 1\"/>\n    <material name=\"L_gripper_mat\" rgba=\"0.24 0.28 0.27 1\"/>\n    <material name=\"L_cube_mat\" rgba=\"0.92 0.18 0.12 1\"/>\n    <material name=\"R_floor_mat\" texture=\"R_floor_tex\" texrepeat=\"8 8\" texuniform=\"true\"/>\n    <material name=\"R_table_mat\" rgba=\"0.34 0.36 0.34 1\"/>\n    <material name=\"R_link_mat\" rgba=\"0.78 0.8 0.78 1\"/>\n    <material name=\"R_gripper_mat\" rgba=\"0.24 0.28 0.27 1\"/>\n    <material name=\"R_cube_mat\" rgba=\"0.92 0.18 0.12 1\"/>\n  </asset>\n\n  <worldbody>\n    <geom name=\"table\" size=\"1.5 1.5 0.05\" type=\"plane\" friction=\"0.9 0.01 0.001\" material=\"table_mat\"/>\n    <geom name=\"esd_mat\" size=\"0.14 0.24 0.0005\" pos=\"0.27 0 0.0005\" type=\"box\" contype=\"0\" conaffinity=\"0\" rgba=\"0.16 0.21 0.27 1\"/>\n    <site name=\"mount_left\" pos=\"0 0.165 0\"/>\n    <site name=\"mount_right\" pos=\"0 -0.165 0\"/>\n    <camera name=\"overview\" quat=\"0.628925 0.323192 0.323192 0.628925\" pos=\"0.72 0 0.48\" fovy=\"46\"/>\n    <light castshadow=\"false\" pos=\"0.3 0 1.2\"/>\n    <body name=\"chassis_frame\" pos=\"0.27 0 0\">\n      <geom name=\"chassis_plate\" size=\"0.055 0.135 0.004\" pos=\"0 0 0.004\" type=\"box\" rgba=\"0.25 0.28 0.34 1\"/>\n      <geom name=\"servo_left\" size=\"0.018 0.015 0.014\" pos=\"-0.03 0.105 0.018\" type=\"box\" rgba=\"0.14 0.15 0.18 1\"/>\n      <geom name=\"servo_left_horn\" size=\"0.007 0.0015\" pos=\"-0.03 0.105 0.033\" type=\"cylinder\" contype=\"0\" conaffinity=\"0\" rgba=\"0.88 0.9 0.93 1\"/>\n      <geom name=\"servo_right\" size=\"0.018 0.015 0.014\" pos=\"-0.03 -0.105 0.018\" type=\"box\" rgba=\"0.14 0.15 0.18 1\"/>\n      <geom name=\"servo_right_horn\" size=\"0.007 0.0015\" pos=\"-0.03 -0.105 0.033\" type=\"cylinder\" contype=\"0\" conaffinity=\"0\" rgba=\"0.88 0.9 0.93 1\"/>\n      <geom name=\"clip1_base\" size=\"0.014 0.01 0.002\" pos=\"0 0.01 0.009\" type=\"box\" rgba=\"0.86 0.88 0.91 1\"/>\n      <geom name=\"clip1_wall_n\" size=\"0.003 0.01 0.008\" pos=\"0.011 0.01 0.017\" type=\"box\" rgba=\"0.2 0.52 0.72 1\"/>\n      <geom name=\"clip1_wall_s\" size=\"0.003 0.01 0.008\" pos=\"-0.011 0.01 0.017\" type=\"box\" rgba=\"0.2 0.52 0.72 1\"/>\n      <geom name=\"clip1_led\" size=\"0.004\" pos=\"0.022 0.01 0.012\" contype=\"0\" conaffinity=\"0\" rgba=\"0.85 0.2 0.2 1\"/>\n      <geom name=\"clip2_base\" size=\"0.015 0.014 0.002\" pos=\"0 -0.082 0.009\" type=\"box\" rgba=\"0.86 0.88 0.91 1\"/>\n      <geom name=\"clip2_wall_n\" size=\"0.003 0.014 0.008\" pos=\"0.012 -0.082 0.017\" type=\"box\" rgba=\"0.18 0.68 0.52 1\"/>\n      <geom name=\"clip2_wall_s\" size=\"0.003 0.014 0.008\" pos=\"-0.012 -0.082 0.017\" type=\"box\" rgba=\"0.18 0.68 0.52 1\"/>\n      <geom name=\"clip2_led\" size=\"0.004\" pos=\"0.024 -0.082 0.012\" contype=\"0\" conaffinity=\"0\" rgba=\"0.85 0.2 0.2 1\"/>\n    </body>\n    <body name=\"cable_root\" pos=\"0.24 0.095 0.022\">\n      <geom name=\"cable_strain_root\" size=\"0.0045 0.005\" quat=\"0.707105 0.707108 0 0\" type=\"cylinder\" contype=\"0\" conaffinity=\"0\" rgba=\"0.16 0.18 0.22 1\"/>\n      <body name=\"cable_seg_0\">\n        <inertial pos=\"0 -0.0085 0\" mass=\"0.003\" diaginertia=\"1e-06 1e-06 1e-06\"/>\n        <joint name=\"cable_jz_0\" stiffness=\"0.006\" range=\"-1.25 1.25\" armature=\"0.0001\" damping=\"0.006\"/>\n        <joint name=\"cable_jx_0\" stiffness=\"0.01\" range=\"-0.95 0.95\" armature=\"0.0001\" damping=\"0.006\" axis=\"1 0 0\"/>\n        <geom name=\"cable_g_0\" size=\"0.0032 0.0085\" pos=\"0 -0.0085 0\" quat=\"0.707107 -0.707107 0 0\" type=\"capsule\" friction=\"1.1 0.01 0.001\" rgba=\"0.18 0.2 0.24 1\"/>\n        <body name=\"cable_seg_1\" pos=\"0 -0.017 0\">\n          <inertial pos=\"0 -0.0085 0\" mass=\"0.003\" diaginertia=\"1e-06 1e-06 1e-06\"/>\n          <joint name=\"cable_jz_1\" stiffness=\"0.006\" range=\"-1.25 1.25\" armature=\"0.0001\" damping=\"0.006\"/>\n          <joint name=\"cable_jx_1\" stiffness=\"0.01\" range=\"-0.95 0.95\" armature=\"0.0001\" damping=\"0.006\" axis=\"1 0 0\"/>\n          <geom name=\"cable_g_1\" size=\"0.0032 0.0085\" pos=\"0 -0.0085 0\" quat=\"0.707107 -0.707107 0 0\" type=\"capsule\" friction=\"1.1 0.01 0.001\" rgba=\"0.92 0.45 0.12 1\"/>\n          <body name=\"cable_seg_2\" pos=\"0 -0.017 0\">\n            <inertial pos=\"0 -0.0085 0\" mass=\"0.003\" diaginertia=\"1e-06 1e-06 1e-06\"/>\n            <joint name=\"cable_jz_2\" stiffness=\"0.006\" range=\"-1.25 1.25\" armature=\"0.0001\" damping=\"0.006\"/>\n            <joint name=\"cable_jx_2\" stiffness=\"0.01\" range=\"-0.95 0.95\" armature=\"0.0001\" damping=\"0.006\" axis=\"1 0 0\"/>\n            <geom name=\"cable_g_2\" size=\"0.0032 0.0085\" pos=\"0 -0.0085 0\" quat=\"0.707107 -0.707107 0 0\" type=\"capsule\" friction=\"1.1 0.01 0.001\" rgba=\"0.18 0.2 0.24 1\"/>\n            <body name=\"cable_seg_3\" pos=\"0 -0.017 0\">\n              <inertial pos=\"0 -0.0085 0\" mass=\"0.003\" diaginertia=\"1e-06 1e-06 1e-06\"/>\n              <joint name=\"cable_jz_3\" stiffness=\"0.006\" range=\"-1.25 1.25\" armature=\"0.0001\" damping=\"0.006\"/>\n              <joint name=\"cable_jx_3\" stiffness=\"0.01\" range=\"-0.95 0.95\" armature=\"0.0001\" damping=\"0.006\" axis=\"1 0 0\"/>\n              <geom name=\"cable_g_3\" size=\"0.0032 0.0085\" pos=\"0 -0.0085 0\" quat=\"0.707107 -0.707107 0 0\" type=\"capsule\" friction=\"1.1 0.01 0.001\" rgba=\"0.92 0.45 0.12 1\"/>\n              <body name=\"cable_seg_4\" pos=\"0 -0.017 0\">\n                <inertial pos=\"0 -0.0085 0\" mass=\"0.003\" diaginertia=\"1e-06 1e-06 1e-06\"/>\n                <joint name=\"cable_jz_4\" stiffness=\"0.006\" range=\"-1.25 1.25\" armature=\"0.0001\" damping=\"0.006\"/>\n                <joint name=\"cable_jx_4\" stiffness=\"0.01\" range=\"-0.95 0.95\" armature=\"0.0001\" damping=\"0.006\" axis=\"1 0 0\"/>\n                <geom name=\"cable_collar_mid\" size=\"0.0085 0.009 0.0085\" pos=\"0 -0.0085 0\" type=\"box\" condim=\"4\" priority=\"1\" friction=\"1.8 0.02 0.001\" rgba=\"0.96 0.68 0.12 1\"/>\n                <body name=\"cable_seg_5\" pos=\"0 -0.017 0\">\n                  <inertial pos=\"0 -0.0085 0\" mass=\"0.003\" diaginertia=\"1e-06 1e-06 1e-06\"/>\n                  <joint name=\"cable_jz_5\" stiffness=\"0.006\" range=\"-1.25 1.25\" armature=\"0.0001\" damping=\"0.006\"/>\n                  <joint name=\"cable_jx_5\" stiffness=\"0.01\" range=\"-0.95 0.95\" armature=\"0.0001\" damping=\"0.006\" axis=\"1 0 0\"/>\n                  <geom name=\"cable_g_5\" size=\"0.0032 0.0085\" pos=\"0 -0.0085 0\" quat=\"0.707107 -0.707107 0 0\" type=\"capsule\" friction=\"1.1 0.01 0.001\" rgba=\"0.92 0.45 0.12 1\"/>\n                  <body name=\"cable_seg_6\" pos=\"0 -0.017 0\">\n                    <inertial pos=\"0 -0.0085 0\" mass=\"0.003\" diaginertia=\"1e-06 1e-06 1e-06\"/>\n                    <joint name=\"cable_jz_6\" stiffness=\"0.006\" range=\"-1.25 1.25\" armature=\"0.0001\" damping=\"0.006\"/>\n                    <joint name=\"cable_jx_6\" stiffness=\"0.01\" range=\"-0.95 0.95\" armature=\"0.0001\" damping=\"0.006\" axis=\"1 0 0\"/>\n                    <geom name=\"cable_g_6\" size=\"0.0032 0.0085\" pos=\"0 -0.0085 0\" quat=\"0.707107 -0.707107 0 0\" type=\"capsule\" friction=\"1.1 0.01 0.001\" rgba=\"0.18 0.2 0.24 1\"/>\n                    <body name=\"cable_seg_7\" pos=\"0 -0.017 0\">\n                      <inertial pos=\"0 -0.0085 0\" mass=\"0.003\" diaginertia=\"1e-06 1e-06 1e-06\"/>\n                      <joint name=\"cable_jz_7\" stiffness=\"0.006\" range=\"-1.25 1.25\" armature=\"0.0001\" damping=\"0.006\"/>\n                      <joint name=\"cable_jx_7\" stiffness=\"0.01\" range=\"-0.95 0.95\" armature=\"0.0001\" damping=\"0.006\" axis=\"1 0 0\"/>\n                      <geom name=\"cable_g_7\" size=\"0.0032 0.0085\" pos=\"0 -0.0085 0\" quat=\"0.707107 -0.707107 0 0\" type=\"capsule\" friction=\"1.1 0.01 0.001\" rgba=\"0.92 0.45 0.12 1\"/>\n                      <body name=\"cable_seg_8\" pos=\"0 -0.017 0\">\n                        <inertial pos=\"0 -0.0085 0\" mass=\"0.003\" diaginertia=\"1e-06 1e-06 1e-06\"/>\n                        <joint name=\"cable_jz_8\" stiffness=\"0.006\" range=\"-1.25 1.25\" armature=\"0.0001\" damping=\"0.006\"/>\n                        <joint name=\"cable_jx_8\" stiffness=\"0.01\" range=\"-0.95 0.95\" armature=\"0.0001\" damping=\"0.006\" axis=\"1 0 0\"/>\n                        <geom name=\"cable_g_8\" size=\"0.0032 0.0085\" pos=\"0 -0.0085 0\" quat=\"0.707107 -0.707107 0 0\" type=\"capsule\" friction=\"1.1 0.01 0.001\" rgba=\"0.18 0.2 0.24 1\"/>\n                        <body name=\"cable_seg_9\" pos=\"0 -0.017 0\">\n                          <inertial pos=\"0 -0.0085 0\" mass=\"0.003\" diaginertia=\"1e-06 1e-06 1e-06\"/>\n                          <joint name=\"cable_jz_9\" stiffness=\"0.006\" range=\"-1.25 1.25\" armature=\"0.0001\" damping=\"0.006\"/>\n                          <joint name=\"cable_jx_9\" stiffness=\"0.01\" range=\"-0.95 0.95\" armature=\"0.0001\" damping=\"0.006\" axis=\"1 0 0\"/>\n                          <geom name=\"cable_g_9\" size=\"0.0032 0.0085\" pos=\"0 -0.0085 0\" quat=\"0.707107 -0.707107 0 0\" type=\"capsule\" friction=\"1.1 0.01 0.001\" rgba=\"0.92 0.45 0.12 1\"/>\n                          <body name=\"cable_seg_10\" pos=\"0 -0.017 0\">\n                            <inertial pos=\"0 -0.0085 0\" mass=\"0.003\" diaginertia=\"1e-06 1e-06 1e-06\"/>\n                            <joint name=\"cable_jz_10\" stiffness=\"0.006\" range=\"-1.25 1.25\" armature=\"0.0001\" damping=\"0.006\"/>\n                            <joint name=\"cable_jx_10\" stiffness=\"0.01\" range=\"-0.95 0.95\" armature=\"0.0001\" damping=\"0.006\" axis=\"1 0 0\"/>\n                            <geom name=\"cable_g_10\" size=\"0.0032 0.0085\" pos=\"0 -0.0085 0\" quat=\"0.707107 -0.707107 0 0\" type=\"capsule\" friction=\"1.1 0.01 0.001\" rgba=\"0.18 0.2 0.24 1\"/>\n                            <body name=\"cable_seg_11\" pos=\"0 -0.017 0\">\n                              <inertial pos=\"0 -0.0085 0\" mass=\"0.003\" diaginertia=\"1e-06 1e-06 1e-06\"/>\n                              <joint name=\"cable_jz_11\" stiffness=\"0.006\" range=\"-1.25 1.25\" armature=\"0.0001\" damping=\"0.006\"/>\n                              <joint name=\"cable_jx_11\" stiffness=\"0.01\" range=\"-0.95 0.95\" armature=\"0.0001\" damping=\"0.006\" axis=\"1 0 0\"/>\n                              <geom name=\"cable_plug_tip\" size=\"0.009 0.011 0.0085\" pos=\"0 -0.0102 0\" type=\"box\" condim=\"4\" priority=\"1\" friction=\"1.8 0.02 0.001\" rgba=\"0.95 0.96 0.98 1\"/>\n                              <geom name=\"cable_plug_stripe\" size=\"0.0075 0.004 0.0006\" pos=\"0 -0.0102 0.0088\" type=\"box\" contype=\"0\" conaffinity=\"0\" rgba=\"0.16 0.84 0.78 1\"/>\n                            </body>\n                          </body>\n                        </body>\n                      </body>\n                    </body>\n                  </body>\n                </body>\n              </body>\n            </body>\n          </body>\n        </body>\n      </body>\n    </body>\n    <frame pos=\"0 0.165 0\">\n      <body name=\"L_base_link\">\n        <inertial pos=\"-7.849e-06 -1.1531e-06 0.029841\" quat=\"4.41506e-06 0.707107 -4.41506e-06 0.707107\" mass=\"0.8366\" diaginertia=\"0.00275877 0.00213119 0.0013304\"/>\n        <body name=\"L_link1\" pos=\"-8.416e-05 0 0.08465\">\n          <inertial pos=\"0.000113615 -0.00061632 0.0236476\" quat=\"0.672066 0.672066 0.219836 -0.219836\" mass=\"0.1613\" diaginertia=\"0.000272817 0.000213413 0.00015464\"/>\n          <joint name=\"L_joint1\" range=\"-3.24159 3.24159\" armature=\"0.032\" damping=\"0.8\" frictionloss=\"0.05\"/>\n          <body name=\"L_link2\" pos=\"0.020084 0.031625 0.05555\" quat=\"0.707105 -0.707108 0 0\">\n            <inertial pos=\"-0.132256 -0.0030617 -0.0308307\" quat=\"0.00176765 0.707354 0.00179467 0.706855\" mass=\"1.3266\" diaginertia=\"0.0128139 0.0125599 0.000733734\"/>\n            <joint name=\"L_joint2\" range=\"-2.1944 0\" armature=\"0.032\" damping=\"0.8\" frictionloss=\"0.05\" axis=\"0 0 -1\"/>\n            <geom name=\"L_link2\" size=\"0.1605 0.0285 0.0337\" pos=\"-0.132 0 -0.0316\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"L_link_mat\"/>\n            <body name=\"L_link3\" pos=\"-0.264 0 0\">\n              <inertial pos=\"0.12104 -0.0536211 -0.0310138\" quat=\"-0.00138181 0.704593 0.00278372 0.709605\" mass=\"0.8353\" diaginertia=\"0.00648251 0.00632715 0.000467564\"/>\n              <joint name=\"L_joint3\" range=\"-2.71799 0\" armature=\"0.032\" damping=\"0.8\" frictionloss=\"0.05\"/>\n              <geom name=\"L_link3\" size=\"0.1489 0.0525 0.0401\" pos=\"0.1222 -0.03 -0.0311\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"L_link_mat\"/>\n              <body name=\"L_link4\" pos=\"0.2426 -0.054 -0.001625\">\n                <inertial pos=\"0.0608201 -0.0511712 -0.0302995\" quat=\"0.619751 0.601248 0.365808 0.347267\" mass=\"0.52\" diaginertia=\"0.000889485 0.000667165 0.000323211\"/>\n                <joint name=\"L_joint4\" range=\"-3.24159 3.24159\" armature=\"0.0018\" damping=\"0.8\" frictionloss=\"0.05\"/>\n                <geom name=\"L_link4\" size=\"0.0729 0.058 0.0334\" pos=\"0.0449 -0.03 -0.03\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"L_link_mat\"/>\n                <body name=\"L_link5\" pos=\"0.078308 -0.0375 -0.03\" quat=\"0.707105 -0.707108 0 0\">\n                  <inertial pos=\"-0.00502802 1.73866e-06 0.0386233\" quat=\"0.644154 0.196994 0.180566 0.716697\" mass=\"0.383\" diaginertia=\"0.000217429 0.000212237 0.000157335\"/>\n                  <joint name=\"L_joint5\" range=\"-2.1944 2.1944\" armature=\"0.0018\" damping=\"0.8\" frictionloss=\"0.05\"/>\n                  <geom name=\"L_link5\" size=\"0.035 0.0385 0.0425\" pos=\"-0.0028 0 0.0355\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"L_link_mat\"/>\n                  <body name=\"L_link6\" pos=\"0.028008 0 0.04\" quat=\"0.707105 0 0.707108 0\">\n                    <inertial pos=\"3.76419e-06 -0.000100909 0.0253309\" mass=\"0.3663\" diaginertia=\"0.00015554 0.00015554 0.00013966\"/>\n                    <joint name=\"L_joint6\" range=\"-7.95398 4.81238\" armature=\"0.0018\" damping=\"0.8\" frictionloss=\"0.05\"/>\n                    <geom name=\"L_link6\" size=\"0.0385 0.0318 0.029\" pos=\"0 0 0.0242\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"L_link_mat\"/>\n                    <body name=\"L_end_link\" pos=\"0 0 0.15539\" quat=\"3.27579e-05 0.707108 -3.27581e-05 0.707105\">\n                      <inertial pos=\"-0.0737654 -9.5081e-06 7.04328e-06\" quat=\"0.504636 0.498456 -0.49563 0.501234\" mass=\"0.55\" diaginertia=\"0.000453574 0.000373537 0.000158259\"/>\n                      <geom name=\"L_palm\" class=\"L_jaw\" size=\"0.01675 0.092 0.0342\" pos=\"-0.08995 0 0\" type=\"box\" material=\"L_gripper_mat\"/>\n                      <geom name=\"L_motor_housing\" size=\"0.0233 0.03 0.03\" pos=\"-0.13 0 0\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"L_gripper_mat\"/>\n                      <site name=\"L_thin_tcp\" size=\"0.003\" pos=\"0.026 0 0\" rgba=\"0.2 0.85 0.5 0.5\"/>\n                      <site name=\"L_tcp\" size=\"0.004\" pos=\"0.026 0 0\"/>\n                      <camera name=\"L_wrist\" quat=\"-0.499977 -0.500023 0.499977 0.500023\" pos=\"-0.0731 0.0005 0.066\" fovy=\"48\"/>\n                      <body name=\"L_thin_jaw_left\">\n                        <inertial pos=\"0 0.012 0\" mass=\"0.018\" diaginertia=\"1e-05 1e-05 1e-05\"/>\n                        <joint name=\"L_thin_jaw_left\" type=\"slide\" range=\"0 0.042\" armature=\"0.02\" damping=\"1.5\" frictionloss=\"0.05\" axis=\"0 1 0\"/>\n                        <geom name=\"L_thin_left_mount\" size=\"0.018 0.012 0.013\" pos=\"-0.032 0.018 0\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" rgba=\"0.2 0.22 0.26 1\" material=\"L_link_mat\"/>\n                        <geom name=\"L_thin_left_blade\" size=\"0.016 0.0035 0.009\" pos=\"-0.002 0.006 0\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1.6 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" rgba=\"0.16 0.68 0.44 1\" material=\"L_link_mat\"/>\n                        <geom name=\"L_thin_left_tip\" size=\"0.01 0.0025 0.008\" pos=\"0.02 0.004 0\" type=\"box\" contype=\"2\" condim=\"4\" priority=\"2\" friction=\"2 0.02 0.002\" solref=\"0.008\" solimp=\"0.9 0.95 0.002\" rgba=\"0.18 0.78 0.48 1\" material=\"L_link_mat\"/>\n                      </body>\n                      <body name=\"L_thin_jaw_right\">\n                        <inertial pos=\"0 -0.012 0\" mass=\"0.018\" diaginertia=\"1e-05 1e-05 1e-05\"/>\n                        <joint name=\"L_thin_jaw_right\" type=\"slide\" range=\"0 0.042\" armature=\"0.02\" damping=\"1.5\" frictionloss=\"0.05\" axis=\"0 -1 0\"/>\n                        <geom name=\"L_thin_right_mount\" size=\"0.018 0.012 0.013\" pos=\"-0.032 -0.018 0\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" rgba=\"0.2 0.22 0.26 1\" material=\"L_link_mat\"/>\n                        <geom name=\"L_thin_right_blade\" size=\"0.016 0.0035 0.009\" pos=\"-0.002 -0.006 0\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1.6 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" rgba=\"0.16 0.68 0.44 1\" material=\"L_link_mat\"/>\n                        <geom name=\"L_thin_right_tip\" size=\"0.01 0.0025 0.008\" pos=\"0.02 -0.004 0\" type=\"box\" contype=\"2\" condim=\"4\" priority=\"2\" friction=\"2 0.02 0.002\" solref=\"0.008\" solimp=\"0.9 0.95 0.002\" rgba=\"0.18 0.78 0.48 1\" material=\"L_link_mat\"/>\n                      </body>\n                    </body>\n                  </body>\n                </body>\n              </body>\n            </body>\n          </body>\n        </body>\n      </body>\n    </frame>\n    <frame pos=\"0 -0.165 0\">\n      <body name=\"R_base_link\">\n        <inertial pos=\"-7.849e-06 -1.1531e-06 0.029841\" quat=\"4.41506e-06 0.707107 -4.41506e-06 0.707107\" mass=\"0.8366\" diaginertia=\"0.00275877 0.00213119 0.0013304\"/>\n        <body name=\"R_link1\" pos=\"-8.416e-05 0 0.08465\">\n          <inertial pos=\"0.000113615 -0.00061632 0.0236476\" quat=\"0.672066 0.672066 0.219836 -0.219836\" mass=\"0.1613\" diaginertia=\"0.000272817 0.000213413 0.00015464\"/>\n          <joint name=\"R_joint1\" range=\"-3.24159 3.24159\" armature=\"0.032\" damping=\"0.8\" frictionloss=\"0.05\"/>\n          <body name=\"R_link2\" pos=\"0.020084 0.031625 0.05555\" quat=\"0.707105 -0.707108 0 0\">\n            <inertial pos=\"-0.132256 -0.0030617 -0.0308307\" quat=\"0.00176765 0.707354 0.00179467 0.706855\" mass=\"1.3266\" diaginertia=\"0.0128139 0.0125599 0.000733734\"/>\n            <joint name=\"R_joint2\" range=\"-2.1944 0\" armature=\"0.032\" damping=\"0.8\" frictionloss=\"0.05\" axis=\"0 0 -1\"/>\n            <geom name=\"R_link2\" size=\"0.1605 0.0285 0.0337\" pos=\"-0.132 0 -0.0316\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"R_link_mat\"/>\n            <body name=\"R_link3\" pos=\"-0.264 0 0\">\n              <inertial pos=\"0.12104 -0.0536211 -0.0310138\" quat=\"-0.00138181 0.704593 0.00278372 0.709605\" mass=\"0.8353\" diaginertia=\"0.00648251 0.00632715 0.000467564\"/>\n              <joint name=\"R_joint3\" range=\"-2.71799 0\" armature=\"0.032\" damping=\"0.8\" frictionloss=\"0.05\"/>\n              <geom name=\"R_link3\" size=\"0.1489 0.0525 0.0401\" pos=\"0.1222 -0.03 -0.0311\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"R_link_mat\"/>\n              <body name=\"R_link4\" pos=\"0.2426 -0.054 -0.001625\">\n                <inertial pos=\"0.0608201 -0.0511712 -0.0302995\" quat=\"0.619751 0.601248 0.365808 0.347267\" mass=\"0.52\" diaginertia=\"0.000889485 0.000667165 0.000323211\"/>\n                <joint name=\"R_joint4\" range=\"-3.24159 3.24159\" armature=\"0.0018\" damping=\"0.8\" frictionloss=\"0.05\"/>\n                <geom name=\"R_link4\" size=\"0.0729 0.058 0.0334\" pos=\"0.0449 -0.03 -0.03\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"R_link_mat\"/>\n                <body name=\"R_link5\" pos=\"0.078308 -0.0375 -0.03\" quat=\"0.707105 -0.707108 0 0\">\n                  <inertial pos=\"-0.00502802 1.73866e-06 0.0386233\" quat=\"0.644154 0.196994 0.180566 0.716697\" mass=\"0.383\" diaginertia=\"0.000217429 0.000212237 0.000157335\"/>\n                  <joint name=\"R_joint5\" range=\"-2.1944 2.1944\" armature=\"0.0018\" damping=\"0.8\" frictionloss=\"0.05\"/>\n                  <geom name=\"R_link5\" size=\"0.035 0.0385 0.0425\" pos=\"-0.0028 0 0.0355\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"R_link_mat\"/>\n                  <body name=\"R_link6\" pos=\"0.028008 0 0.04\" quat=\"0.707105 0 0.707108 0\">\n                    <inertial pos=\"3.76419e-06 -0.000100909 0.0253309\" mass=\"0.3663\" diaginertia=\"0.00015554 0.00015554 0.00013966\"/>\n                    <joint name=\"R_joint6\" range=\"-7.95398 4.81238\" armature=\"0.0018\" damping=\"0.8\" frictionloss=\"0.05\"/>\n                    <geom name=\"R_link6\" size=\"0.0385 0.0318 0.029\" pos=\"0 0 0.0242\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"R_link_mat\"/>\n                    <body name=\"R_end_link\" pos=\"0 0 0.15539\" quat=\"3.27579e-05 0.707108 -3.27581e-05 0.707105\">\n                      <inertial pos=\"-0.0737654 -9.5081e-06 7.04328e-06\" quat=\"0.504636 0.498456 -0.49563 0.501234\" mass=\"0.55\" diaginertia=\"0.000453574 0.000373537 0.000158259\"/>\n                      <geom name=\"R_palm\" class=\"R_jaw\" size=\"0.01675 0.092 0.0342\" pos=\"-0.08995 0 0\" type=\"box\" material=\"R_gripper_mat\"/>\n                      <geom name=\"R_motor_housing\" size=\"0.0233 0.03 0.03\" pos=\"-0.13 0 0\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"R_gripper_mat\"/>\n                      <site name=\"R_thin_tcp\" size=\"0.003\" pos=\"0.026 0 0\" rgba=\"0.2 0.85 0.5 0.5\"/>\n                      <site name=\"R_tcp\" size=\"0.004\" pos=\"0.026 0 0\"/>\n                      <camera name=\"R_wrist\" quat=\"-0.499977 -0.500023 0.499977 0.500023\" pos=\"-0.0731 0.0005 0.066\" fovy=\"48\"/>\n                      <body name=\"R_thin_jaw_left\">\n                        <inertial pos=\"0 0.012 0\" mass=\"0.018\" diaginertia=\"1e-05 1e-05 1e-05\"/>\n                        <joint name=\"R_thin_jaw_left\" type=\"slide\" range=\"0 0.042\" armature=\"0.02\" damping=\"1.5\" frictionloss=\"0.05\" axis=\"0 1 0\"/>\n                        <geom name=\"R_thin_left_mount\" size=\"0.018 0.012 0.013\" pos=\"-0.032 0.018 0\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" rgba=\"0.2 0.22 0.26 1\" material=\"R_link_mat\"/>\n                        <geom name=\"R_thin_left_blade\" size=\"0.016 0.0035 0.009\" pos=\"-0.002 0.006 0\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1.6 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" rgba=\"0.16 0.68 0.44 1\" material=\"R_link_mat\"/>\n                        <geom name=\"R_thin_left_tip\" size=\"0.01 0.0025 0.008\" pos=\"0.02 0.004 0\" type=\"box\" contype=\"2\" condim=\"4\" priority=\"2\" friction=\"2 0.02 0.002\" solref=\"0.008\" solimp=\"0.9 0.95 0.002\" rgba=\"0.18 0.78 0.48 1\" material=\"R_link_mat\"/>\n                      </body>\n                      <body name=\"R_thin_jaw_right\">\n                        <inertial pos=\"0 -0.012 0\" mass=\"0.018\" diaginertia=\"1e-05 1e-05 1e-05\"/>\n                        <joint name=\"R_thin_jaw_right\" type=\"slide\" range=\"0 0.042\" armature=\"0.02\" damping=\"1.5\" frictionloss=\"0.05\" axis=\"0 -1 0\"/>\n                        <geom name=\"R_thin_right_mount\" size=\"0.018 0.012 0.013\" pos=\"-0.032 -0.018 0\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" rgba=\"0.2 0.22 0.26 1\" material=\"R_link_mat\"/>\n                        <geom name=\"R_thin_right_blade\" size=\"0.016 0.0035 0.009\" pos=\"-0.002 -0.006 0\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1.6 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" rgba=\"0.16 0.68 0.44 1\" material=\"R_link_mat\"/>\n                        <geom name=\"R_thin_right_tip\" size=\"0.01 0.0025 0.008\" pos=\"0.02 -0.004 0\" type=\"box\" contype=\"2\" condim=\"4\" priority=\"2\" friction=\"2 0.02 0.002\" solref=\"0.008\" solimp=\"0.9 0.95 0.002\" rgba=\"0.18 0.78 0.48 1\" material=\"R_link_mat\"/>\n                      </body>\n                    </body>\n                  </body>\n                </body>\n              </body>\n            </body>\n          </body>\n        </body>\n      </body>\n    </frame>\n  </worldbody>\n\n  <equality>\n    <joint name=\"L_thin_jaw_coupling\" joint1=\"L_thin_jaw_right\" joint2=\"L_thin_jaw_left\" solref=\"0.002\" solimp=\"0.99 0.995\"/>\n    <joint name=\"R_thin_jaw_coupling\" joint1=\"R_thin_jaw_right\" joint2=\"R_thin_jaw_left\" solref=\"0.002\" solimp=\"0.99 0.995\"/>\n  </equality>\n\n  <actuator>\n    <general name=\"L_m1\" joint=\"L_joint1\" forcerange=\"-27 27\" input=\"vel\" biastype=\"affine\" gainprm=\"5\" biasprm=\"0 0 -5\"/>\n    <general name=\"L_m2\" joint=\"L_joint2\" forcerange=\"-27 27\" input=\"vel\" biastype=\"affine\" gainprm=\"5\" biasprm=\"0 0 -5\"/>\n    <general name=\"L_m3\" joint=\"L_joint3\" forcerange=\"-27 27\" input=\"vel\" biastype=\"affine\" gainprm=\"5\" biasprm=\"0 0 -5\"/>\n    <general name=\"L_m4\" joint=\"L_joint4\" forcerange=\"-7 7\" input=\"vel\" biastype=\"affine\" biasprm=\"0 0 -1\"/>\n    <general name=\"L_m5\" joint=\"L_joint5\" forcerange=\"-7 7\" input=\"vel\" biastype=\"affine\" biasprm=\"0 0 -1\"/>\n    <general name=\"L_m6\" joint=\"L_joint6\" forcerange=\"-7 7\" input=\"vel\" biastype=\"affine\" biasprm=\"0 0 -1\"/>\n    <general name=\"L_m7_thin\" joint=\"L_thin_jaw_left\" forcerange=\"-1.2 1.2\" gear=\"-134.118\" input=\"vel\" biastype=\"affine\" gainprm=\"0.05\" biasprm=\"0 0 -0.05\"/>\n    <general name=\"R_m1\" joint=\"R_joint1\" forcerange=\"-27 27\" input=\"vel\" biastype=\"affine\" gainprm=\"5\" biasprm=\"0 0 -5\"/>\n    <general name=\"R_m2\" joint=\"R_joint2\" forcerange=\"-27 27\" input=\"vel\" biastype=\"affine\" gainprm=\"5\" biasprm=\"0 0 -5\"/>\n    <general name=\"R_m3\" joint=\"R_joint3\" forcerange=\"-27 27\" input=\"vel\" biastype=\"affine\" gainprm=\"5\" biasprm=\"0 0 -5\"/>\n    <general name=\"R_m4\" joint=\"R_joint4\" forcerange=\"-7 7\" input=\"vel\" biastype=\"affine\" biasprm=\"0 0 -1\"/>\n    <general name=\"R_m5\" joint=\"R_joint5\" forcerange=\"-7 7\" input=\"vel\" biastype=\"affine\" biasprm=\"0 0 -1\"/>\n    <general name=\"R_m6\" joint=\"R_joint6\" forcerange=\"-7 7\" input=\"vel\" biastype=\"affine\" biasprm=\"0 0 -1\"/>\n    <general name=\"R_m7_thin\" joint=\"R_thin_jaw_left\" forcerange=\"-1.2 1.2\" gear=\"-134.118\" input=\"vel\" biastype=\"affine\" gainprm=\"0.05\" biasprm=\"0 0 -0.05\"/>\n  </actuator>\n\n  <sensor>\n    <framepos objtype=\"site\" objname=\"L_tcp\" name=\"L_tcp_pos\"/>\n    <framepos objtype=\"site\" objname=\"R_tcp\" name=\"R_tcp_pos\"/>\n  </sensor>\n</mujoco>\n",
+  "scene_world_xml": "",
+  "mjcf_xml": "<mujoco model=\"dual_cable_routing\">\n  <compiler angle=\"radian\"/>\n\n  <option impratio=\"10\" integrator=\"implicitfast\" cone=\"elliptic\"/>\n\n  <size memory=\"32M\"/>\n\n  <visual>\n    <global azimuth=\"180\" elevation=\"-32\"/>\n    <headlight ambient=\"0.32 0.32 0.32\" diffuse=\"0.65 0.65 0.65\" specular=\"0.12 0.12 0.12\"/>\n  </visual>\n\n  <default>\n    <default class=\"L_main\">\n      <joint armature=\"0.01\" damping=\"0.8\" frictionloss=\"0.05\"/>\n      <geom contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"link_mat\"/>\n      <default class=\"L_world\">\n        <geom contype=\"1\"/>\n      </default>\n      <default class=\"L_jaw\">\n        <geom condim=\"6\" friction=\"1.5 0.04 0.01\" solref=\"0.002\" solimp=\"0.98 0.995 0.0005\" material=\"gripper_mat\"/>\n      </default>\n    </default>\n    <default class=\"R_main\">\n      <joint armature=\"0.01\" damping=\"0.8\" frictionloss=\"0.05\"/>\n      <geom contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"link_mat\"/>\n      <default class=\"R_world\">\n        <geom contype=\"1\"/>\n      </default>\n      <default class=\"R_jaw\">\n        <geom condim=\"6\" friction=\"1.5 0.04 0.01\" solref=\"0.002\" solimp=\"0.98 0.995 0.0005\" material=\"gripper_mat\"/>\n      </default>\n    </default>\n  </default>\n\n  <asset>\n    <texture type=\"2d\" colorspace=\"auto\" name=\"grid_tex\" builtin=\"checker\" rgb1=\"0.88 0.9 0.92\" rgb2=\"0.82 0.84 0.87\" width=\"128\" height=\"128\"/>\n    <texture type=\"skybox\" colorspace=\"auto\" name=\"L_sky_tex\" builtin=\"gradient\" rgb1=\"0.8 0.81 0.82\" rgb2=\"0.52 0.53 0.54\" width=\"512\" height=\"3072\"/>\n    <texture type=\"2d\" colorspace=\"auto\" name=\"L_floor_tex\" builtin=\"checker\" rgb1=\"0.26 0.45 0.58\" rgb2=\"0.12 0.3 0.43\" width=\"256\" height=\"256\"/>\n    <texture type=\"skybox\" colorspace=\"auto\" name=\"R_sky_tex\" builtin=\"gradient\" rgb1=\"0.8 0.81 0.82\" rgb2=\"0.52 0.53 0.54\" width=\"512\" height=\"3072\"/>\n    <texture type=\"2d\" colorspace=\"auto\" name=\"R_floor_tex\" builtin=\"checker\" rgb1=\"0.26 0.45 0.58\" rgb2=\"0.12 0.3 0.43\" width=\"256\" height=\"256\"/>\n    <material name=\"table_mat\" texture=\"grid_tex\" texrepeat=\"6 6\" roughness=\"0.6\"/>\n    <material name=\"L_floor_mat\" texture=\"L_floor_tex\" texrepeat=\"8 8\" texuniform=\"true\"/>\n    <material name=\"L_table_mat\" rgba=\"0.34 0.36 0.34 1\"/>\n    <material name=\"L_link_mat\" rgba=\"0.78 0.8 0.78 1\"/>\n    <material name=\"L_gripper_mat\" rgba=\"0.24 0.28 0.27 1\"/>\n    <material name=\"L_cube_mat\" rgba=\"0.92 0.18 0.12 1\"/>\n    <material name=\"R_floor_mat\" texture=\"R_floor_tex\" texrepeat=\"8 8\" texuniform=\"true\"/>\n    <material name=\"R_table_mat\" rgba=\"0.34 0.36 0.34 1\"/>\n    <material name=\"R_link_mat\" rgba=\"0.78 0.8 0.78 1\"/>\n    <material name=\"R_gripper_mat\" rgba=\"0.24 0.28 0.27 1\"/>\n    <material name=\"R_cube_mat\" rgba=\"0.92 0.18 0.12 1\"/>\n  </asset>\n\n  <worldbody>\n    <geom name=\"table\" size=\"1.5 1.5 0.05\" type=\"plane\" friction=\"0.9 0.01 0.001\" material=\"table_mat\"/>\n    <geom name=\"esd_mat\" size=\"0.14 0.24 0.0005\" pos=\"0.27 0 0.0005\" type=\"box\" contype=\"0\" conaffinity=\"0\" rgba=\"0.16 0.21 0.27 1\"/>\n    <site name=\"mount_left\" pos=\"0 0.165 0\"/>\n    <site name=\"mount_right\" pos=\"0 -0.165 0\"/>\n    <camera name=\"overview\" quat=\"0.628925 0.323192 0.323192 0.628925\" pos=\"0.72 0 0.48\" fovy=\"46\"/>\n    <light castshadow=\"false\" pos=\"0.3 0 1.2\"/>\n    <body name=\"chassis_frame\" pos=\"0.27 0 0\">\n      <geom name=\"chassis_plate\" size=\"0.055 0.135 0.004\" pos=\"0 0 0.004\" type=\"box\" rgba=\"0.25 0.28 0.34 1\"/>\n      <geom name=\"servo_left\" size=\"0.018 0.015 0.014\" pos=\"-0.03 0.105 0.018\" type=\"box\" rgba=\"0.14 0.15 0.18 1\"/>\n      <geom name=\"servo_left_horn\" size=\"0.007 0.0015\" pos=\"-0.03 0.105 0.033\" type=\"cylinder\" contype=\"0\" conaffinity=\"0\" rgba=\"0.88 0.9 0.93 1\"/>\n      <geom name=\"servo_right\" size=\"0.018 0.015 0.014\" pos=\"-0.03 -0.105 0.018\" type=\"box\" rgba=\"0.14 0.15 0.18 1\"/>\n      <geom name=\"servo_right_horn\" size=\"0.007 0.0015\" pos=\"-0.03 -0.105 0.033\" type=\"cylinder\" contype=\"0\" conaffinity=\"0\" rgba=\"0.88 0.9 0.93 1\"/>\n      <geom name=\"clip1_base\" size=\"0.014 0.01 0.002\" pos=\"0 0.01 0.009\" type=\"box\" rgba=\"0.86 0.88 0.91 1\"/>\n      <geom name=\"clip1_wall_n\" size=\"0.003 0.01 0.008\" pos=\"0.011 0.01 0.017\" type=\"box\" rgba=\"0.2 0.52 0.72 1\"/>\n      <geom name=\"clip1_wall_s\" size=\"0.003 0.01 0.008\" pos=\"-0.011 0.01 0.017\" type=\"box\" rgba=\"0.2 0.52 0.72 1\"/>\n      <geom name=\"clip1_led\" size=\"0.004\" pos=\"0.022 0.01 0.012\" contype=\"0\" conaffinity=\"0\" rgba=\"0.85 0.2 0.2 1\"/>\n      <geom name=\"clip2_base\" size=\"0.015 0.014 0.002\" pos=\"0 -0.082 0.009\" type=\"box\" rgba=\"0.86 0.88 0.91 1\"/>\n      <geom name=\"clip2_wall_n\" size=\"0.003 0.014 0.008\" pos=\"0.012 -0.082 0.017\" type=\"box\" rgba=\"0.18 0.68 0.52 1\"/>\n      <geom name=\"clip2_wall_s\" size=\"0.003 0.014 0.008\" pos=\"-0.012 -0.082 0.017\" type=\"box\" rgba=\"0.18 0.68 0.52 1\"/>\n      <geom name=\"clip2_led\" size=\"0.004\" pos=\"0.024 -0.082 0.012\" contype=\"0\" conaffinity=\"0\" rgba=\"0.85 0.2 0.2 1\"/>\n    </body>\n    <body name=\"cable_root\" pos=\"0.24 0.095 0.022\">\n      <geom name=\"cable_strain_root\" size=\"0.0045 0.005\" quat=\"0.707105 0.707108 0 0\" type=\"cylinder\" contype=\"0\" conaffinity=\"0\" rgba=\"0.16 0.18 0.22 1\"/>\n      <body name=\"cable_seg_0\">\n        <inertial pos=\"0 -0.0085 0\" mass=\"0.003\" diaginertia=\"1e-06 1e-06 1e-06\"/>\n        <joint name=\"cable_jz_0\" stiffness=\"0.006\" range=\"-1.25 1.25\" armature=\"0.0001\" damping=\"0.006\"/>\n        <joint name=\"cable_jx_0\" stiffness=\"0.01\" range=\"-0.95 0.95\" armature=\"0.0001\" damping=\"0.006\" axis=\"1 0 0\"/>\n        <geom name=\"cable_g_0\" size=\"0.0032 0.0085\" pos=\"0 -0.0085 0\" quat=\"0.707107 -0.707107 0 0\" type=\"capsule\" friction=\"1.1 0.01 0.001\" rgba=\"0.18 0.2 0.24 1\"/>\n        <body name=\"cable_seg_1\" pos=\"0 -0.017 0\">\n          <inertial pos=\"0 -0.0085 0\" mass=\"0.003\" diaginertia=\"1e-06 1e-06 1e-06\"/>\n          <joint name=\"cable_jz_1\" stiffness=\"0.006\" range=\"-1.25 1.25\" armature=\"0.0001\" damping=\"0.006\"/>\n          <joint name=\"cable_jx_1\" stiffness=\"0.01\" range=\"-0.95 0.95\" armature=\"0.0001\" damping=\"0.006\" axis=\"1 0 0\"/>\n          <geom name=\"cable_g_1\" size=\"0.0032 0.0085\" pos=\"0 -0.0085 0\" quat=\"0.707107 -0.707107 0 0\" type=\"capsule\" friction=\"1.1 0.01 0.001\" rgba=\"0.92 0.45 0.12 1\"/>\n          <body name=\"cable_seg_2\" pos=\"0 -0.017 0\">\n            <inertial pos=\"0 -0.0085 0\" mass=\"0.003\" diaginertia=\"1e-06 1e-06 1e-06\"/>\n            <joint name=\"cable_jz_2\" stiffness=\"0.006\" range=\"-1.25 1.25\" armature=\"0.0001\" damping=\"0.006\"/>\n            <joint name=\"cable_jx_2\" stiffness=\"0.01\" range=\"-0.95 0.95\" armature=\"0.0001\" damping=\"0.006\" axis=\"1 0 0\"/>\n            <geom name=\"cable_g_2\" size=\"0.0032 0.0085\" pos=\"0 -0.0085 0\" quat=\"0.707107 -0.707107 0 0\" type=\"capsule\" friction=\"1.1 0.01 0.001\" rgba=\"0.18 0.2 0.24 1\"/>\n            <body name=\"cable_seg_3\" pos=\"0 -0.017 0\">\n              <inertial pos=\"0 -0.0085 0\" mass=\"0.003\" diaginertia=\"1e-06 1e-06 1e-06\"/>\n              <joint name=\"cable_jz_3\" stiffness=\"0.006\" range=\"-1.25 1.25\" armature=\"0.0001\" damping=\"0.006\"/>\n              <joint name=\"cable_jx_3\" stiffness=\"0.01\" range=\"-0.95 0.95\" armature=\"0.0001\" damping=\"0.006\" axis=\"1 0 0\"/>\n              <geom name=\"cable_g_3\" size=\"0.0032 0.0085\" pos=\"0 -0.0085 0\" quat=\"0.707107 -0.707107 0 0\" type=\"capsule\" friction=\"1.1 0.01 0.001\" rgba=\"0.92 0.45 0.12 1\"/>\n              <body name=\"cable_seg_4\" pos=\"0 -0.017 0\">\n                <inertial pos=\"0 -0.0085 0\" mass=\"0.003\" diaginertia=\"1e-06 1e-06 1e-06\"/>\n                <joint name=\"cable_jz_4\" stiffness=\"0.006\" range=\"-1.25 1.25\" armature=\"0.0001\" damping=\"0.006\"/>\n                <joint name=\"cable_jx_4\" stiffness=\"0.01\" range=\"-0.95 0.95\" armature=\"0.0001\" damping=\"0.006\" axis=\"1 0 0\"/>\n                <geom name=\"cable_collar_mid\" size=\"0.0085 0.009 0.0085\" pos=\"0 -0.0085 0\" type=\"box\" condim=\"4\" priority=\"1\" friction=\"1.8 0.02 0.001\" rgba=\"0.96 0.68 0.12 1\"/>\n                <body name=\"cable_seg_5\" pos=\"0 -0.017 0\">\n                  <inertial pos=\"0 -0.0085 0\" mass=\"0.003\" diaginertia=\"1e-06 1e-06 1e-06\"/>\n                  <joint name=\"cable_jz_5\" stiffness=\"0.006\" range=\"-1.25 1.25\" armature=\"0.0001\" damping=\"0.006\"/>\n                  <joint name=\"cable_jx_5\" stiffness=\"0.01\" range=\"-0.95 0.95\" armature=\"0.0001\" damping=\"0.006\" axis=\"1 0 0\"/>\n                  <geom name=\"cable_g_5\" size=\"0.0032 0.0085\" pos=\"0 -0.0085 0\" quat=\"0.707107 -0.707107 0 0\" type=\"capsule\" friction=\"1.1 0.01 0.001\" rgba=\"0.92 0.45 0.12 1\"/>\n                  <body name=\"cable_seg_6\" pos=\"0 -0.017 0\">\n                    <inertial pos=\"0 -0.0085 0\" mass=\"0.003\" diaginertia=\"1e-06 1e-06 1e-06\"/>\n                    <joint name=\"cable_jz_6\" stiffness=\"0.006\" range=\"-1.25 1.25\" armature=\"0.0001\" damping=\"0.006\"/>\n                    <joint name=\"cable_jx_6\" stiffness=\"0.01\" range=\"-0.95 0.95\" armature=\"0.0001\" damping=\"0.006\" axis=\"1 0 0\"/>\n                    <geom name=\"cable_g_6\" size=\"0.0032 0.0085\" pos=\"0 -0.0085 0\" quat=\"0.707107 -0.707107 0 0\" type=\"capsule\" friction=\"1.1 0.01 0.001\" rgba=\"0.18 0.2 0.24 1\"/>\n                    <body name=\"cable_seg_7\" pos=\"0 -0.017 0\">\n                      <inertial pos=\"0 -0.0085 0\" mass=\"0.003\" diaginertia=\"1e-06 1e-06 1e-06\"/>\n                      <joint name=\"cable_jz_7\" stiffness=\"0.006\" range=\"-1.25 1.25\" armature=\"0.0001\" damping=\"0.006\"/>\n                      <joint name=\"cable_jx_7\" stiffness=\"0.01\" range=\"-0.95 0.95\" armature=\"0.0001\" damping=\"0.006\" axis=\"1 0 0\"/>\n                      <geom name=\"cable_g_7\" size=\"0.0032 0.0085\" pos=\"0 -0.0085 0\" quat=\"0.707107 -0.707107 0 0\" type=\"capsule\" friction=\"1.1 0.01 0.001\" rgba=\"0.92 0.45 0.12 1\"/>\n                      <body name=\"cable_seg_8\" pos=\"0 -0.017 0\">\n                        <inertial pos=\"0 -0.0085 0\" mass=\"0.003\" diaginertia=\"1e-06 1e-06 1e-06\"/>\n                        <joint name=\"cable_jz_8\" stiffness=\"0.006\" range=\"-1.25 1.25\" armature=\"0.0001\" damping=\"0.006\"/>\n                        <joint name=\"cable_jx_8\" stiffness=\"0.01\" range=\"-0.95 0.95\" armature=\"0.0001\" damping=\"0.006\" axis=\"1 0 0\"/>\n                        <geom name=\"cable_g_8\" size=\"0.0032 0.0085\" pos=\"0 -0.0085 0\" quat=\"0.707107 -0.707107 0 0\" type=\"capsule\" friction=\"1.1 0.01 0.001\" rgba=\"0.18 0.2 0.24 1\"/>\n                        <body name=\"cable_seg_9\" pos=\"0 -0.017 0\">\n                          <inertial pos=\"0 -0.0085 0\" mass=\"0.003\" diaginertia=\"1e-06 1e-06 1e-06\"/>\n                          <joint name=\"cable_jz_9\" stiffness=\"0.006\" range=\"-1.25 1.25\" armature=\"0.0001\" damping=\"0.006\"/>\n                          <joint name=\"cable_jx_9\" stiffness=\"0.01\" range=\"-0.95 0.95\" armature=\"0.0001\" damping=\"0.006\" axis=\"1 0 0\"/>\n                          <geom name=\"cable_g_9\" size=\"0.0032 0.0085\" pos=\"0 -0.0085 0\" quat=\"0.707107 -0.707107 0 0\" type=\"capsule\" friction=\"1.1 0.01 0.001\" rgba=\"0.92 0.45 0.12 1\"/>\n                          <body name=\"cable_seg_10\" pos=\"0 -0.017 0\">\n                            <inertial pos=\"0 -0.0085 0\" mass=\"0.003\" diaginertia=\"1e-06 1e-06 1e-06\"/>\n                            <joint name=\"cable_jz_10\" stiffness=\"0.006\" range=\"-1.25 1.25\" armature=\"0.0001\" damping=\"0.006\"/>\n                            <joint name=\"cable_jx_10\" stiffness=\"0.01\" range=\"-0.95 0.95\" armature=\"0.0001\" damping=\"0.006\" axis=\"1 0 0\"/>\n                            <geom name=\"cable_g_10\" size=\"0.0032 0.0085\" pos=\"0 -0.0085 0\" quat=\"0.707107 -0.707107 0 0\" type=\"capsule\" friction=\"1.1 0.01 0.001\" rgba=\"0.18 0.2 0.24 1\"/>\n                            <body name=\"cable_seg_11\" pos=\"0 -0.017 0\">\n                              <inertial pos=\"0 -0.0085 0\" mass=\"0.003\" diaginertia=\"1e-06 1e-06 1e-06\"/>\n                              <joint name=\"cable_jz_11\" stiffness=\"0.006\" range=\"-1.25 1.25\" armature=\"0.0001\" damping=\"0.006\"/>\n                              <joint name=\"cable_jx_11\" stiffness=\"0.01\" range=\"-0.95 0.95\" armature=\"0.0001\" damping=\"0.006\" axis=\"1 0 0\"/>\n                              <geom name=\"cable_plug_tip\" size=\"0.009 0.011 0.0085\" pos=\"0 -0.0102 0\" type=\"box\" condim=\"4\" priority=\"1\" friction=\"1.8 0.02 0.001\" rgba=\"0.95 0.96 0.98 1\"/>\n                              <geom name=\"cable_plug_stripe\" size=\"0.0075 0.004 0.0006\" pos=\"0 -0.0102 0.0088\" type=\"box\" contype=\"0\" conaffinity=\"0\" rgba=\"0.16 0.84 0.78 1\"/>\n                            </body>\n                          </body>\n                        </body>\n                      </body>\n                    </body>\n                  </body>\n                </body>\n              </body>\n            </body>\n          </body>\n        </body>\n      </body>\n    </body>\n    <frame pos=\"0 0.165 0\">\n      <body name=\"L_base_link\">\n        <inertial pos=\"-7.849e-06 -1.1531e-06 0.029841\" quat=\"4.41506e-06 0.707107 -4.41506e-06 0.707107\" mass=\"0.8366\" diaginertia=\"0.00275877 0.00213119 0.0013304\"/>\n        <body name=\"L_link1\" pos=\"-8.416e-05 0 0.08465\">\n          <inertial pos=\"0.000113615 -0.00061632 0.0236476\" quat=\"0.672066 0.672066 0.219836 -0.219836\" mass=\"0.1613\" diaginertia=\"0.000272817 0.000213413 0.00015464\"/>\n          <joint name=\"L_joint1\" range=\"-3.24159 3.24159\" armature=\"0.032\" damping=\"0.8\" frictionloss=\"0.05\"/>\n          <body name=\"L_link2\" pos=\"0.020084 0.031625 0.05555\" quat=\"0.707105 -0.707108 0 0\">\n            <inertial pos=\"-0.132256 -0.0030617 -0.0308307\" quat=\"0.00176765 0.707354 0.00179467 0.706855\" mass=\"1.3266\" diaginertia=\"0.0128139 0.0125599 0.000733734\"/>\n            <joint name=\"L_joint2\" range=\"-2.1944 0\" armature=\"0.032\" damping=\"0.8\" frictionloss=\"0.05\" axis=\"0 0 -1\"/>\n            <geom name=\"L_link2\" size=\"0.1605 0.0285 0.0337\" pos=\"-0.132 0 -0.0316\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"L_link_mat\"/>\n            <body name=\"L_link3\" pos=\"-0.264 0 0\">\n              <inertial pos=\"0.12104 -0.0536211 -0.0310138\" quat=\"-0.00138181 0.704593 0.00278372 0.709605\" mass=\"0.8353\" diaginertia=\"0.00648251 0.00632715 0.000467564\"/>\n              <joint name=\"L_joint3\" range=\"-2.71799 0\" armature=\"0.032\" damping=\"0.8\" frictionloss=\"0.05\"/>\n              <geom name=\"L_link3\" size=\"0.1489 0.0525 0.0401\" pos=\"0.1222 -0.03 -0.0311\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"L_link_mat\"/>\n              <body name=\"L_link4\" pos=\"0.2426 -0.054 -0.001625\">\n                <inertial pos=\"0.0608201 -0.0511712 -0.0302995\" quat=\"0.619751 0.601248 0.365808 0.347267\" mass=\"0.52\" diaginertia=\"0.000889485 0.000667165 0.000323211\"/>\n                <joint name=\"L_joint4\" range=\"-3.24159 3.24159\" armature=\"0.0018\" damping=\"0.8\" frictionloss=\"0.05\"/>\n                <geom name=\"L_link4\" size=\"0.0729 0.058 0.0334\" pos=\"0.0449 -0.03 -0.03\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"L_link_mat\"/>\n                <body name=\"L_link5\" pos=\"0.078308 -0.0375 -0.03\" quat=\"0.707105 -0.707108 0 0\">\n                  <inertial pos=\"-0.00502802 1.73866e-06 0.0386233\" quat=\"0.644154 0.196994 0.180566 0.716697\" mass=\"0.383\" diaginertia=\"0.000217429 0.000212237 0.000157335\"/>\n                  <joint name=\"L_joint5\" range=\"-2.1944 2.1944\" armature=\"0.0018\" damping=\"0.8\" frictionloss=\"0.05\"/>\n                  <geom name=\"L_link5\" size=\"0.035 0.0385 0.0425\" pos=\"-0.0028 0 0.0355\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"L_link_mat\"/>\n                  <body name=\"L_link6\" pos=\"0.028008 0 0.04\" quat=\"0.707105 0 0.707108 0\">\n                    <inertial pos=\"3.76419e-06 -0.000100909 0.0253309\" mass=\"0.3663\" diaginertia=\"0.00015554 0.00015554 0.00013966\"/>\n                    <joint name=\"L_joint6\" range=\"-7.95398 4.81238\" armature=\"0.0018\" damping=\"0.8\" frictionloss=\"0.05\"/>\n                    <geom name=\"L_link6\" size=\"0.0385 0.0318 0.029\" pos=\"0 0 0.0242\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"L_link_mat\"/>\n                    <body name=\"L_end_link\" pos=\"0 0 0.15539\" quat=\"3.27579e-05 0.707108 -3.27581e-05 0.707105\">\n                      <inertial pos=\"-0.0737654 -9.5081e-06 7.04328e-06\" quat=\"0.504636 0.498456 -0.49563 0.501234\" mass=\"0.55\" diaginertia=\"0.000453574 0.000373537 0.000158259\"/>\n                      <geom name=\"L_palm\" class=\"L_jaw\" size=\"0.01675 0.092 0.0342\" pos=\"-0.08995 0 0\" type=\"box\" material=\"L_gripper_mat\"/>\n                      <geom name=\"L_motor_housing\" size=\"0.0233 0.03 0.03\" pos=\"-0.13 0 0\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"L_gripper_mat\"/>\n                      <site name=\"L_thin_tcp\" size=\"0.003\" pos=\"0.026 0 0\" rgba=\"0.2 0.85 0.5 0.5\"/>\n                      <site name=\"L_tcp\" size=\"0.004\" pos=\"0.026 0 0\"/>\n                      <camera name=\"L_wrist\" quat=\"-0.499977 -0.500023 0.499977 0.500023\" pos=\"-0.0731 0.0005 0.066\" fovy=\"48\"/>\n                      <body name=\"L_thin_jaw_left\">\n                        <inertial pos=\"0 0.012 0\" mass=\"0.018\" diaginertia=\"1e-05 1e-05 1e-05\"/>\n                        <joint name=\"L_thin_jaw_left\" type=\"slide\" range=\"0 0.042\" armature=\"0.02\" damping=\"1.5\" frictionloss=\"0.05\" axis=\"0 1 0\"/>\n                        <geom name=\"L_thin_left_mount\" size=\"0.018 0.012 0.013\" pos=\"-0.032 0.018 0\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" rgba=\"0.2 0.22 0.26 1\" material=\"L_link_mat\"/>\n                        <geom name=\"L_thin_left_blade\" size=\"0.016 0.0035 0.009\" pos=\"-0.002 0.006 0\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1.6 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" rgba=\"0.16 0.68 0.44 1\" material=\"L_link_mat\"/>\n                        <geom name=\"L_thin_left_tip\" size=\"0.01 0.0025 0.008\" pos=\"0.02 0.004 0\" type=\"box\" contype=\"2\" condim=\"4\" priority=\"2\" friction=\"2 0.02 0.002\" solref=\"0.008\" solimp=\"0.9 0.95 0.002\" rgba=\"0.18 0.78 0.48 1\" material=\"L_link_mat\"/>\n                      </body>\n                      <body name=\"L_thin_jaw_right\">\n                        <inertial pos=\"0 -0.012 0\" mass=\"0.018\" diaginertia=\"1e-05 1e-05 1e-05\"/>\n                        <joint name=\"L_thin_jaw_right\" type=\"slide\" range=\"0 0.042\" armature=\"0.02\" damping=\"1.5\" frictionloss=\"0.05\" axis=\"0 -1 0\"/>\n                        <geom name=\"L_thin_right_mount\" size=\"0.018 0.012 0.013\" pos=\"-0.032 -0.018 0\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" rgba=\"0.2 0.22 0.26 1\" material=\"L_link_mat\"/>\n                        <geom name=\"L_thin_right_blade\" size=\"0.016 0.0035 0.009\" pos=\"-0.002 -0.006 0\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1.6 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" rgba=\"0.16 0.68 0.44 1\" material=\"L_link_mat\"/>\n                        <geom name=\"L_thin_right_tip\" size=\"0.01 0.0025 0.008\" pos=\"0.02 -0.004 0\" type=\"box\" contype=\"2\" condim=\"4\" priority=\"2\" friction=\"2 0.02 0.002\" solref=\"0.008\" solimp=\"0.9 0.95 0.002\" rgba=\"0.18 0.78 0.48 1\" material=\"L_link_mat\"/>\n                      </body>\n                    </body>\n                  </body>\n                </body>\n              </body>\n            </body>\n          </body>\n        </body>\n      </body>\n    </frame>\n    <frame pos=\"0 -0.165 0\">\n      <body name=\"R_base_link\">\n        <inertial pos=\"-7.849e-06 -1.1531e-06 0.029841\" quat=\"4.41506e-06 0.707107 -4.41506e-06 0.707107\" mass=\"0.8366\" diaginertia=\"0.00275877 0.00213119 0.0013304\"/>\n        <body name=\"R_link1\" pos=\"-8.416e-05 0 0.08465\">\n          <inertial pos=\"0.000113615 -0.00061632 0.0236476\" quat=\"0.672066 0.672066 0.219836 -0.219836\" mass=\"0.1613\" diaginertia=\"0.000272817 0.000213413 0.00015464\"/>\n          <joint name=\"R_joint1\" range=\"-3.24159 3.24159\" armature=\"0.032\" damping=\"0.8\" frictionloss=\"0.05\"/>\n          <body name=\"R_link2\" pos=\"0.020084 0.031625 0.05555\" quat=\"0.707105 -0.707108 0 0\">\n            <inertial pos=\"-0.132256 -0.0030617 -0.0308307\" quat=\"0.00176765 0.707354 0.00179467 0.706855\" mass=\"1.3266\" diaginertia=\"0.0128139 0.0125599 0.000733734\"/>\n            <joint name=\"R_joint2\" range=\"-2.1944 0\" armature=\"0.032\" damping=\"0.8\" frictionloss=\"0.05\" axis=\"0 0 -1\"/>\n            <geom name=\"R_link2\" size=\"0.1605 0.0285 0.0337\" pos=\"-0.132 0 -0.0316\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"R_link_mat\"/>\n            <body name=\"R_link3\" pos=\"-0.264 0 0\">\n              <inertial pos=\"0.12104 -0.0536211 -0.0310138\" quat=\"-0.00138181 0.704593 0.00278372 0.709605\" mass=\"0.8353\" diaginertia=\"0.00648251 0.00632715 0.000467564\"/>\n              <joint name=\"R_joint3\" range=\"-2.71799 0\" armature=\"0.032\" damping=\"0.8\" frictionloss=\"0.05\"/>\n              <geom name=\"R_link3\" size=\"0.1489 0.0525 0.0401\" pos=\"0.1222 -0.03 -0.0311\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"R_link_mat\"/>\n              <body name=\"R_link4\" pos=\"0.2426 -0.054 -0.001625\">\n                <inertial pos=\"0.0608201 -0.0511712 -0.0302995\" quat=\"0.619751 0.601248 0.365808 0.347267\" mass=\"0.52\" diaginertia=\"0.000889485 0.000667165 0.000323211\"/>\n                <joint name=\"R_joint4\" range=\"-3.24159 3.24159\" armature=\"0.0018\" damping=\"0.8\" frictionloss=\"0.05\"/>\n                <geom name=\"R_link4\" size=\"0.0729 0.058 0.0334\" pos=\"0.0449 -0.03 -0.03\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"R_link_mat\"/>\n                <body name=\"R_link5\" pos=\"0.078308 -0.0375 -0.03\" quat=\"0.707105 -0.707108 0 0\">\n                  <inertial pos=\"-0.00502802 1.73866e-06 0.0386233\" quat=\"0.644154 0.196994 0.180566 0.716697\" mass=\"0.383\" diaginertia=\"0.000217429 0.000212237 0.000157335\"/>\n                  <joint name=\"R_joint5\" range=\"-2.1944 2.1944\" armature=\"0.0018\" damping=\"0.8\" frictionloss=\"0.05\"/>\n                  <geom name=\"R_link5\" size=\"0.035 0.0385 0.0425\" pos=\"-0.0028 0 0.0355\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"R_link_mat\"/>\n                  <body name=\"R_link6\" pos=\"0.028008 0 0.04\" quat=\"0.707105 0 0.707108 0\">\n                    <inertial pos=\"3.76419e-06 -0.000100909 0.0253309\" mass=\"0.3663\" diaginertia=\"0.00015554 0.00015554 0.00013966\"/>\n                    <joint name=\"R_joint6\" range=\"-7.95398 4.81238\" armature=\"0.0018\" damping=\"0.8\" frictionloss=\"0.05\"/>\n                    <geom name=\"R_link6\" size=\"0.0385 0.0318 0.029\" pos=\"0 0 0.0242\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"R_link_mat\"/>\n                    <body name=\"R_end_link\" pos=\"0 0 0.15539\" quat=\"3.27579e-05 0.707108 -3.27581e-05 0.707105\">\n                      <inertial pos=\"-0.0737654 -9.5081e-06 7.04328e-06\" quat=\"0.504636 0.498456 -0.49563 0.501234\" mass=\"0.55\" diaginertia=\"0.000453574 0.000373537 0.000158259\"/>\n                      <geom name=\"R_palm\" class=\"R_jaw\" size=\"0.01675 0.092 0.0342\" pos=\"-0.08995 0 0\" type=\"box\" material=\"R_gripper_mat\"/>\n                      <geom name=\"R_motor_housing\" size=\"0.0233 0.03 0.03\" pos=\"-0.13 0 0\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" material=\"R_gripper_mat\"/>\n                      <site name=\"R_thin_tcp\" size=\"0.003\" pos=\"0.026 0 0\" rgba=\"0.2 0.85 0.5 0.5\"/>\n                      <site name=\"R_tcp\" size=\"0.004\" pos=\"0.026 0 0\"/>\n                      <camera name=\"R_wrist\" quat=\"-0.499977 -0.500023 0.499977 0.500023\" pos=\"-0.0731 0.0005 0.066\" fovy=\"48\"/>\n                      <body name=\"R_thin_jaw_left\">\n                        <inertial pos=\"0 0.012 0\" mass=\"0.018\" diaginertia=\"1e-05 1e-05 1e-05\"/>\n                        <joint name=\"R_thin_jaw_left\" type=\"slide\" range=\"0 0.042\" armature=\"0.02\" damping=\"1.5\" frictionloss=\"0.05\" axis=\"0 1 0\"/>\n                        <geom name=\"R_thin_left_mount\" size=\"0.018 0.012 0.013\" pos=\"-0.032 0.018 0\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" rgba=\"0.2 0.22 0.26 1\" material=\"R_link_mat\"/>\n                        <geom name=\"R_thin_left_blade\" size=\"0.016 0.0035 0.009\" pos=\"-0.002 0.006 0\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1.6 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" rgba=\"0.16 0.68 0.44 1\" material=\"R_link_mat\"/>\n                        <geom name=\"R_thin_left_tip\" size=\"0.01 0.0025 0.008\" pos=\"0.02 0.004 0\" type=\"box\" contype=\"2\" condim=\"4\" priority=\"2\" friction=\"2 0.02 0.002\" solref=\"0.008\" solimp=\"0.9 0.95 0.002\" rgba=\"0.18 0.78 0.48 1\" material=\"R_link_mat\"/>\n                      </body>\n                      <body name=\"R_thin_jaw_right\">\n                        <inertial pos=\"0 -0.012 0\" mass=\"0.018\" diaginertia=\"1e-05 1e-05 1e-05\"/>\n                        <joint name=\"R_thin_jaw_right\" type=\"slide\" range=\"0 0.042\" armature=\"0.02\" damping=\"1.5\" frictionloss=\"0.05\" axis=\"0 -1 0\"/>\n                        <geom name=\"R_thin_right_mount\" size=\"0.018 0.012 0.013\" pos=\"-0.032 -0.018 0\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" rgba=\"0.2 0.22 0.26 1\" material=\"R_link_mat\"/>\n                        <geom name=\"R_thin_right_blade\" size=\"0.016 0.0035 0.009\" pos=\"-0.002 -0.006 0\" type=\"box\" contype=\"2\" condim=\"4\" friction=\"1.6 0.02 0.002\" solref=\"0.004\" solimp=\"0.95 0.99\" rgba=\"0.16 0.68 0.44 1\" material=\"R_link_mat\"/>\n                        <geom name=\"R_thin_right_tip\" size=\"0.01 0.0025 0.008\" pos=\"0.02 -0.004 0\" type=\"box\" contype=\"2\" condim=\"4\" priority=\"2\" friction=\"2 0.02 0.002\" solref=\"0.008\" solimp=\"0.9 0.95 0.002\" rgba=\"0.18 0.78 0.48 1\" material=\"R_link_mat\"/>\n                      </body>\n                    </body>\n                  </body>\n                </body>\n              </body>\n            </body>\n          </body>\n        </body>\n      </body>\n    </frame>\n  </worldbody>\n\n  <equality>\n    <joint name=\"L_thin_jaw_coupling\" joint1=\"L_thin_jaw_right\" joint2=\"L_thin_jaw_left\" solref=\"0.002\" solimp=\"0.99 0.995\"/>\n    <joint name=\"R_thin_jaw_coupling\" joint1=\"R_thin_jaw_right\" joint2=\"R_thin_jaw_left\" solref=\"0.002\" solimp=\"0.99 0.995\"/>\n  </equality>\n\n  <actuator>\n    <general name=\"L_m1\" joint=\"L_joint1\" forcerange=\"-27 27\" input=\"vel\" biastype=\"affine\" gainprm=\"5\" biasprm=\"0 0 -5\"/>\n    <general name=\"L_m2\" joint=\"L_joint2\" forcerange=\"-27 27\" input=\"vel\" biastype=\"affine\" gainprm=\"5\" biasprm=\"0 0 -5\"/>\n    <general name=\"L_m3\" joint=\"L_joint3\" forcerange=\"-27 27\" input=\"vel\" biastype=\"affine\" gainprm=\"5\" biasprm=\"0 0 -5\"/>\n    <general name=\"L_m4\" joint=\"L_joint4\" forcerange=\"-7 7\" input=\"vel\" biastype=\"affine\" biasprm=\"0 0 -1\"/>\n    <general name=\"L_m5\" joint=\"L_joint5\" forcerange=\"-7 7\" input=\"vel\" biastype=\"affine\" biasprm=\"0 0 -1\"/>\n    <general name=\"L_m6\" joint=\"L_joint6\" forcerange=\"-7 7\" input=\"vel\" biastype=\"affine\" biasprm=\"0 0 -1\"/>\n    <general name=\"L_m7_thin\" joint=\"L_thin_jaw_left\" forcerange=\"-1.2 1.2\" gear=\"-134.118\" input=\"vel\" biastype=\"affine\" gainprm=\"0.05\" biasprm=\"0 0 -0.05\"/>\n    <general name=\"R_m1\" joint=\"R_joint1\" forcerange=\"-27 27\" input=\"vel\" biastype=\"affine\" gainprm=\"5\" biasprm=\"0 0 -5\"/>\n    <general name=\"R_m2\" joint=\"R_joint2\" forcerange=\"-27 27\" input=\"vel\" biastype=\"affine\" gainprm=\"5\" biasprm=\"0 0 -5\"/>\n    <general name=\"R_m3\" joint=\"R_joint3\" forcerange=\"-27 27\" input=\"vel\" biastype=\"affine\" gainprm=\"5\" biasprm=\"0 0 -5\"/>\n    <general name=\"R_m4\" joint=\"R_joint4\" forcerange=\"-7 7\" input=\"vel\" biastype=\"affine\" biasprm=\"0 0 -1\"/>\n    <general name=\"R_m5\" joint=\"R_joint5\" forcerange=\"-7 7\" input=\"vel\" biastype=\"affine\" biasprm=\"0 0 -1\"/>\n    <general name=\"R_m6\" joint=\"R_joint6\" forcerange=\"-7 7\" input=\"vel\" biastype=\"affine\" biasprm=\"0 0 -1\"/>\n    <general name=\"R_m7_thin\" joint=\"R_thin_jaw_left\" forcerange=\"-1.2 1.2\" gear=\"-134.118\" input=\"vel\" biastype=\"affine\" gainprm=\"0.05\" biasprm=\"0 0 -0.05\"/>\n  </actuator>\n\n  <sensor>\n    <framepos objtype=\"site\" objname=\"L_tcp\" name=\"L_tcp_pos\"/>\n    <framepos objtype=\"site\" objname=\"R_tcp\" name=\"R_tcp_pos\"/>\n  </sensor>\n</mujoco>\n",
+  "tool_packs": {
+    "default": {
+      "tool_preset": "default"
+    },
+    "screwdriver": {
+      "tool_manifest": {
+        "id": "screwdriver",
+        "name": "Spindle Electric Screwdriver",
+        "kind": "screwdriver",
+        "version": "1.0.0",
+        "description": "Rotating electric screwdriver spindle controlled via /sim/io {spindle_rpm: ...}.",
+        "attach_body": "end_link",
+        "replace_bodies": [
+          "finger_left",
+          "finger_right"
+        ],
+        "replace_geoms": [
+          "palm",
+          "motor_housing"
+        ],
+        "replace_equalities": [
+          "jaw_coupling"
+        ],
+        "replace_actuators": [
+          "m7"
+        ],
+        "driven_joint": "spindle_joint",
+        "coupled_joint": null,
+        "actuator": "m7_spindle",
+        "motor_to_joint_scale": 1.0,
+        "finger_geoms": [],
+        "io": [
+          {
+            "name": "spindle_rpm",
+            "kind": "float",
+            "direction": "output",
+            "default": 0.0
+          }
+        ],
+        "assets": [],
+        "robots": [
+          "b601dm"
+        ],
+        "tool_xml": "tool.xml",
+        "tcp_site": "driver_tcp",
+        "tcp_offset": [
+          0.05061,
+          -0.068,
+          0.0
+        ],
+        "config_digest": "v1:aefb51d8f5467427998f38b8f1ce85eb7fd0afdd1c0c5e7ca3535cd08f519359"
+      },
+      "tool_xml": "<mujoco model=\"builtin_screwdriver_tool\">\n  <worldbody>\n    <site name=\"driver_tcp\" pos=\"0.05061 -0.068 0\" size=\"0.002\"/>\n    <geom name=\"driver_housing\" type=\"cylinder\" pos=\"-0.035 -0.068 0\" quat=\"0.7071067811865476 0 0.7071067811865475 0\" size=\"0.022 0.040\"\n          rgba=\"0.20 0.24 0.28 1\"/>\n    <body name=\"driver_spindle\" pos=\"0.02861 -0.068 0\">\n      <joint name=\"spindle_joint\" type=\"hinge\" axis=\"1 0 0\" damping=\"0.1\"/>\n      <inertial pos=\"0 0 0\" mass=\"0.03\" diaginertia=\"1e-5 1e-5 1e-5\"/>\n      <geom name=\"driver_bit\" type=\"cylinder\" pos=\"0 0 0\" quat=\"0.7071067811865476 0 0.7071067811865475 0\" size=\"0.005 0.022\"\n            rgba=\"0.72 0.74 0.78 1\" friction=\"1.0 0.01 0.001\"/>\n    </body>\n  </worldbody>\n  <actuator>\n    <position name=\"m7_spindle\" joint=\"spindle_joint\" kp=\"10\" dampratio=\"1\" forcerange=\"-5 5\"/>\n  </actuator>\n</mujoco>\n",
+      "config_digest": "v1:aefb51d8f5467427998f38b8f1ce85eb7fd0afdd1c0c5e7ca3535cd08f519359"
+    },
+    "soft_finray_gripper": {
+      "tool_manifest": {
+        "id": "soft_finray_gripper",
+        "name": "Soft FinRay Parallel Gripper (Plan A)",
+        "kind": "gripper",
+        "version": "1.0.0",
+        "description": "FinRay compliant fingers (332000195) on rigid mounts (332000196) bolted to stock B601-DM 2-SLIDER-FIX (10x15mm M3). +28.8mm tip extension, 3.6mm closed gap.",
+        "attach_body": "end_link",
+        "replace_bodies": [
+          "finger_left",
+          "finger_right"
+        ],
+        "replace_geoms": [],
+        "replace_equalities": [
+          "jaw_coupling"
+        ],
+        "replace_actuators": [
+          "m7"
+        ],
+        "driven_joint": "finray_jaw_left",
+        "coupled_joint": "finray_jaw_right",
+        "actuator": "m7_finray",
+        "motor_to_joint_scale": -0.007456140350877194,
+        "finger_geoms": [
+          "finray_left_tip",
+          "finray_left_body",
+          "finray_right_tip",
+          "finray_right_body"
+        ],
+        "io": [],
+        "assets": [],
+        "robots": [
+          "b601dm"
+        ],
+        "tool_xml": "tool.xml",
+        "tcp_site": "finray_tcp",
+        "tcp_offset": [
+          0.0288,
+          0.0,
+          0.0
+        ],
+        "armd": {
+          "extra_check_points_end_m": [
+            [
+              0.032,
+              0.082,
+              0.022
+            ],
+            [
+              0.032,
+              0.082,
+              -0.022
+            ],
+            [
+              0.032,
+              -0.082,
+              0.022
+            ],
+            [
+              0.032,
+              -0.082,
+              -0.022
+            ],
+            [
+              0.032,
+              0.0,
+              0.022
+            ],
+            [
+              0.032,
+              0.0,
+              -0.022
+            ],
+            [
+              0.0,
+              0.082,
+              0.022
+            ],
+            [
+              0.0,
+              0.082,
+              -0.022
+            ],
+            [
+              0.0,
+              -0.082,
+              0.022
+            ],
+            [
+              0.0,
+              -0.082,
+              -0.022
+            ]
+          ],
+          "physical_contact_end_m": [
+            0.0288,
+            0.0,
+            0.0
+          ],
+          "contact_opening_m": 0.0036,
+          "dynamics": {
+            "mass_delta_kg": 0.035,
+            "com_moment_delta_nm": 0.018
+          },
+          "gripper_policy": {
+            "jaw_opening_nominal": [
+              [
+                -5.7,
+                0.0886
+              ],
+              [
+                0.0,
+                0.0036
+              ]
+            ],
+            "holding_gap_rad": 0.3,
+            "holding_torque_nm": 0.0667,
+            "contact_torque_nm": 0.6,
+            "squeeze_rad": 0.15,
+            "max_close_torque_nm": 1.0
+          },
+          "grasp": {
+            "max_grasp_width_m": 0.075,
+            "grasp_height_m": 0.015,
+            "edge_to_low_m": null
+          }
+        },
+        "config_digest": "v1:377d453f74a2016a65bd15dfd2a471fc3c6afe9d3cf9c8f0c494fea024d14360"
+      },
+      "tool_xml": "<mujoco model=\"soft_finray_gripper_tool\">\n  <worldbody>\n    <site name=\"finray_tcp\" pos=\"0.0288 0 0\" size=\"0.004\" rgba=\"0.2 0.85 0.5 1\"/>\n\n    <body name=\"finray_jaw_left\" pos=\"0 0 0\">\n      <joint name=\"finray_jaw_left\" type=\"slide\" axis=\"0 1 0\" range=\"0.0 0.0425\" damping=\"2\" armature=\"16.2\" frictionloss=\"0.2\"/>\n      <inertial pos=\"-0.015 0.020 0\" mass=\"0.0175\" diaginertia=\"1e-5 1e-5 1e-5\"/>\n      <geom name=\"finray_left_mount\" type=\"box\" pos=\"-0.045 0.022 0\" size=\"0.025 0.016 0.017\"\n            rgba=\"0.24 0.26 0.30 1\"/>\n      <geom name=\"finray_left_body\" type=\"box\" pos=\"0.000 0.0108 0\" size=\"0.020 0.009 0.012\"\n            rgba=\"0.14 0.62 0.45 1\" friction=\"1.6 0.02 0.002\" condim=\"4\"/>\n      <geom name=\"finray_left_tip\" type=\"box\" pos=\"0.020 0.0068 0\" size=\"0.0088 0.005 0.010\"\n            rgba=\"0.14 0.62 0.45 1\" priority=\"2\" friction=\"1.8 0.02 0.002\" condim=\"4\"/>\n    </body>\n\n    <body name=\"finray_jaw_right\" pos=\"0 0 0\">\n      <joint name=\"finray_jaw_right\" type=\"slide\" axis=\"0 -1 0\" range=\"0.0 0.0425\" damping=\"2\" armature=\"16.2\" frictionloss=\"0.2\"/>\n      <inertial pos=\"-0.015 -0.020 0\" mass=\"0.0175\" diaginertia=\"1e-5 1e-5 1e-5\"/>\n      <geom name=\"finray_right_mount\" type=\"box\" pos=\"-0.045 -0.022 0\" size=\"0.025 0.016 0.017\"\n            rgba=\"0.24 0.26 0.30 1\"/>\n      <geom name=\"finray_right_body\" type=\"box\" pos=\"0.000 -0.0108 0\" size=\"0.020 0.009 0.012\"\n            rgba=\"0.14 0.62 0.45 1\" friction=\"1.6 0.02 0.002\" condim=\"4\"/>\n      <geom name=\"finray_right_tip\" type=\"box\" pos=\"0.020 -0.0068 0\" size=\"0.0088 0.005 0.010\"\n            rgba=\"0.14 0.62 0.45 1\" priority=\"2\" friction=\"1.8 0.02 0.002\" condim=\"4\"/>\n    </body>\n  </worldbody>\n\n  <equality>\n    <joint name=\"finray_jaw_coupling\" joint1=\"finray_jaw_right\" joint2=\"finray_jaw_left\"\n           polycoef=\"0 1 0 0 0\" solimp=\"0.99 0.995 0.001\" solref=\"0.002 1\"/>\n  </equality>\n\n  <actuator>\n    <position name=\"m7_finray\" joint=\"finray_jaw_left\" kp=\"100\" dampratio=\"1\" forcerange=\"-20 20\"/>\n  </actuator>\n</mujoco>\n",
+      "config_digest": "v1:377d453f74a2016a65bd15dfd2a471fc3c6afe9d3cf9c8f0c494fea024d14360"
+    },
+    "suction": {
+      "tool_manifest": {
+        "id": "suction",
+        "name": "Vacuum Suction End-Effector",
+        "kind": "suction",
+        "version": "1.0.0",
+        "description": "Flat vacuum cup with runtime mjEQ_WELD suction controlled via /sim/io {vacuum: true|false}.",
+        "attach_body": "end_link",
+        "replace_bodies": [
+          "finger_left",
+          "finger_right"
+        ],
+        "replace_geoms": [
+          "palm",
+          "motor_housing"
+        ],
+        "replace_equalities": [
+          "jaw_coupling"
+        ],
+        "replace_actuators": [
+          "m7"
+        ],
+        "driven_joint": "suction_valve",
+        "coupled_joint": null,
+        "actuator": "m7_suction",
+        "motor_to_joint_scale": -0.007456140350877194,
+        "finger_geoms": [],
+        "io": [
+          {
+            "name": "vacuum",
+            "kind": "bool",
+            "direction": "output",
+            "default": false
+          },
+          {
+            "name": "vacuum_engaged",
+            "kind": "bool",
+            "direction": "input",
+            "default": false
+          }
+        ],
+        "assets": [],
+        "robots": [
+          "b601dm"
+        ],
+        "tool_xml": "tool.xml",
+        "tcp_site": "tcp",
+        "tcp_offset": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "suction_range_m": 0.03,
+        "config_digest": "v1:dccc56b1decbec1ac6b9615c1fad7f0c88420478e8de158aefa80a0074c1cb8b"
+      },
+      "tool_xml": "<mujoco model=\"builtin_suction_tool\">\n  <worldbody>\n    <geom name=\"suction_flange_adapter\" type=\"cylinder\" pos=\"-0.127 0 0\" quat=\"0.7071067811865476 0 0.7071067811865475 0\" size=\"0.024 0.029\"\n          rgba=\"0.18 0.20 0.24 1\"/>\n    <geom name=\"suction_manifold\" type=\"box\" pos=\"-0.080 0 0\" size=\"0.018 0.032 0.032\"\n          rgba=\"0.22 0.25 0.30 1\"/>\n    <geom name=\"suction_stem\" type=\"cylinder\" pos=\"-0.040 0 0\" quat=\"0.7071067811865476 0 0.7071067811865475 0\" size=\"0.012 0.025\"\n          rgba=\"0.58 0.62 0.68 1\"/>\n    <geom name=\"suction_cup_bellows\" type=\"cylinder\" pos=\"-0.008 0 0\" quat=\"0.7071067811865476 0 0.7071067811865475 0\" size=\"0.016 0.008\"\n          rgba=\"0.14 0.45 0.72 1\" friction=\"1.4 0.01 0.001\"/>\n    <body name=\"suction_valve_body\" pos=\"-0.080 0 0\">\n      <joint name=\"suction_valve\" type=\"slide\" axis=\"0 1 0\" range=\"-0.06 0.06\" damping=\"2\"/>\n      <inertial pos=\"0 0 0\" mass=\"0.01\" diaginertia=\"1e-6 1e-6 1e-6\"/>\n      <geom name=\"suction_valve_dummy\" type=\"sphere\" size=\"0.004\" rgba=\"0.2 0.8 0.9 1\"\n            contype=\"0\" conaffinity=\"0\"/>\n    </body>\n  </worldbody>\n  <actuator>\n    <position name=\"m7_suction\" joint=\"suction_valve\" kp=\"20\" dampratio=\"1\" forcerange=\"-5 5\"/>\n  </actuator>\n</mujoco>\n",
+      "config_digest": "v1:dccc56b1decbec1ac6b9615c1fad7f0c88420478e8de158aefa80a0074c1cb8b"
+    },
+    "thin_compliant_gripper": {
+      "tool_manifest": {
+        "id": "thin_compliant_gripper",
+        "name": "Thin-Blade Compliant Parallel Gripper",
+        "kind": "gripper",
+        "version": "1.0.0",
+        "description": "Slender 3 mm TPU-tipped parallel gripper for B601-DM modular assembly: high-friction compliant pads clear fixture guide rails without occluding the wrist camera.",
+        "attach_body": "end_link",
+        "replace_bodies": [
+          "finger_left",
+          "finger_right"
+        ],
+        "replace_geoms": [],
+        "replace_equalities": [
+          "jaw_coupling"
+        ],
+        "replace_actuators": [
+          "m7"
+        ],
+        "driven_joint": "thin_jaw_left",
+        "coupled_joint": "thin_jaw_right",
+        "actuator": "m7_thin",
+        "motor_to_joint_scale": -0.007456140350877194,
+        "finger_geoms": [
+          "thin_left_tip",
+          "thin_left_blade",
+          "thin_right_tip",
+          "thin_right_blade"
+        ],
+        "io": [],
+        "assets": [],
+        "robots": [
+          "b601dm"
+        ],
+        "tool_xml": "tool.xml",
+        "tcp_site": "thin_tcp",
+        "tcp_offset": [
+          0.026,
+          0.0,
+          0.0
+        ],
+        "config_digest": "v1:59cd37b46eb5d36bf00ae3700033d000b7bf0cce73c6f59cebab5f42e1a093f4"
+      },
+      "tool_xml": "<mujoco model=\"thin_compliant_gripper_tool\">\n  <worldbody>\n    <site name=\"thin_tcp\" pos=\"0.026 0 0\" size=\"0.003\" rgba=\"0.2 0.85 0.5 0.5\"/>\n\n    <body name=\"thin_jaw_left\" pos=\"0 0 0\">\n      <joint name=\"thin_jaw_left\" type=\"slide\" axis=\"0 1 0\" range=\"0.0 0.042\" damping=\"1.5\" armature=\"0.02\" frictionloss=\"0.05\"/>\n      <inertial pos=\"0.0 0.012 0\" mass=\"0.018\" diaginertia=\"1e-5 1e-5 1e-5\"/>\n      <geom name=\"thin_left_mount\" type=\"box\" pos=\"-0.032 0.018 0\" size=\"0.018 0.012 0.013\"\n            rgba=\"0.20 0.22 0.26 1\"/>\n      <geom name=\"thin_left_blade\" type=\"box\" pos=\"-0.002 0.006 0\" size=\"0.016 0.0035 0.009\"\n            rgba=\"0.16 0.68 0.44 1\" friction=\"1.6 0.02 0.002\" condim=\"4\"/>\n      <geom name=\"thin_left_tip\" type=\"box\" pos=\"0.020 0.004 0\" size=\"0.010 0.0025 0.008\"\n            rgba=\"0.18 0.78 0.48 1\" priority=\"2\" friction=\"2.0 0.02 0.002\" condim=\"4\" solimp=\"0.9 0.95 0.002\" solref=\"0.008 1\"/>\n    </body>\n\n    <body name=\"thin_jaw_right\" pos=\"0 0 0\">\n      <joint name=\"thin_jaw_right\" type=\"slide\" axis=\"0 -1 0\" range=\"0.0 0.042\" damping=\"1.5\" armature=\"0.02\" frictionloss=\"0.05\"/>\n      <inertial pos=\"0.0 -0.012 0\" mass=\"0.018\" diaginertia=\"1e-5 1e-5 1e-5\"/>\n      <geom name=\"thin_right_mount\" type=\"box\" pos=\"-0.032 -0.018 0\" size=\"0.018 0.012 0.013\"\n            rgba=\"0.20 0.22 0.26 1\"/>\n      <geom name=\"thin_right_blade\" type=\"box\" pos=\"-0.002 -0.006 0\" size=\"0.016 0.0035 0.009\"\n            rgba=\"0.16 0.68 0.44 1\" friction=\"1.6 0.02 0.002\" condim=\"4\"/>\n      <geom name=\"thin_right_tip\" type=\"box\" pos=\"0.020 -0.004 0\" size=\"0.010 0.0025 0.008\"\n            rgba=\"0.18 0.78 0.48 1\" priority=\"2\" friction=\"2.0 0.02 0.002\" condim=\"4\" solimp=\"0.9 0.95 0.002\" solref=\"0.008 1\"/>\n    </body>\n  </worldbody>\n\n  <equality>\n    <joint name=\"thin_jaw_coupling\" joint1=\"thin_jaw_right\" joint2=\"thin_jaw_left\"\n           polycoef=\"0 1 0 0 0\" solimp=\"0.99 0.995 0.001\" solref=\"0.002 1\"/>\n  </equality>\n\n  <actuator>\n    <velocity name=\"m7_thin\" joint=\"thin_jaw_left\" gear=\"-134.1176\" kv=\"0.05\" forcerange=\"-1.2 1.2\"/>\n  </actuator>\n</mujoco>\n",
+      "config_digest": "v1:59cd37b46eb5d36bf00ae3700033d000b7bf0cce73c6f59cebab5f42e1a093f4"
+    },
+    "wide_cup_gripper": {
+      "tool_manifest": {
+        "id": "wide_cup_gripper",
+        "name": "Wide Silicone Cup Gripper",
+        "kind": "gripper",
+        "version": "1.0.0",
+        "description": "Tall high-friction silicone parallel jaws tuned for 48 mm paper coffee cups.",
+        "attach_body": "end_link",
+        "replace_bodies": [
+          "finger_left",
+          "finger_right"
+        ],
+        "replace_geoms": [
+          "palm",
+          "motor_housing"
+        ],
+        "replace_equalities": [
+          "jaw_coupling"
+        ],
+        "replace_actuators": [
+          "m7"
+        ],
+        "driven_joint": "cup_jaw_left",
+        "coupled_joint": "cup_jaw_right",
+        "actuator": "m7_cup",
+        "motor_to_joint_scale": -0.007456140350877194,
+        "finger_geoms": [
+          "cup_pad_left",
+          "cup_chord_lf",
+          "cup_chord_lr",
+          "cup_nose_left",
+          "cup_pad_right",
+          "cup_chord_rf",
+          "cup_chord_rr",
+          "cup_nose_right"
+        ],
+        "io": [],
+        "assets": [],
+        "robots": [
+          "b601dm"
+        ],
+        "tool_xml": "tool.xml",
+        "tcp_site": "cup_tcp",
+        "tcp_offset": [
+          0.022,
+          0.0,
+          0.0
+        ],
+        "config_digest": "v1:9577459e12b75789d546f3f28b832a2b40712e2eb96fa220c6ed50f8e91df240"
+      },
+      "tool_xml": "<mujoco model=\"wide_cup_gripper_tool\">\n  <worldbody>\n    <site name=\"cup_tcp\" pos=\"0.022 0 0\" size=\"0.002\"/>\n    <geom name=\"cup_palm\" type=\"box\" pos=\"-0.090 0 0\" size=\"0.016 0.098 0.032\"\n          rgba=\"0.22 0.24 0.28 1\"/>\n    <geom name=\"cup_motor_housing\" type=\"box\" pos=\"-0.130 0 0\" size=\"0.023 0.030 0.030\"\n          rgba=\"0.16 0.18 0.22 1\"/>\n\n    <body name=\"cup_jaw_left\" pos=\"0 0 0\">\n      <joint name=\"cup_jaw_left\" type=\"slide\" axis=\"0 1 0\" range=\"0.0 0.0425\" damping=\"5\"/>\n      <inertial pos=\"-0.035 0.015 0\" mass=\"0.035\" diaginertia=\"1e-5 1e-5 1e-5\"/>\n      <geom name=\"cup_carriage_left\" type=\"box\" pos=\"-0.058 0.01825 0\" size=\"0.007 0.013 0.016\"\n            rgba=\"0.30 0.32 0.36 1\"/>\n      <geom name=\"cup_pad_left\" type=\"box\" pos=\"0.022 0.0245 0\" size=\"0.010 0.0025 0.008\"\n            rgba=\"0.16 0.45 0.58 1\" priority=\"2\" friction=\"2.6 0.05 0.005\" condim=\"4\" contype=\"3\" conaffinity=\"3\"/>\n      <geom name=\"cup_chord_lf\" type=\"box\" pos=\"0.040 0.017 0\" quat=\"0.9238795325112867 0 0 -0.3826834323650898\" size=\"0.010 0.0025 0.008\"\n            rgba=\"0.16 0.45 0.58 1\" priority=\"2\" friction=\"2.6 0.05 0.005\" condim=\"4\" contype=\"3\" conaffinity=\"3\"/>\n      <geom name=\"cup_chord_lr\" type=\"box\" pos=\"0.004 0.017 0\" quat=\"0.9238795325112867 0 0 0.3826834323650898\" size=\"0.010 0.0025 0.008\"\n            rgba=\"0.16 0.45 0.58 1\" priority=\"2\" friction=\"2.6 0.05 0.005\" condim=\"4\" contype=\"3\" conaffinity=\"3\"/>\n      <geom name=\"cup_nose_left\" type=\"box\" pos=\"0.0485 0.0025 0\" size=\"0.003 0.0025 0.0075\"\n            rgba=\"0.30 0.32 0.36 1\" contype=\"3\" conaffinity=\"3\"/>\n    </body>\n\n    <body name=\"cup_jaw_right\" pos=\"0 0 0\">\n      <joint name=\"cup_jaw_right\" type=\"slide\" axis=\"0 -1 0\" range=\"0.0 0.0425\" damping=\"5\"/>\n      <inertial pos=\"-0.035 -0.015 0\" mass=\"0.035\" diaginertia=\"1e-5 1e-5 1e-5\"/>\n      <geom name=\"cup_carriage_right\" type=\"box\" pos=\"-0.058 -0.01825 0\" size=\"0.007 0.013 0.016\"\n            rgba=\"0.30 0.32 0.36 1\"/>\n      <geom name=\"cup_pad_right\" type=\"box\" pos=\"0.022 -0.0245 0\" size=\"0.010 0.0025 0.008\"\n            rgba=\"0.16 0.45 0.58 1\" priority=\"2\" friction=\"2.6 0.05 0.005\" condim=\"4\" contype=\"3\" conaffinity=\"3\"/>\n      <geom name=\"cup_chord_rf\" type=\"box\" pos=\"0.040 -0.017 0\" quat=\"0.9238795325112867 0 0 0.3826834323650898\" size=\"0.010 0.0025 0.008\"\n            rgba=\"0.16 0.45 0.58 1\" priority=\"2\" friction=\"2.6 0.05 0.005\" condim=\"4\" contype=\"3\" conaffinity=\"3\"/>\n      <geom name=\"cup_chord_rr\" type=\"box\" pos=\"0.004 -0.017 0\" quat=\"0.9238795325112867 0 0 -0.3826834323650898\" size=\"0.010 0.0025 0.008\"\n            rgba=\"0.16 0.45 0.58 1\" priority=\"2\" friction=\"2.6 0.05 0.005\" condim=\"4\" contype=\"3\" conaffinity=\"3\"/>\n      <geom name=\"cup_nose_right\" type=\"box\" pos=\"0.0485 -0.0025 0\" size=\"0.003 0.0025 0.0075\"\n            rgba=\"0.30 0.32 0.36 1\" contype=\"3\" conaffinity=\"3\"/>\n    </body>\n  </worldbody>\n\n  <equality>\n    <joint name=\"cup_jaw_coupling\" joint1=\"cup_jaw_left\" joint2=\"cup_jaw_right\"\n           polycoef=\"0 1 0 0 0\" solimp=\"0.99 0.999 0.0001\" solref=\"0.002 1\"/>\n  </equality>\n\n  <actuator>\n    <position name=\"m7_cup\" joint=\"cup_jaw_left\" kp=\"100\" dampratio=\"1\" forcerange=\"-20 20\"/>\n  </actuator>\n</mujoco>\n",
+      "config_digest": "v1:9577459e12b75789d546f3f28b832a2b40712e2eb96fa220c6ed50f8e91df240"
+    }
+  },
+  "scene_manifest": {
+    "name": "dual_cable_routing",
+    "title": "Dual-Arm Flexible 3-Pin Servo Cable Routing",
+    "version": "1.0.0",
+    "license": "MIT",
+    "robot": "b601dm",
+    "dual_arm": true,
+    "recommended_tool": "thin_compliant_gripper",
+    "cameras": [
+      {
+        "name": "L_wrist",
+        "fovy": 48.0,
+        "width": 224,
+        "height": 224
+      },
+      {
+        "name": "R_wrist",
+        "fovy": 48.0,
+        "width": 224,
+        "height": 224
+      }
+    ],
+    "stages": [
+      "clip1_seated",
+      "tip_grasped",
+      "clip2_routed"
+    ],
+    "objects": [
+      {
+        "name": "cable_collar_mid",
+        "body": "cable_seg_4"
+      },
+      {
+        "name": "cable_plug_tip",
+        "body": "cable_seg_11"
+      }
+    ],
+    "keepouts": []
+  },
+  "tool_manifest": {
+    "id": "thin_compliant_gripper",
+    "name": "Thin-Blade Compliant Parallel Gripper",
+    "kind": "gripper",
+    "version": "1.0.0",
+    "description": "Slender 3 mm TPU-tipped parallel gripper for B601-DM modular assembly: high-friction compliant pads clear fixture guide rails without occluding the wrist camera.",
+    "attach_body": "end_link",
+    "replace_bodies": [
+      "finger_left",
+      "finger_right"
+    ],
+    "replace_geoms": [],
+    "replace_equalities": [
+      "jaw_coupling"
+    ],
+    "replace_actuators": [
+      "m7"
+    ],
+    "driven_joint": "thin_jaw_left",
+    "coupled_joint": "thin_jaw_right",
+    "actuator": "m7_thin",
+    "motor_to_joint_scale": -0.007456140350877194,
+    "finger_geoms": [
+      "thin_left_tip",
+      "thin_left_blade",
+      "thin_right_tip",
+      "thin_right_blade"
+    ],
+    "io": [],
+    "assets": [],
+    "robots": [
+      "b601dm"
+    ],
+    "tool_xml": "tool.xml",
+    "tcp_site": "thin_tcp",
+    "tcp_offset": [
+      0.026,
+      0.0,
+      0.0
+    ],
+    "config_digest": "v1:59cd37b46eb5d36bf00ae3700033d000b7bf0cce73c6f59cebab5f42e1a093f4"
+  },
+  "policy_manifest": {
+    "format": "rebot-onnx-policy/v1",
+    "name": "dual_cable_routing_act_lite",
+    "robot": "b601dm",
+    "dual_arm": true,
+    "fps": 20,
+    "action_dim": 14,
+    "action_space": "joint_positions",
+    "unit_mode": "rad",
+    "model_file": "model.onnx",
+    "model_onnx_rel": "./model.onnx",
+    "joint_names": [
+      "L_joint1",
+      "L_joint2",
+      "L_joint3",
+      "L_joint4",
+      "L_joint5",
+      "L_joint6",
+      "L_gripper",
+      "R_joint1",
+      "R_joint2",
+      "R_joint3",
+      "R_joint4",
+      "R_joint5",
+      "R_joint6",
+      "R_gripper"
+    ],
+    "inputs": {
+      "state": {
+        "name": "observation.state",
+        "shape": [
+          1,
+          14
+        ],
+        "dtype": "float32",
+        "joint_names": [
+          "L_joint1",
+          "L_joint2",
+          "L_joint3",
+          "L_joint4",
+          "L_joint5",
+          "L_joint6",
+          "L_gripper",
+          "R_joint1",
+          "R_joint2",
+          "R_joint3",
+          "R_joint4",
+          "R_joint5",
+          "R_joint6",
+          "R_gripper"
+        ]
+      },
+      "image_left": {
+        "name": "observation.images.wrist_left",
+        "shape": [
+          1,
+          3,
+          224,
+          224
+        ],
+        "dtype": "float32",
+        "layout": "NCHW",
+        "scale": 0.00392156862745098,
+        "mean": [
+          0.485,
+          0.456,
+          0.406
+        ],
+        "std": [
+          0.229,
+          0.224,
+          0.225
+        ]
+      },
+      "image_right": {
+        "name": "observation.images.wrist_right",
+        "shape": [
+          1,
+          3,
+          224,
+          224
+        ],
+        "dtype": "float32",
+        "layout": "NCHW",
+        "scale": 0.00392156862745098,
+        "mean": [
+          0.485,
+          0.456,
+          0.406
+        ],
+        "std": [
+          0.229,
+          0.224,
+          0.225
+        ]
+      }
+    },
+    "outputs": {
+      "action": {
+        "name": "action_chunk",
+        "shape": [
+          1,
+          336
+        ],
+        "dtype": "float32"
+      }
+    },
+    "chunking": {
+      "chunk_size": 24,
+      "replan_every": 2,
+      "temporal_ensemble_k": 0.01
+    },
+    "normalization": {
+      "state_mean": [
+        -0.5109920501708984,
+        -1.749688744544983,
+        -1.267669677734375,
+        1.143951416015625,
+        -0.02232285402715206,
+        -0.0016567722195759416,
+        -1.3417094945907593,
+        0.3651936948299408,
+        -1.7057069540023804,
+        -1.4880180358886719,
+        1.3563668727874756,
+        -0.003211486851796508,
+        -0.0013456138549372554,
+        -1.9321004152297974
+      ],
+      "state_std": [
+        0.0319601446390152,
+        0.04964986816048622,
+        0.16652357578277588,
+        0.16263197362422943,
+        0.015525490045547485,
+        0.004028430674225092,
+        0.7853450775146484,
+        0.07372097671031952,
+        0.1391448825597763,
+        0.4303530156612396,
+        0.32806146144866943,
+        0.011180445551872253,
+        0.002006656490266323,
+        0.9003443717956543
+      ],
+      "action_mean": [
+        -0.5193575620651245,
+        -1.7681026458740234,
+        -1.2589412927627563,
+        1.0614700317382812,
+        -1.47802720675827e-05,
+        0.00036939571145921946,
+        -0.8515637516975403,
+        0.3634073734283447,
+        -1.7058749198913574,
+        -1.4776158332824707,
+        1.3409022092819214,
+        -0.0001228251203428954,
+        -0.0010552622843533754,
+        -1.7608914375305176
+      ],
+      "action_std": [
+        0.029846003279089928,
+        0.05719064921140671,
+        0.15420684218406677,
+        0.16838370263576508,
+        9.999999747378752e-05,
+        0.0014660682063549757,
+        1.1075156927108765,
+        0.0747252106666565,
+        0.1393069624900818,
+        0.42930129170417786,
+        0.3321465253829956,
+        0.00013441700139082968,
+        0.0014148156624287367,
+        1.1430166959762573
+      ]
+    },
+    "edge_deployment": {
+      "master_recamera": "reCamera A (SG2002): shared vision_encoder.cvimodel (128-d INT8) + model.rmlp (270->336)",
+      "slave_recamera": "reCamera B (SG2002): shared vision_encoder.cvimodel (128-d INT8) -> 156B LAN packet"
+    },
+    "note": "Placeholder v1 weights for Playground integration; will be hot-swapped with v2 wide-FOV 240-demo weights when training finishes."
+  },
+  "model_onnx_rel": "./model.onnx"
+}

@@ -165,7 +165,7 @@ export class Viewport3D {
 
   private baseUrl = '';
   private ctx: ViewportContext = { robot: 'b601dm', sceneId: '', toolId: 'default' };
-  private sceneRobot: RobotId = 'b601dm';
+  private sceneRobot: RobotId | 'unknown' = 'b601dm';
   private robotVisual: B601RobotVisual | null = null;
   private robotLoading = false;
   private robotLoadFailed = false;
@@ -627,9 +627,15 @@ export class Viewport3D {
     this.clearGeoms();
     this.clearActualTrail();
     // Robot from the geoms when conclusive, else from the context
-    if (metas.some((m) => m.bodyName === 'link6' || m.bodyName === 'end_link')) this.sceneRobot = 'b601dm';
-    else if (metas.some((m) => /shoulder|so101|gripper/.test(m.bodyName || '') && m.type === 7)) this.sceneRobot = 'so-arm101';
-    else this.sceneRobot = this.ctx.robot;
+    if (metas.some((m) => m.bodyName === 'L_end_link') && metas.some((m) => m.bodyName === 'R_end_link')) {
+      this.sceneRobot = 'unknown';
+    } else if (metas.some((m) => m.bodyName === 'link6' || m.bodyName === 'end_link')) {
+      this.sceneRobot = 'b601dm';
+    } else if (metas.some((m) => /shoulder|so101|gripper/.test(m.bodyName || '') && m.type === 7)) {
+      this.sceneRobot = 'so-arm101';
+    } else {
+      this.sceneRobot = this.ctx.robot;
+    }
 
     const hiddenByScene = this.sceneVisuals.rebuild(this.ctx.sceneId, metas);
     for (const meta of metas) {
@@ -1126,11 +1132,10 @@ export class Viewport3D {
     return flipped;
   }
 
-  /**
-   * Renders the B601-DM wrist reCamera (`fovy=24.65°`, attached to `end_link`) synchronously at `size×size`
-   * (default 224×224) using MuJoCo flat-shaded geoms, returning a top-row-first RGBA buffer for ONNX ACT inference.
-   */
-  public captureWristCamFrame(size = 224): Uint8Array {
+  private ensureWristRenderTarget(size: number): {
+    target: THREE.WebGLRenderTarget;
+    pixels: Uint8Array;
+  } {
     if (!this.wristRenderTarget || this.wristRenderTarget.width !== size) {
       this.wristRenderTarget?.dispose();
       this.wristRenderTarget = new THREE.WebGLRenderTarget(size, size, {
@@ -1140,25 +1145,28 @@ export class Viewport3D {
       this.wristRenderTarget.texture.colorSpace = THREE.SRGBColorSpace;
       this.wristPixels = new Uint8Array(size * size * 4);
     }
+    return { target: this.wristRenderTarget, pixels: this.wristPixels! };
+  }
 
-    // Position wristCamera from end_link using the exact MuJoCo `wrist` camera extrinsics:
+  private positionWristCameraFromObject(
+    obj: THREE.Object3D | null,
+    bodyLocalOffsetX = 0
+  ): void {
+    if (!obj) return;
+    // Exact MuJoCo wrist camera extrinsics relative to end_link:
     // pos=[-0.0731, 0.0005, 0.066], quat(w,x,y,z)=[-0.49997684, -0.50002316, 0.49997684, 0.50002316]
     const localMat = new THREE.Matrix4().compose(
-      new THREE.Vector3(-0.0731, 0.0005, 0.066),
+      new THREE.Vector3(-0.0731 + bodyLocalOffsetX, 0.0005, 0.066),
       new THREE.Quaternion(-0.50002316, 0.49997684, 0.50002316, -0.49997684),
       new THREE.Vector3(1, 1, 1)
     );
-    const endLinkObj =
-      this.robotVisual?.getLink('end_link') ??
-      this.raw.find((g) => g.meta.name.includes('end_link'))?.mesh ??
-      null;
-    if (endLinkObj) {
-      endLinkObj.updateWorldMatrix(true, false);
-      const camWorld = new THREE.Matrix4().multiplyMatrices(endLinkObj.matrixWorld, localMat);
-      camWorld.decompose(this.wristCamera.position, this.wristCamera.quaternion, this.wristCamera.scale);
-      this.wristCamera.updateMatrixWorld(true);
-    }
+    obj.updateWorldMatrix(true, false);
+    const camWorld = new THREE.Matrix4().multiplyMatrices(obj.matrixWorld, localMat);
+    camWorld.decompose(this.wristCamera.position, this.wristCamera.quaternion, this.wristCamera.scale);
+    this.wristCamera.updateMatrixWorld(true);
+  }
 
+  private withRawPcamState(fn: () => void): void {
     const r = this.renderer;
     const prevShadows = r.shadowMap.enabled;
     const prevToneMapping = r.toneMapping;
@@ -1179,46 +1187,63 @@ export class Viewport3D {
     if (this.robotVisual) overlays.push(this.robotVisual.object);
     const prevVisible = overlays.map((o) => o.visible);
     const rawVisible = this.raw.map((g) => g.mesh.visible);
-
-    r.toneMapping = THREE.NoToneMapping;
-    r.shadowMap.enabled = false;
-    this.scene.background = null;
-    this.scene.fog = null;
-    this.scene.environment = null;
-    overlays.forEach((o) => (o.visible = false));
-    for (const g of this.raw) {
-      g.mesh.visible = true;
-      g.mesh.material = g.pcamMat;
-    }
-    this.mainLights.forEach(({ light }) => (light.intensity = 0));
-    this.pcamAmbient.intensity = 1.2;
-    this.pcamSun.intensity = 1.4;
-
     const prevClear = r.getClearColor(new THREE.Color());
     const prevAlpha = r.getClearAlpha();
-    r.setClearColor(0x000000, 1);
-    r.setRenderTarget(this.wristRenderTarget);
-    r.clear();
-    r.render(this.scene, this.wristCamera);
-    r.setRenderTarget(null);
-    r.setClearColor(prevClear, prevAlpha);
 
-    const pixels = this.wristPixels!;
-    r.readRenderTargetPixels(this.wristRenderTarget, 0, 0, size, size, pixels);
+    try {
+      r.toneMapping = THREE.NoToneMapping;
+      r.shadowMap.enabled = false;
+      this.scene.background = null;
+      this.scene.fog = null;
+      this.scene.environment = null;
+      overlays.forEach((o) => (o.visible = false));
+      for (const g of this.raw) {
+        g.mesh.visible = true;
+        g.mesh.material = g.pcamMat;
+      }
+      this.mainLights.forEach(({ light }) => (light.intensity = 0));
+      this.pcamAmbient.intensity = 1.2;
+      this.pcamSun.intensity = 1.4;
+      r.setClearColor(0x000000, 1);
+      fn();
+    } finally {
+      r.setRenderTarget(null);
+      r.setClearColor(prevClear, prevAlpha);
+      r.toneMapping = prevToneMapping;
+      r.shadowMap.enabled = prevShadows;
+      this.scene.background = prevBackground;
+      this.scene.fog = prevFog;
+      this.scene.environment = prevEnv;
+      overlays.forEach((o, i) => (o.visible = prevVisible[i]));
+      this.raw.forEach((g, i) => {
+        g.mesh.visible = rawVisible[i];
+        g.mesh.material = g.displayMat;
+      });
+      this.mainLights.forEach(({ light, intensity }) => (light.intensity = intensity));
+      this.pcamAmbient.intensity = 0;
+      this.pcamSun.intensity = 0;
+    }
+  }
 
-    r.toneMapping = prevToneMapping;
-    r.shadowMap.enabled = prevShadows;
-    this.scene.background = prevBackground;
-    this.scene.fog = prevFog;
-    this.scene.environment = prevEnv;
-    overlays.forEach((o, i) => (o.visible = prevVisible[i]));
-    this.raw.forEach((g, i) => {
-      g.mesh.visible = rawVisible[i];
-      g.mesh.material = g.displayMat;
+  /**
+   * Renders the B601-DM wrist reCamera (`fovy=24.65°`, attached to `end_link`) synchronously at `size×size`
+   * (default 224×224) using MuJoCo flat-shaded geoms, returning a top-row-first RGBA buffer for ONNX ACT inference.
+   */
+  public captureWristCamFrame(size = 224): Uint8Array {
+    const { target, pixels } = this.ensureWristRenderTarget(size);
+    const endLinkObj =
+      this.robotVisual?.getLink('end_link') ??
+      this.raw.find((g) => g.meta.name.includes('end_link'))?.mesh ??
+      null;
+    this.positionWristCameraFromObject(endLinkObj);
+
+    this.withRawPcamState(() => {
+      const r = this.renderer;
+      r.setRenderTarget(target);
+      r.clear();
+      r.render(this.scene, this.wristCamera);
+      r.readRenderTargetPixels(target, 0, 0, size, size, pixels);
     });
-    this.mainLights.forEach(({ light, intensity }) => (light.intensity = intensity));
-    this.pcamAmbient.intensity = 0;
-    this.pcamSun.intensity = 0;
 
     const rowBytes = size * 4;
     const flipped = new Uint8Array(size * size * 4);
@@ -1230,6 +1255,66 @@ export class Viewport3D {
     }
     this.policyFrameListener?.(flipped);
     return flipped;
+  }
+
+  /**
+   * Renders both `L_wrist` (`L_end_link`) and `R_wrist` (`R_end_link`) at `fovy=48.0°` using `this.raw`
+   * flat-shaded geoms, returning a single concatenated `Uint8Array(2 * size * size * 4)` of top-row-first
+   * RGBA frames (`[L_wrist, R_wrist]`).
+   */
+  public captureDualWristCamFrames(size = 224): Uint8Array {
+    const { target, pixels } = this.ensureWristRenderTarget(size);
+    const findEndLink = (side: 'L' | 'R'): { obj: THREE.Object3D | null; offsetX: number } => {
+      const bodyName = `${side}_end_link`;
+      const direct = this.raw.find((g) => g.meta.name.includes(bodyName));
+      if (direct) return { obj: direct.mesh, offsetX: 0 };
+      const palm = this.raw.find((g) => g.meta.bodyName === bodyName && g.meta.name.includes('palm'));
+      if (palm) return { obj: palm.mesh, offsetX: 0.08995 };
+      const housing = this.raw.find(
+        (g) => g.meta.bodyName === bodyName && g.meta.name.includes('motor_housing')
+      );
+      if (housing) return { obj: housing.mesh, offsetX: 0.13 };
+      const fallback = this.raw.find((g) => g.meta.bodyName === bodyName);
+      return { obj: fallback?.mesh ?? null, offsetX: 0 };
+    };
+
+    const leftEndLink = findEndLink('L');
+    const rightEndLink = findEndLink('R');
+    const frameBytes = size * size * 4;
+    const rowBytes = size * 4;
+    const out = new Uint8Array(2 * frameBytes);
+    const prevFov = this.wristCamera.fov;
+
+    try {
+      this.wristCamera.fov = 48.0;
+      this.wristCamera.updateProjectionMatrix();
+
+      this.withRawPcamState(() => {
+        const r = this.renderer;
+        r.setRenderTarget(target);
+
+        const renderSide = (link: { obj: THREE.Object3D | null; offsetX: number }, outOffset: number) => {
+          this.positionWristCameraFromObject(link.obj, link.offsetX);
+          r.clear();
+          r.render(this.scene, this.wristCamera);
+          r.readRenderTargetPixels(target, 0, 0, size, size, pixels);
+          for (let row = 0; row < size; row++) {
+            out.set(
+              pixels.subarray(row * rowBytes, (row + 1) * rowBytes),
+              outOffset + (size - 1 - row) * rowBytes
+            );
+          }
+        };
+
+        renderSide(leftEndLink, 0);
+        renderSide(rightEndLink, frameBytes);
+      });
+    } finally {
+      this.wristCamera.fov = prevFov;
+      this.wristCamera.updateProjectionMatrix();
+    }
+
+    return out;
   }
 
   private renderPolicyFrame(): Uint8Array {

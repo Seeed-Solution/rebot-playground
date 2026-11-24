@@ -961,6 +961,8 @@ export function armdSceneManifestToCustomAsset(
     }
     if (robot === 'so-arm101') {
       baseTemplateId = 'template_so101_pick';
+    } else if (rawId.includes('dual_cable') || rawId.includes('cable_routing')) {
+      baseTemplateId = 'template_dual_cable';
     } else if (toolId.includes('thin_compliant') || rawId.includes('assembly')) {
       baseTemplateId = 'template_module_assembly';
     } else if (toolId.includes('screwdriver') || rawId.includes('screw')) {

@@ -215,8 +215,8 @@ async function withMockDom<T>(fn: (body: MockDomNode) => Promise<T> | T): Promis
 }
 
 describe('SI Onboarding, Pre-Selection Guidance & BOM Quote Conversion', () => {
-  it('defines complete bilingual siGuide for all 8 levels without spoiling L1 answer or using banned word', () => {
-    expect(ALL_LEVELS).toHaveLength(8);
+  it('defines complete bilingual siGuide for all 9 levels without spoiling L1 answer or using banned word', () => {
+    expect(ALL_LEVELS).toHaveLength(9);
 
     const expectedPhases: Record<string, 'hardware' | 'cell' | 'deploy'> = {
       level1_coffee: 'hardware',
@@ -227,6 +227,7 @@ describe('SI Onboarding, Pre-Selection Guidance & BOM Quote Conversion', () => {
       level6_so101: 'deploy',
       level7_safety: 'deploy',
       level8_assembly: 'cell',
+      level9_dual_cable: 'cell',
     };
 
     for (const lv of ALL_LEVELS) {

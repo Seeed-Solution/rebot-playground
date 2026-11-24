@@ -98,6 +98,40 @@ const MODEL_OFFSETS_RAD = [0, 0, 0, 0, 0, -Math.PI / 2];
 const COFFEE_HORIZ_READY_Q = [-1.1912, -1.2874, -0.4529, 0.554, -1.4081, 0.1848, 0.0];
 const COFFEE_BTN_HOVER_Q = [0.5973, -1.3746, -1.2417, 1.1471, 0.0, 1.571, 0.0];
 const JAW_M_PER_RAD = 0.0425 / 5.7;
+const DUAL_ARM_JAW_SCALE = -0.007456140350877194;
+const DUAL_ARM_READY_Q = [
+  -0.5478, -1.6521, -1.2073, 1.1261, 0.0001, -2.1184, -4.5,
+  0.245, -1.51, -1.1456, 1.2064, 0.0001, -1.3256, -4.5,
+];
+
+export interface MotorActuatorIndex {
+  a: number;
+  name: string;
+  trnJ: number;
+  jIdx: number;
+  dof: number;
+  gear: number;
+  isPos: boolean;
+  limLo: number;
+  limHi: number;
+}
+
+export interface MotorIndexer {
+  robot: string;
+  isDualArm?: boolean;
+  armDof: number;
+  dof: number;
+  joints: string[];
+  jids: number[];
+  qposAdr: number[];
+  dofAdr: number[];
+  offsets: number[];
+  toolScale: number;
+  rightQpos: number;
+  rightJid: number;
+  rightDof?: number;
+  acts: MotorActuatorIndex[];
+}
 const KPOS_DM = [25, 25, 25, 25, 25, 25, 25];
 const KV_DM = [8, 8, 8, 1.5, 1.5, 1.5, 0.5];
 const TORQUE_DM = [27, 27, 27, 7, 7, 7, 7];
@@ -1393,8 +1427,18 @@ export class PhysicsEngineWorker {
     jitterXy: number;
   }> = [];
   private geomMetas: GeomMeta[] = [];
-  private idx: any = null;
+  private idx: MotorIndexer | null = null;
   private tcpSiteId = -1;
+
+  private isDualArmBundle(bundle?: BundleFile | null): boolean {
+    const b: any = bundle ?? this.currentBundle;
+    return Boolean(
+      b &&
+        (b.dual_arm === true ||
+          b.scene_id === 'dual_cable_routing' ||
+          b.scene_manifest?.dual_arm === true)
+    );
+  }
   private attachBid = -1;
   private shuttleSlideJid = -1;
   private latched: Record<string, boolean> = {};
@@ -1694,7 +1738,7 @@ export class PhysicsEngineWorker {
     const url = bundle?.bundle_url || '';
     if (url) {
       if (/level\d/i.test(url)) return null;
-      const urlMatch = url.match(/(template_coffee|template_pcb|template_screwdriver|template_so101_pick|template_module_assembly)/);
+      const urlMatch = url.match(/(template_coffee|template_pcb|template_screwdriver|template_so101_pick|template_module_assembly|template_dual_cable)/);
       if (urlMatch && isSandboxTemplateId(urlMatch[1])) {
         return urlMatch[1];
       }
@@ -1713,6 +1757,7 @@ export class PhysicsEngineWorker {
     if (bundle?.scene_id === 'screw_fastening') return 'template_screwdriver';
     if (bundle?.scene_id === 'lab_desktop') return 'template_so101_pick';
     if (bundle?.scene_id === 'module_assembly') return 'template_module_assembly';
+    if (bundle?.scene_id === 'dual_cable_routing') return 'template_dual_cable' as SandboxTemplateId;
     if (config?.sandboxScene || (config?.sandboxBlocks && config.sandboxBlocks.length > 0)) {
       if (bundle?.scene_id === 'coffee_kiosk') return 'template_coffee';
       if (bundle?.scene_id === 'pcb_inspection') return 'template_pcb';
@@ -1941,7 +1986,7 @@ export class PhysicsEngineWorker {
     sceneWorldXml: string | null | undefined,
     resetSeed: number
   ): Promise<boolean> {
-    if (!this.currentBundle || !this.currentBundle.base_xml || !this.armdCore) return false;
+    if (!this.currentBundle || !this.currentBundle.base_xml || !this.armdCore || this.isDualArmBundle(this.currentBundle)) return false;
 
     const cleanToolId = validatePackId(toolId || 'default', 'tool_id');
     const resolvedPackManifest = this.resolveActiveToolManifest(this.currentBundle, cleanToolId);
@@ -2226,7 +2271,7 @@ export class PhysicsEngineWorker {
     scene?: Partial<SandboxSceneSpec>,
     customKeepouts: KeepoutBoxSpec[] = []
   ): Promise<void> {
-    if (!this.rawSceneWorldXml || !this.currentBundle || !this.currentBundle.base_xml || !this.armdCore) {
+    if (!this.rawSceneWorldXml || !this.currentBundle || !this.currentBundle.base_xml || !this.armdCore || this.isDualArmBundle(this.currentBundle)) {
       return;
     }
     const norm = normalizeSandboxSceneForTemplate(templateId, scene);
@@ -2363,6 +2408,19 @@ export class PhysicsEngineWorker {
     );
     const matchingCfgScene = isMatchingCfg ? this.currentConfig?.sandboxScene : undefined;
     const matchingCustomKeepouts = isMatchingCfg ? (this.currentConfig?.customKeepoutBoxes ?? []) : [];
+
+    // Dual-arm bundles provide a complete dual-robot MJCF directly; do not compose single-arm tool XML onto base_xml.
+    if (this.isDualArmBundle(bundle)) {
+      const dualXml = (bundle.mjcf_xml || bundle.base_xml || '').replace(/\s+input=(["'])vel\1/g, '');
+      return {
+        candidateEffectiveMjcfXml: dualXml,
+        candidateWorldXml: bundle.scene_world_xml ?? null,
+        candidateTemplatePatchedKeepouts: this.cloneKeepoutBoxes(candidateBaseKeepouts),
+        candidateAppliedSceneKey: null,
+        matchingCfgScene,
+        matchingCustomKeepouts,
+      };
+    }
 
     const activePackEntry = bundle.tool_packs?.[cleanBundleToolId];
     const activePreset = this.resolveToolPresetForCompose(
@@ -2930,7 +2988,7 @@ export class PhysicsEngineWorker {
   }
 
   public async hotSwapTool(toolId: string): Promise<void> {
-    if (!this.currentBundle || !this.currentBundle.base_xml || !this.armdCore) return;
+    if (!this.currentBundle || !this.currentBundle.base_xml || !this.armdCore || this.isDualArmBundle(this.currentBundle)) return;
     const cleanToolId = validatePackId(toolId || 'default', 'tool_id');
     if (this.activeToolId === cleanToolId) return;
     const ok = await this.recompileBundleScene(
@@ -2987,30 +3045,57 @@ export class PhysicsEngineWorker {
     // 1. Reset arm joints to safe non-singular ready pose
     const levelId = this.currentBundle?.scene_id || '';
     let q0: number[];
-    if (ix.robot === 'so-arm101') {
-      q0 = [0.0, -0.85, 0.90, 1.50, Math.PI / 2, 1.0];
-    } else if (levelId.includes('coffee') || levelId.includes('speed')) {
-      q0 = [0.0, -1.167, -1.565, 1.435, 0.0, Math.PI / 2, 0.0];
-    } else {
-      q0 = [0.0, -1.167, -1.565, 1.88, 0.0, Math.PI / 2, 0.0];
-    }
-
-    for (let i = 0; i < ix.dof; i++) {
-      const qVal = q0[i] ?? 0;
-      if (ix.robot === 'b601dm') {
-        d.qpos[ix.qposAdr[i]] = i < 6 ? qVal + ix.offsets[i] : qVal * ix.toolScale;
-      } else {
-        d.qpos[ix.qposAdr[i]] = qVal;
+    if (ix.isDualArm) {
+      q0 = DUAL_ARM_READY_Q.slice();
+      for (let i = 0; i < ix.dof; i++) {
+        const qVal = q0[i] ?? 0;
+        const isGrip = i === 6 || i === 13;
+        d.qpos[ix.qposAdr[i]] = isGrip ? qVal * ix.toolScale : qVal;
+        d.qvel[ix.dofAdr[i]] = 0;
       }
-      d.qvel[ix.dofAdr[i]] = 0;
-    }
+      for (const rName of ['L_thin_jaw_right', 'R_thin_jaw_right']) {
+        const rJid = this.findId(this.mujoco.mjtObj.mjOBJ_JOINT.value, rName);
+        if (rJid >= 0) {
+          const lVal = rName.startsWith('L_') ? d.qpos[ix.qposAdr[6]] : d.qpos[ix.qposAdr[13]];
+          d.qpos[m.jnt_qposadr[rJid]] = lVal;
+          d.qvel[m.jnt_dofadr[rJid]] = 0;
+        }
+      }
+      for (const ledName of ['clip1_led', 'clip2_led']) {
+        const ledGid = this.findId(this.mujoco.mjtObj.mjOBJ_GEOM.value, ledName);
+        if (ledGid >= 0 && m.geom_rgba) {
+          m.geom_rgba[ledGid * 4] = 0.85;
+          m.geom_rgba[ledGid * 4 + 1] = 0.2;
+          m.geom_rgba[ledGid * 4 + 2] = 0.2;
+          m.geom_rgba[ledGid * 4 + 3] = 1.0;
+        }
+      }
+    } else {
+      if (ix.robot === 'so-arm101') {
+        q0 = [0.0, -0.85, 0.90, 1.50, Math.PI / 2, 1.0];
+      } else if (levelId.includes('coffee') || levelId.includes('speed')) {
+        q0 = [0.0, -1.167, -1.565, 1.435, 0.0, Math.PI / 2, 0.0];
+      } else {
+        q0 = [0.0, -1.167, -1.565, 1.88, 0.0, Math.PI / 2, 0.0];
+      }
 
-    // Explicitly reset coupled/follower jaw joints
-    if (ix.rightQpos >= 0) {
-      d.qpos[ix.rightQpos] = 0;
-    }
-    if (ix.rightDof !== undefined && ix.rightDof >= 0) {
-      d.qvel[ix.rightDof] = 0;
+      for (let i = 0; i < ix.dof; i++) {
+        const qVal = q0[i] ?? 0;
+        if (ix.robot === 'b601dm') {
+          d.qpos[ix.qposAdr[i]] = i < 6 ? qVal + ix.offsets[i] : qVal * ix.toolScale;
+        } else {
+          d.qpos[ix.qposAdr[i]] = qVal;
+        }
+        d.qvel[ix.dofAdr[i]] = 0;
+      }
+
+      // Explicitly reset coupled/follower jaw joints
+      if (ix.rightQpos >= 0) {
+        d.qpos[ix.rightQpos] = 0;
+      }
+      if (ix.rightDof !== undefined && ix.rightDof >= 0) {
+        d.qvel[ix.rightDof] = 0;
+      }
     }
 
     // 2. Reset objects
@@ -3053,7 +3138,7 @@ export class PhysicsEngineWorker {
     }
 
     // Apply deterministic sandbox jitter & NG sampling when active bundle is a sandbox template
-    if (this.activeTemplateId) {
+    if (this.activeTemplateId && !ix.isDualArm) {
       const tplScene = normalizeSandboxSceneForTemplate(
         this.activeTemplateId,
         this.currentConfig?.sandboxScene ?? defaultSandboxSceneForTemplate(this.activeTemplateId)
@@ -3185,10 +3270,11 @@ export class PhysicsEngineWorker {
     this.activeTemplateId = nextTemplateId;
 
     try {
-      if (config.toolId && config.toolId !== this.activeToolId && this.currentBundle?.base_xml) {
+      const isDual = this.isDualArmBundle(this.currentBundle);
+      if (!isDual && config.toolId && config.toolId !== this.activeToolId && this.currentBundle?.base_xml) {
         await this.hotSwapTool(config.toolId);
       }
-      if (this.activeTemplateId && normScene) {
+      if (!isDual && this.activeTemplateId && normScene) {
         await this.ensureSandboxSceneComposed(this.activeTemplateId, normScene, customKeepouts);
         const expectedChaosKey = `${this.lastResetSeed}|${normScene.jitterMm}|${normScene.ngRatePct}`;
         if (this.lastAppliedChaosKey !== expectedChaosKey) {
@@ -3451,7 +3537,7 @@ export class PhysicsEngineWorker {
       } else {
         this.installKeepoutsOrThrow([]);
       }
-      const isSo101 = this.idx.robot === 'so-arm101';
+      const isSo101 = this.idx?.robot === 'so-arm101';
       const homePos = isSo101
         ? [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         : [0.0, 0.0, 0.0, 0.0, 0.0, 1.5708, 0.0];
@@ -3461,6 +3547,20 @@ export class PhysicsEngineWorker {
       const wf = isSandbox ? config.sandboxWorkflow : undefined;
       const stationMode = wf?.stationMode ?? 'default_process';
       const routeMode = wf?.routeMode ?? 'standard_place';
+
+      if (!isCampaignLevel && (this.activeTemplateId as string) === 'template_dual_cable') {
+        return await this.executeDualCableRouting(
+          config,
+          vision,
+          result,
+          programId,
+          startSimTime,
+          startTimeMs,
+          onProgress,
+          fastForward,
+          true
+        );
+      }
 
       if (!isCampaignLevel && this.activeTemplateId === 'template_module_assembly') {
         return await this.executeModuleAssembly(
@@ -3851,7 +3951,7 @@ export class PhysicsEngineWorker {
 
         // Check if direct column transit clears keepout planning
         const planCol = this.armdCore?.planCartesianSync({
-          q0_motor: this.positions.slice(0, this.idx.dof),
+          q0_motor: this.positions.slice(0, this.idx!.dof),
           goal: { xyz: [0.41, 0.10, 0.12], rpy: cupRpy },
           speed_scale: config.speedScale,
           speed_mps: Math.min(0.15, config.linearSpeedMps || 0.05),
@@ -4716,10 +4816,10 @@ export class PhysicsEngineWorker {
         // 6. Cartesian lift (plus joint-space high arch clearance when routeMode === 'arch_safe')
         await this.executeCartesianMove([0.22, -0.068, archViaZ], config, onProgress, fastForward);
         if (isArchSafe) {
-          const archQ = this.positions.slice(0, this.idx.dof);
+          const archQ = this.positions.slice(0, this.idx!.dof);
           archQ[1] = Math.max(-1.7, archQ[1] - 0.18);
           archQ[2] = Math.min(1.65, archQ[2] + 0.12);
-          archQ[this.idx.dof - 1] = -0.17;
+          archQ[this.idx!.dof - 1] = -0.17;
           await this.executeMoveJoints(archQ, config.speedScale, onProgress, fastForward);
         }
         await this.simulateDwell(0.05, fastForward);
@@ -4751,16 +4851,16 @@ export class PhysicsEngineWorker {
         }
 
         if (isSandbox && routeMode === 'isolate_all') {
-          const panQuarQ = this.positions.slice(0, this.idx.dof);
+          const panQuarQ = this.positions.slice(0, this.idx!.dof);
           panQuarQ[0] = -0.68;
-          panQuarQ[this.idx.dof - 1] = -0.17;
+          panQuarQ[this.idx!.dof - 1] = -0.17;
           await this.executeMoveJoints(panQuarQ, config.speedScale, onProgress, fastForward);
           try {
             await this.executeCartesianMove([0.16, 0.14, 0.045], config, onProgress, fastForward);
           } catch (_) {
-            const lowerQ = this.positions.slice(0, this.idx.dof);
+            const lowerQ = this.positions.slice(0, this.idx!.dof);
             lowerQ[1] += 0.05;
-            lowerQ[this.idx.dof - 1] = -0.17;
+            lowerQ[this.idx!.dof - 1] = -0.17;
             await this.executeMoveJoints(lowerQ, config.speedScale, onProgress, fastForward);
           }
           await this.executeGripperAction(0.75, 0.35, onProgress, fastForward);
@@ -4770,7 +4870,7 @@ export class PhysicsEngineWorker {
           try {
             await this.executeCartesianMove([0.16, 0.14, 0.09], config, onProgress, fastForward);
           } catch (_) {
-            const liftQ = this.positions.slice(0, this.idx.dof);
+            const liftQ = this.positions.slice(0, this.idx!.dof);
             liftQ[1] -= 0.05;
             await this.executeMoveJoints(liftQ, config.speedScale, onProgress, fastForward);
           }
@@ -4800,18 +4900,18 @@ export class PhysicsEngineWorker {
         }
 
         // 7. Rotate shoulder_pan over target_bin while holding jaw torque
-        const panQ = this.positions.slice(0, this.idx.dof);
+        const panQ = this.positions.slice(0, this.idx!.dof);
         panQ[0] = -0.415;
-        panQ[this.idx.dof - 1] = -0.17;
+        panQ[this.idx!.dof - 1] = -0.17;
         await this.executeMoveJoints(panQ, config.speedScale, onProgress, fastForward);
 
         // 8. Lower slightly over bin, open gripper, retract, check placement
         try {
           await this.executeCartesianMove([0.22, 0.08, 0.045], config, onProgress, fastForward);
         } catch (_) {
-          const lowerQ = this.positions.slice(0, this.idx.dof);
+          const lowerQ = this.positions.slice(0, this.idx!.dof);
           lowerQ[1] += 0.05;
-          lowerQ[this.idx.dof - 1] = -0.17;
+          lowerQ[this.idx!.dof - 1] = -0.17;
           await this.executeMoveJoints(lowerQ, config.speedScale, onProgress, fastForward);
         }
 
@@ -4821,7 +4921,7 @@ export class PhysicsEngineWorker {
         try {
           await this.executeCartesianMove([0.22, 0.08, Math.max(0.09, archViaZ)], config, onProgress, fastForward);
         } catch (_) {
-          const liftQ = this.positions.slice(0, this.idx.dof);
+          const liftQ = this.positions.slice(0, this.idx!.dof);
           liftQ[1] -= 0.05;
           await this.executeMoveJoints(liftQ, config.speedScale, onProgress, fastForward);
         }
@@ -4954,6 +5054,22 @@ export class PhysicsEngineWorker {
         result.stagesCompleted.fastened = true;
         result.success = true;
         return this.finalizeResult(result, startSimTime, startTimeMs, programId);
+      } else if (
+        programId === 'level9_dual_cable' ||
+        programId === 'template_dual_cable' ||
+        programId.includes('dual_cable')
+      ) {
+        return await this.executeDualCableRouting(
+          config,
+          vision,
+          result,
+          programId,
+          startSimTime,
+          startTimeMs,
+          onProgress,
+          fastForward,
+          !isCampaignLevel
+        );
       } else if (programId === 'level8_assembly' || programId.includes('assembly')) {
         return await this.executeModuleAssembly(
           config,
@@ -6091,15 +6207,15 @@ export class PhysicsEngineWorker {
                   onProgress,
                   fastForward
                 );
-                const archQ = this.positions.slice(0, this.idx.dof);
+                const archQ = this.positions.slice(0, this.idx!.dof);
                 archQ[1] = Math.max(-1.68, archQ[1] - 0.48);
                 archQ[2] = Math.max(-1.55, archQ[2] - 0.25);
                 archQ[3] = Math.min(1.58, archQ[3] + 0.32);
-                archQ[this.idx.dof - 1] = -0.17;
+                archQ[this.idx!.dof - 1] = -0.17;
                 await this.executeMoveJoints(archQ, config.speedScale, onProgress, fastForward);
-                const midPanQ = this.positions.slice(0, this.idx.dof);
+                const midPanQ = this.positions.slice(0, this.idx!.dof);
                 midPanQ[0] = -0.25;
-                midPanQ[this.idx.dof - 1] = -0.17;
+                midPanQ[this.idx!.dof - 1] = -0.17;
                 await this.executeMoveJoints(midPanQ, config.speedScale, onProgress, fastForward);
                 currentXY = [0.22, wallY + 0.04];
                 if (clearance === 'bypass') didBypass = true;
@@ -6127,10 +6243,10 @@ export class PhysicsEngineWorker {
                   fastForward
                 );
                 if (rawViaZ >= 0.09) {
-                  const archQ = this.positions.slice(0, this.idx.dof);
+                  const archQ = this.positions.slice(0, this.idx!.dof);
                   archQ[1] = Math.max(-1.7, archQ[1] - 0.18);
                   archQ[2] = Math.min(1.65, archQ[2] + 0.12);
-                  archQ[this.idx.dof - 1] = -0.17;
+                  archQ[this.idx!.dof - 1] = -0.17;
                   await this.executeMoveJoints(archQ, config.speedScale, onProgress, fastForward);
                 }
                 if (clearance === 'bypass') didBypass = true;
@@ -6744,16 +6860,16 @@ export class PhysicsEngineWorker {
             } else {
               // template_so101_pick
               const cubeObj = this.objects.find((o) => o.name === 'cube');
-              const panQ = this.positions.slice(0, this.idx.dof);
+              const panQ = this.positions.slice(0, this.idx!.dof);
               panQ[0] = useNgBin ? -0.68 : -0.415;
-              panQ[this.idx.dof - 1] = -0.17;
+              panQ[this.idx!.dof - 1] = -0.17;
               await this.executeMoveJoints(panQ, activeMoveCfg.speedScale, onProgress, fastForward);
               try {
                 await this.executeCartesianMove([destXY[0], destXY[1], 0.045], activeMoveCfg, onProgress, fastForward);
               } catch (_) {
-                const lowerQ = this.positions.slice(0, this.idx.dof);
+                const lowerQ = this.positions.slice(0, this.idx!.dof);
                 lowerQ[1] += 0.05;
-                lowerQ[this.idx.dof - 1] = -0.17;
+                lowerQ[this.idx!.dof - 1] = -0.17;
                 await this.executeMoveJoints(lowerQ, activeMoveCfg.speedScale, onProgress, fastForward);
               }
               await this.executeGripperAction(0.75, 0.35, onProgress, fastForward);
@@ -6763,7 +6879,7 @@ export class PhysicsEngineWorker {
               try {
                 await this.executeCartesianMove([destXY[0], destXY[1], 0.09], activeMoveCfg, onProgress, fastForward);
               } catch (_) {
-                const liftQ = this.positions.slice(0, this.idx.dof);
+                const liftQ = this.positions.slice(0, this.idx!.dof);
                 liftQ[1] -= 0.05;
                 await this.executeMoveJoints(liftQ, activeMoveCfg.speedScale, onProgress, fastForward);
               }
@@ -9126,6 +9242,139 @@ export class PhysicsEngineWorker {
     return this.finalizeResult(result, startSimTime, startTimeMs, programId);
   }
 
+  private async ensureActPolicySession(ort: any, fallbackBundleDir: string): Promise<any> {
+    if (!this.currentBundle?.model_onnx_rel) {
+      throw new Error('ACT policy bundle is missing model_onnx_rel');
+    }
+    const expectedKey = `${this.currentBundle.bundle_id}:${this.currentBundle.model_onnx_rel}`;
+    if (this.policySession && this.policyModelKey === expectedKey) {
+      return this.policySession;
+    }
+
+    let modelBytes: Uint8Array | null = null;
+    if (typeof process !== 'undefined' && process.versions?.node) {
+      try {
+        const pathMod = 'node:path';
+        const fsMod = 'node:fs';
+        const path = await import(/* @vite-ignore */ pathMod);
+        const fs = await import(/* @vite-ignore */ fsMod);
+        const relClean = this.currentBundle.model_onnx_rel.replace(/^\.?\//, '');
+        const bundleSubdir = this.currentBundle.bundle_id || fallbackBundleDir;
+        const candidates = [
+          path.resolve(process.cwd(), 'public/bundles', bundleSubdir, relClean),
+          path.resolve(process.cwd(), 'public/bundles', fallbackBundleDir, 'model.onnx'),
+          path.resolve(process.cwd(), 'public', relClean),
+        ];
+        for (const c of candidates) {
+          if (fs.existsSync(c)) {
+            modelBytes = fs.readFileSync(c);
+            break;
+          }
+        }
+      } catch (_) {}
+    }
+    if (!modelBytes) {
+      let modelPath = this.currentBundle.model_onnx_rel;
+      try {
+        if (this.currentBundle.bundle_url) {
+          modelPath = new URL(this.currentBundle.model_onnx_rel, this.currentBundle.bundle_url).href;
+        }
+      } catch (_) {}
+      modelBytes = await this.loadBytes(modelPath);
+    }
+    const exactBytes = new Uint8Array(
+      modelBytes.buffer,
+      modelBytes.byteOffset,
+      modelBytes.byteLength
+    );
+    this.policySession = await ort.InferenceSession.create(exactBytes, {
+      executionProviders: ['wasm'],
+    });
+    this.policyModelKey = expectedKey;
+    return this.policySession;
+  }
+
+  private preprocessRgbaToNchw(
+    rgbaFrame: Uint8Array,
+    width: number,
+    height: number,
+    imgSpec: any
+  ): { data: Float32Array; width: number; height: number } {
+    const targetH = Number(imgSpec?.shape?.[2] ?? 224);
+    const targetW = Number(imgSpec?.shape?.[3] ?? 224);
+    const mean: [number, number, number] = Array.isArray(imgSpec?.mean)
+      ? [Number(imgSpec.mean[0]), Number(imgSpec.mean[1]), Number(imgSpec.mean[2])]
+      : [0.485, 0.456, 0.406];
+    const std: [number, number, number] = Array.isArray(imgSpec?.std)
+      ? [Number(imgSpec.std[0]), Number(imgSpec.std[1]), Number(imgSpec.std[2])]
+      : [0.229, 0.224, 0.225];
+    const scale = typeof imgSpec?.scale === 'number' ? imgSpec.scale : 1 / 255;
+
+    const nchw = new Float32Array(3 * targetH * targetW);
+    const plane = targetH * targetW;
+    for (let y = 0; y < targetH; y++) {
+      const sy = Math.min(height - 1, Math.floor((y * height) / targetH));
+      for (let x = 0; x < targetW; x++) {
+        const sx = Math.min(width - 1, Math.floor((x * width) / targetW));
+        const srcIdx = (sy * width + sx) * 4;
+        const dstIdx = y * targetW + x;
+        nchw[dstIdx] = (rgbaFrame[srcIdx] * scale - mean[0]) / std[0];
+        nchw[plane + dstIdx] = (rgbaFrame[srcIdx + 1] * scale - mean[1]) / std[1];
+        nchw[2 * plane + dstIdx] = (rgbaFrame[srcIdx + 2] * scale - mean[2]) / std[2];
+      }
+    }
+    return { data: nchw, width: targetW, height: targetH };
+  }
+
+  private denormalizeActionChunk(
+    flat: Float32Array,
+    actionDim: number,
+    actionMean: number[],
+    actionStd: number[]
+  ): Float32Array[] {
+    const chunkSize = Math.max(1, Math.floor(flat.length / actionDim));
+    const chunk: Float32Array[] = [];
+    for (let k = 0; k < chunkSize; k++) {
+      const stepAct = new Float32Array(actionDim);
+      for (let j = 0; j < actionDim; j++) {
+        stepAct[j] =
+          Number(flat[k * actionDim + j]) * Number(actionStd[j] ?? 1) + Number(actionMean[j] ?? 0);
+      }
+      chunk.push(stepAct);
+    }
+    return chunk;
+  }
+
+  private selectEnsembleAction(
+    ensembleBuf: Map<number, Float32Array[]>,
+    step: number,
+    chunk: Float32Array[] | null,
+    chunkPtr: number,
+    actionDim: number,
+    ensembleK: number
+  ): Float32Array | null {
+    const preds = ensembleBuf.get(step);
+    ensembleBuf.delete(step);
+    if (preds && preds.length > 1) {
+      const act = new Float32Array(actionDim);
+      let wSum = 0;
+      for (let i = 0; i < preds.length; i++) {
+        const w = Math.exp(-ensembleK * i);
+        wSum += w;
+        for (let j = 0; j < actionDim; j++) act[j] += w * preds[i][j];
+      }
+      for (let j = 0; j < actionDim; j++) act[j] /= wSum;
+      return act;
+    }
+    if (preds && preds.length === 1) {
+      return preds[0];
+    }
+    if (chunk && chunk[chunkPtr]) {
+      return chunk[chunkPtr];
+    }
+    return null;
+  }
+
   /**
    * Loads `this.currentBundle.model_onnx_rel` (if needed) and runs a single real ONNX ACT-lite forward pass:
    * `(observation.images.wrist [1,3,H,W], observation.state [1,7]) -> action_chunk [chunk_size, 7]` (denormalized rad).
@@ -9142,76 +9391,10 @@ export class PhysicsEngineWorker {
     assertWasmOnnxPolicySupported(this.currentBundle);
     const ort = await this.ensureOrt();
     const manifest: any = this.currentBundle.policy_manifest || {};
-    const expectedKey = `${this.currentBundle.bundle_id}:${this.currentBundle.model_onnx_rel}`;
-
-    if (!this.policySession || this.policyModelKey !== expectedKey) {
-      let modelBytes: Uint8Array | null = null;
-      if (typeof process !== 'undefined' && process.versions?.node) {
-        try {
-          const pathMod = 'node:path';
-          const fsMod = 'node:fs';
-          const path = await import(/* @vite-ignore */ pathMod);
-          const fs = await import(/* @vite-ignore */ fsMod);
-          const candidates = [
-            path.resolve(process.cwd(), 'public/bundles/template_module_assembly/model.onnx'),
-            path.resolve(
-              process.cwd(),
-              'public',
-              this.currentBundle.model_onnx_rel.replace(/^\.?\//, '')
-            ),
-          ];
-          for (const c of candidates) {
-            if (fs.existsSync(c)) {
-              modelBytes = fs.readFileSync(c);
-              break;
-            }
-          }
-        } catch (_) {}
-      }
-      if (!modelBytes) {
-        let modelPath = this.currentBundle.model_onnx_rel;
-        try {
-          if (this.currentBundle.bundle_url) {
-            modelPath = new URL(this.currentBundle.model_onnx_rel, this.currentBundle.bundle_url).href;
-          }
-        } catch (_) {}
-        modelBytes = await this.loadBytes(modelPath);
-      }
-      const exactBytes = new Uint8Array(
-        modelBytes.buffer,
-        modelBytes.byteOffset,
-        modelBytes.byteLength
-      );
-      this.policySession = await ort.InferenceSession.create(exactBytes, {
-        executionProviders: ['wasm'],
-      });
-      this.policyModelKey = expectedKey;
-    }
+    const session = await this.ensureActPolicySession(ort, 'template_module_assembly');
 
     const imgSpec = manifest.inputs?.image || {};
-    const targetH = Number(imgSpec.shape?.[2] ?? 224);
-    const targetW = Number(imgSpec.shape?.[3] ?? 224);
-    const mean: [number, number, number] = Array.isArray(imgSpec.mean)
-      ? [Number(imgSpec.mean[0]), Number(imgSpec.mean[1]), Number(imgSpec.mean[2])]
-      : [0.485, 0.456, 0.406];
-    const std: [number, number, number] = Array.isArray(imgSpec.std)
-      ? [Number(imgSpec.std[0]), Number(imgSpec.std[1]), Number(imgSpec.std[2])]
-      : [0.229, 0.224, 0.225];
-    const scale = typeof imgSpec.scale === 'number' ? imgSpec.scale : 1 / 255;
-
-    const nchw = new Float32Array(3 * targetH * targetW);
-    const plane = targetH * targetW;
-    for (let y = 0; y < targetH; y++) {
-      const sy = Math.min(height - 1, Math.floor((y * height) / targetH));
-      for (let x = 0; x < targetW; x++) {
-        const sx = Math.min(width - 1, Math.floor((x * width) / targetW));
-        const srcIdx = (sy * width + sx) * 4;
-        const dstIdx = y * targetW + x;
-        nchw[dstIdx] = (rgbaFrame[srcIdx] * scale - mean[0]) / std[0];
-        nchw[plane + dstIdx] = (rgbaFrame[srcIdx + 1] * scale - mean[1]) / std[1];
-        nchw[2 * plane + dstIdx] = (rgbaFrame[srcIdx + 2] * scale - mean[2]) / std[2];
-      }
-    }
+    const img = this.preprocessRgbaToNchw(rgbaFrame, width, height, imgSpec);
 
     const norm = manifest.normalization || {};
     const stateMean: number[] = Array.isArray(norm.state_mean) ? norm.state_mean : [0, 0, 0, 0, 0, 0, 0];
@@ -9232,28 +9415,523 @@ export class PhysicsEngineWorker {
       ? manifest.inputs.state.name
       : 'observation.state';
     const feeds: Record<string, any> = {
-      [imgName]: new ort.Tensor('float32', nchw, [1, 3, targetH, targetW]),
+      [imgName]: new ort.Tensor('float32', img.data, [1, 3, img.height, img.width]),
       [stateName]: new ort.Tensor('float32', stateNorm, [1, 7]),
     };
 
-    const out = await this.policySession.run(feeds);
+    const out = await session.run(feeds);
     const outName = typeof manifest.outputs?.action?.name === 'string'
       ? manifest.outputs.action.name
       : 'action_chunk';
     const outTensor = out[outName] ?? out[Object.keys(out)[0]];
     const flat = outTensor.data as Float32Array;
     const actionDim = Number(manifest.action_dim ?? 7);
-    const chunkSize = Math.max(1, Math.floor(flat.length / actionDim));
+    return this.denormalizeActionChunk(flat, actionDim, actionMean, actionStd);
+  }
 
-    const chunk: Float32Array[] = [];
-    for (let k = 0; k < chunkSize; k++) {
-      const stepAct = new Float32Array(actionDim);
-      for (let j = 0; j < actionDim; j++) {
-        stepAct[j] = Number(flat[k * actionDim + j]) * Number(actionStd[j] ?? 1) + Number(actionMean[j] ?? 0);
-      }
-      chunk.push(stepAct);
+  /**
+   * Loads `this.currentBundle.model_onnx_rel` (if needed) and runs a single dual-camera ONNX ACT-lite forward pass:
+   * `(observation.images.wrist_left [1,3,H,W], observation.images.wrist_right [1,3,H,W], observation.state [1,14])`
+   * `-> action_chunk [chunk_size, 14]` (denormalized rad).
+   */
+  public async inferDualActActionChunk(
+    leftRgba: Uint8Array,
+    rightRgba: Uint8Array,
+    width: number,
+    height: number,
+    stateOverride?: ReadonlyArray<number>
+  ): Promise<Float32Array[]> {
+    if (!this.currentBundle?.model_onnx_rel) {
+      throw new Error('Dual ACT policy bundle is missing model_onnx_rel');
     }
-    return chunk;
+    assertWasmOnnxPolicySupported(this.currentBundle);
+    const ort = await this.ensureOrt();
+    const manifest: any = this.currentBundle.policy_manifest || {};
+    const session = await this.ensureActPolicySession(ort, 'template_dual_cable');
+
+    const leftSpec = manifest.inputs?.image_left || {};
+    const rightSpec = manifest.inputs?.image_right || {};
+    const leftImg = this.preprocessRgbaToNchw(leftRgba, width, height, leftSpec);
+    const rightImg = this.preprocessRgbaToNchw(rightRgba, width, height, rightSpec);
+
+    const stateDim = 14;
+    const norm = manifest.normalization || {};
+    const zeros14 = new Array(stateDim).fill(0);
+    const ones14 = new Array(stateDim).fill(1);
+    const stateMean: number[] = Array.isArray(norm.state_mean) ? norm.state_mean : zeros14;
+    const stateStd: number[] = Array.isArray(norm.state_std) ? norm.state_std : ones14;
+    const actionMean: number[] = Array.isArray(norm.action_mean) ? norm.action_mean : zeros14;
+    const actionStd: number[] = Array.isArray(norm.action_std) ? norm.action_std : ones14;
+
+    const rawState = stateOverride ?? this.readMotorPositions();
+    const stateNorm = new Float32Array(stateDim);
+    for (let j = 0; j < stateDim; j++) {
+      const v = Number(rawState[j] ?? 0);
+      const s = Math.max(1e-6, Number(stateStd[j] ?? 1));
+      stateNorm[j] = (v - Number(stateMean[j] ?? 0)) / s;
+    }
+
+    const leftName = typeof leftSpec.name === 'string' ? leftSpec.name : 'observation.images.wrist_left';
+    const rightName = typeof rightSpec.name === 'string' ? rightSpec.name : 'observation.images.wrist_right';
+    const stateName = typeof manifest.inputs?.state?.name === 'string'
+      ? manifest.inputs.state.name
+      : 'observation.state';
+    const feeds: Record<string, any> = {
+      [leftName]: new ort.Tensor('float32', leftImg.data, [1, 3, leftImg.height, leftImg.width]),
+      [rightName]: new ort.Tensor('float32', rightImg.data, [1, 3, rightImg.height, rightImg.width]),
+      [stateName]: new ort.Tensor('float32', stateNorm, [1, stateDim]),
+    };
+
+    const out = await session.run(feeds);
+    const outName = typeof manifest.outputs?.action?.name === 'string'
+      ? manifest.outputs.action.name
+      : 'action_chunk';
+    const outTensor = out[outName] ?? out[Object.keys(out)[0]];
+    const flat = outTensor.data as Float32Array;
+    const actionDim = Number(manifest.action_dim ?? 14);
+    return this.denormalizeActionChunk(flat, actionDim, actionMean, actionStd);
+  }
+
+  private getDualGeomPos(geomName: string, fallback: [number, number, number]): [number, number, number] {
+    if (this.model && this.data && this.mujoco?.mjtObj?.mjOBJ_GEOM) {
+      const gid = this.findId(this.mujoco.mjtObj.mjOBJ_GEOM.value, geomName);
+      if (gid >= 0) {
+        return [
+          Number(this.data.geom_xpos[gid * 3]),
+          Number(this.data.geom_xpos[gid * 3 + 1]),
+          Number(this.data.geom_xpos[gid * 3 + 2]),
+        ];
+      }
+    }
+    return fallback;
+  }
+
+  private getDualSitePos(siteName: string, fallback: [number, number, number]): [number, number, number] {
+    if (this.model && this.data && this.mujoco?.mjtObj?.mjOBJ_SITE) {
+      const sid = this.findId(this.mujoco.mjtObj.mjOBJ_SITE.value, siteName);
+      if (sid >= 0) {
+        return [
+          Number(this.data.site_xpos[sid * 3]),
+          Number(this.data.site_xpos[sid * 3 + 1]),
+          Number(this.data.site_xpos[sid * 3 + 2]),
+        ];
+      }
+    }
+    return fallback;
+  }
+
+  private setGeomLedGreen(geomName: string): void {
+    const mjObj = this.mujoco?.mjtObj;
+    if (this.model && mjObj?.mjOBJ_GEOM) {
+      const gid = this.findId(mjObj.mjOBJ_GEOM.value, geomName);
+      if (gid >= 0 && this.model.geom_rgba) {
+        this.model.geom_rgba[gid * 4] = 0.15;
+        this.model.geom_rgba[gid * 4 + 1] = 0.9;
+        this.model.geom_rgba[gid * 4 + 2] = 0.35;
+        this.model.geom_rgba[gid * 4 + 3] = 1.0;
+      }
+    }
+  }
+
+  private evaluateDualCableProgress(result: EpisodeRunResult, isSandbox: boolean): void {
+    const collar = this.getDualGeomPos('cable_collar_mid', [0.24, 0.0185, 0.022]);
+    const tip = this.getDualGeomPos('cable_plug_tip', [0.24, -0.1022, 0.022]);
+    const rTcp = this.getDualSitePos('R_tcp', [0.28, -0.057, 0.11]);
+
+    const distClip1 = Math.hypot(collar[0] - 0.27, collar[1] - 0.01);
+    if (!result.stagesCompleted.clip1_seated && distClip1 <= 0.026 && collar[2] <= 0.045) {
+      result.stagesCompleted.clip1_seated = true;
+      this.latched.clip1_seated = true;
+      this.io.clip1_led = true;
+      this.setGeomLedGreen('clip1_led');
+      if (isSandbox) this.io.workflow_phase = 2;
+    }
+
+    const distRTip = Math.hypot(tip[0] - rTcp[0], tip[1] - rTcp[1], tip[2] - rTcp[2]);
+    if (!result.stagesCompleted.tip_grasped && distRTip <= 0.025) {
+      result.stagesCompleted.tip_grasped = true;
+      this.latched.tip_grasped = true;
+    }
+
+    const distClip2 = Math.hypot(tip[0] - 0.27, tip[1] - -0.082);
+    if (
+      result.stagesCompleted.clip1_seated &&
+      result.stagesCompleted.tip_grasped &&
+      !result.stagesCompleted.clip2_routed &&
+      distClip2 <= 0.025 &&
+      tip[2] <= 0.045
+    ) {
+      result.stagesCompleted.clip2_routed = true;
+      this.latched.clip2_routed = true;
+      this.io.clip2_led = true;
+      this.setGeomLedGreen('clip2_led');
+      if (isSandbox) this.io.workflow_phase = 3;
+    }
+  }
+
+  private async stepDualMotorsTo(
+    targetQ: number[],
+    steps: number,
+    onProgress?: (snap: SimSnapshot) => void,
+    fastForward = false,
+    onStep?: () => void
+  ): Promise<void> {
+    const m = this.model;
+    const d = this.data;
+    if (!m || !d) return;
+    const startQ = this.positions.slice();
+    const substepsPerStep = Math.max(1, Math.round(0.05 / (m.opt?.timestep || 0.002)));
+    const yieldInterval = fastForward ? 1024 : 4;
+    for (let step = 1; step <= steps; step++) {
+      if (step % yieldInterval === 0) {
+        await new Promise((r) => setTimeout(r, 0));
+      }
+      if (this.activeRunAborted) throw new Error('PLAN_STALE');
+      const t = step / steps;
+      const frac = t * t * t * (10 - 15 * t + 6 * t * t);
+      const q = startQ.map((v, i) => v + frac * ((targetQ[i] ?? v) - v));
+      this.targetPositions = q.slice();
+      for (let s = 0; s < substepsPerStep; s++) {
+        this.applyMotors(q);
+        this.mujoco.mj_step(m, d);
+        this.stepIo();
+      }
+      this.positions = this.readMotorPositions();
+      onStep?.();
+      if (onProgress && !fastForward && step % 2 === 0) {
+        onProgress(this.getSnapshot());
+      }
+    }
+  }
+
+  private planDualArmSide(
+    qCur6: number[],
+    mountY: number,
+    worldXyz: [number, number, number],
+    yaw = Math.PI / 2
+  ): number[] {
+    if (!this.armdCore) {
+      throw new Error('IK_UNREACHABLE');
+    }
+    const res = this.armdCore.planCartesianSync({
+      q0_motor: [...qCur6.slice(0, 5), qCur6[5] + Math.PI / 2, 0],
+      goal: { xyz: [worldXyz[0], worldXyz[1] - mountY, worldXyz[2]], rpy: [0, Math.PI / 2, yaw] },
+      speed_mps: 0.1,
+      speed_scale: 0.5,
+      include_tool_tcp: true,
+    });
+    if (!res.ok || !res.last_q) {
+      throw new Error(res.code || 'IK_UNREACHABLE');
+    }
+    const q = res.last_q.slice(0, 6);
+    return [q[0], q[1], q[2], q[3], q[4], q[5] - Math.PI / 2];
+  }
+
+  /**
+   * 3-stage dual-arm 14-DOF flexible cable routing execution (`level9_dual_cable` / `template_dual_cable`):
+   *   1) Left arm grasps `cable_collar_mid` and seats it into `clip1` at (0.27, 0.01) -> `clip1_seated` + `clip1_led` green;
+   *   2) Right arm grasps `cable_plug_tip` -> `tip_grasped`;
+   *   3) Right arm routes `cable_plug_tip` into `clip2` at (0.27, -0.082) -> `clip2_routed` + `clip2_led` green.
+   */
+  private async executeDualCableRouting(
+    config: JobRunConfig,
+    vision: VisionPipelineSpec,
+    result: EpisodeRunResult,
+    programId: string,
+    startSimTime: number,
+    startTimeMs: number,
+    onProgress?: (snap: SimSnapshot) => void,
+    fastForward = false,
+    isSandbox = false
+  ): Promise<EpisodeRunResult> {
+    const [cx, cy, cz] = this.getDualGeomPos('cable_collar_mid', [0.24, 0.0185, 0.022]);
+    const useActPolicy = Boolean(config.policyEnabled || vision.onnxServo);
+    const chunkCfg = (this.currentBundle?.policy_manifest as any)?.chunking;
+    if (useActPolicy && chunkCfg && typeof chunkCfg.chunk_size === 'number') {
+      this.io.act_chunk_size = chunkCfg.chunk_size;
+      this.io.act_replan_every = Number(chunkCfg.replan_every ?? 2);
+    }
+
+    // 1. Tool compatibility check: thin compliant (or soft FinRay) tips are required for narrow clip rails
+    if (config.toolId !== 'thin_compliant_gripper' && config.toolId !== 'soft_finray_gripper') {
+      const attemptQ = this.positions.slice();
+      if (attemptQ.length >= 14) {
+        attemptQ[6] = 0.0;
+        attemptQ[13] = 0.0;
+        await this.stepDualMotorsTo(attemptQ, 6, onProgress, fastForward);
+      }
+      result.code = 'NOT_HOLDING';
+      result.message =
+        `Tool '${config.toolId}' cannot grip the 3-pin servo cable collar or clear clip guide walls. Switch to Thin Compliant Tips.`;
+      result.failureVisual = makeToolMismatch({
+        kind: 'grasp_slip',
+        focusMj: [cx, cy, Math.max(0.02, cz)],
+        targetGeom: 'cable_collar_mid',
+        recommendedToolZh: '薄壁柔性精密指',
+        recommendedToolEn: 'Thin Compliant Tips',
+        badgeZh: '夹爪过宽/打滑 · 需薄壁柔性精密指',
+        badgeEn: 'Tool Mismatch · Thin Compliant Tips Needed',
+        detailZh: '普通夹爪在狭窄卡扣导槽内易干涉且无法稳定捏住柔性 3-Pin 线缆；请换装 3mm 薄壁柔性精密指。',
+        detailEn: 'Standard tooling interferes with the cable clip walls and slips on the 3-pin cable collar; equip 3mm Thin Compliant Tips.',
+        fixZh: '打开 01 末端执行器，切换为「薄壁柔性精密指」。',
+        fixEn: 'Open Slot 01 End-Effector and select Thin Compliant Tips.',
+      });
+      return this.finalizeResult(result, startSimTime, startTimeMs, programId);
+    }
+
+    // 2. Perception / ACT policy check
+    const isDepthOnly = vision.detector === 'none' && vision.depth && !vision.onnxServo;
+    if (vision.detector === 'aruco' || isDepthOnly) {
+      const percFail = await this.validateScenePerception({
+        vision,
+        focusMj: [cx, cy, 0.025],
+        targetGeom: 'cable_collar_mid',
+        arucoMessage:
+          'No ArUco marker on the 3-pin cable or clips (TASK_UNSUPPORTED). Switch to ONNX Closed-Loop Dual-Cam ACT Policy.',
+        result,
+        startSimTime,
+        startTimeMs,
+        programId,
+        onProgress,
+        fastForward,
+        arucoDwellS: 0.3,
+      });
+      if (percFail) return percFail;
+    }
+
+    if (!useActPolicy) {
+      const missX = cx + 0.024;
+      const missY = cy - 0.024;
+      this.io.blind_miss = 1;
+      const blindQ = this.positions.slice();
+      if (blindQ.length >= 14) {
+        blindQ[6] = 0.0;
+        blindQ[13] = 0.0;
+        await this.stepDualMotorsTo(blindQ, 6, onProgress, fastForward);
+      }
+      result.code = 'NOT_HOLDING';
+      result.message =
+        'Blind dual-arm waypoints cannot track flexible 3-pin cable curl. Enable ONNX Closed-Loop Dual-Cam ACT Policy.';
+      result.failureVisual = makePoseOffsetMiss({
+        kind: 'vision_blind_miss',
+        nominalMj: [missX, missY, 0.022],
+        actualMj: [cx, cy, Math.max(0.017, cz)],
+        targetGeom: 'cable_collar_mid',
+        badgeZh: '盲抓偏移落空 · 需启用双目 ACT 策略',
+        badgeEn: 'Blind Approach Missed · Enable Dual-Cam ACT Policy',
+        detailZh: '柔性 3-Pin 舵机线缆会随重力与接触弯曲，开环盲抓无法跟踪线缆位姿。',
+        detailEn: 'Flexible 3-pin servo cable curls under gravity and contact; blind dual-arm waypoints miss the cable.',
+        fixZh: '打开 02 视觉感知，切换至「ONNX 闭环视觉伺服 (ACT)」。',
+        fixEn: 'Open Slot 02 Vision and select ONNX Visual Servo (ACT).',
+      });
+      return this.finalizeResult(result, startSimTime, startTimeMs, programId);
+    }
+
+    // 3. Probe live dual wrist cameras (`L_wrist` + `R_wrist` concatenated 2 * 224 * 224 * 4)
+    if (isSandbox) this.io.workflow_phase = 1;
+    onProgress?.(this.getSnapshot());
+    if (this.currentBundle?.model_onnx_rel) {
+      const probeCam = await this.requestCameraFrameWithMeta();
+      const singleFrameBytes = 224 * 224 * 4;
+      if (probeCam && probeCam.frame.length >= 2 * singleFrameBytes) {
+        return await this.runDualActChunkingPolicyLoop(
+          probeCam,
+          result,
+          programId,
+          startSimTime,
+          startTimeMs,
+          onProgress,
+          isSandbox
+        );
+      }
+    }
+
+    // 4. Headless / Node verification rollout driven via 14-DOF `applyMotors`
+    await this.runRecameraScan(0.25, fastForward, onProgress, {
+      servoTracking: true,
+      detectedXY: [cx, cy],
+    });
+    result.stagesCompleted.vision_localized = true;
+
+    const recordStep = () => {
+      result.trajectorySamples = (result.trajectorySamples ?? 0) + 1;
+      this.evaluateDualCableProgress(result, isSandbox);
+    };
+
+    // Settle cable briefly in initial pose
+    await this.stepDualMotorsTo(this.positions.slice(), 8, onProgress, fastForward, recordStep);
+
+    const collar = this.getDualGeomPos('cable_collar_mid', [0.24, 0.0185, 0.022]);
+    const rInit = this.positions.slice(7, 13);
+    const lInit = this.positions.slice(0, 6);
+
+    // Stage 1: Left arm picks `cable_collar_mid` and seats into `clip1` (0.27, 0.01)
+    const lHov = this.planDualArmSide(lInit, 0.165, [collar[0], collar[1], 0.060]);
+    await this.stepDualMotorsTo([...lHov, -4.5, ...rInit, -4.5], 16, onProgress, fastForward, recordStep);
+
+    const lDn = this.planDualArmSide(lHov, 0.165, [collar[0], collar[1], 0.018]);
+    await this.stepDualMotorsTo([...lDn, -4.5, ...rInit, -4.5], 12, onProgress, fastForward, recordStep);
+    await this.stepDualMotorsTo([...lDn, 0.0, ...rInit, -4.5], 12, onProgress, fastForward, recordStep);
+
+    const lClip1 = this.planDualArmSide(lDn, 0.165, [0.264, 0.024, 0.028]);
+    await this.stepDualMotorsTo([...lClip1, 0.0, ...rInit, -4.5], 20, onProgress, fastForward, recordStep);
+
+    if (!result.stagesCompleted.clip1_seated) {
+      this.io.servo_tracking = false;
+      result.code = 'NOT_HOLDING';
+      result.message = 'Left arm failed to seat cable_collar_mid into clip1.';
+      return this.finalizeResult(result, startSimTime, startTimeMs, programId);
+    }
+
+    // Stage 2 & 3: Right arm grasps `cable_plug_tip` and routes into `clip2` (0.27, -0.082)
+    const tip = this.getDualGeomPos('cable_plug_tip', [0.245, -0.092, 0.045]);
+    const rHov = this.planDualArmSide(rInit, -0.165, [tip[0], tip[1], 0.075]);
+    await this.stepDualMotorsTo([...lClip1, 0.0, ...rHov, -4.5], 16, onProgress, fastForward, recordStep);
+
+    const rDn = this.planDualArmSide(rHov, -0.165, [tip[0], tip[1], Math.max(0.018, tip[2])]);
+    await this.stepDualMotorsTo([...lClip1, 0.0, ...rDn, -4.5], 12, onProgress, fastForward, recordStep);
+    await this.stepDualMotorsTo([...lClip1, 0.0, ...rDn, 0.0], 12, onProgress, fastForward, recordStep);
+
+    const rLift = this.planDualArmSide(rDn, -0.165, [tip[0], tip[1], 0.055]);
+    await this.stepDualMotorsTo([...lClip1, 0.0, ...rLift, 0.0], 12, onProgress, fastForward, recordStep);
+
+    const rClip2Hi = this.planDualArmSide(rLift, -0.165, [0.27, -0.082, 0.055]);
+    await this.stepDualMotorsTo([...lClip1, 0.0, ...rClip2Hi, 0.0], 16, onProgress, fastForward, recordStep);
+
+    const rClip2 = this.planDualArmSide(rClip2Hi, -0.165, [0.27, -0.082, 0.022]);
+    await this.stepDualMotorsTo([...lClip1, 0.0, ...rClip2, 0.0], 12, onProgress, fastForward, recordStep);
+
+    // Release and retreat cleanly
+    const lClip1Hi = this.planDualArmSide(lClip1, 0.165, [0.264, 0.024, 0.060]);
+    await this.stepDualMotorsTo([...lClip1, -4.5, ...rClip2, -4.5], 8, onProgress, fastForward, recordStep);
+    await this.stepDualMotorsTo([...lClip1Hi, -4.5, ...rClip2Hi, -4.5], 12, onProgress, fastForward, recordStep);
+
+    this.io.servo_tracking = false;
+    onProgress?.(this.getSnapshot());
+
+    if (
+      result.stagesCompleted.clip1_seated &&
+      result.stagesCompleted.tip_grasped &&
+      result.stagesCompleted.clip2_routed
+    ) {
+      result.success = true;
+      return this.finalizeResult(result, startSimTime, startTimeMs, programId);
+    }
+
+    result.code = result.stagesCompleted.tip_grasped ? 'INVALID_COMMAND' : 'NOT_HOLDING';
+    result.message =
+      `Dual-arm cable routing incomplete (clip1_seated=${Boolean(result.stagesCompleted.clip1_seated)}, tip_grasped=${Boolean(result.stagesCompleted.tip_grasped)}, clip2_routed=${Boolean(result.stagesCompleted.clip2_routed)}).`;
+    return this.finalizeResult(result, startSimTime, startTimeMs, programId);
+  }
+
+  /**
+   * Real 20 Hz closed-loop browser dual-camera ONNX ACT-lite rollout with Action Chunking + Temporal Ensembling.
+   * Splits concatenated 2×224×224 RGBA frames into `L_wrist` and `R_wrist`, runs `inferDualActActionChunk`,
+   * and drives 14-DOF MuJoCo WASM motors across `clip1_seated` -> `tip_grasped` -> `clip2_routed`.
+   */
+  private async runDualActChunkingPolicyLoop(
+    initialCam: { frame: Uint8Array; width: number; height: number },
+    result: EpisodeRunResult,
+    programId: string,
+    startSimTime: number,
+    startTimeMs: number,
+    onProgress?: (snap: SimSnapshot) => void,
+    isSandbox = false
+  ): Promise<EpisodeRunResult> {
+    const manifest: any = this.currentBundle?.policy_manifest || {};
+    const chunkCfg = manifest.chunking || {};
+    const replanEvery = Math.max(1, Number(chunkCfg.replan_every ?? 2));
+    const ensembleK = Number(chunkCfg.temporal_ensemble_k ?? 0.01);
+    const maxSteps = 200;
+    const substepsPerStep = Math.max(1, Math.round(0.05 / (this.model?.opt?.timestep || 0.002)));
+    const singleFrameBytes = 224 * 224 * 4;
+
+    this.io.act_real_inference = true;
+    this.io.servo_tracking = true;
+    let inferCalls = 0;
+    let lastInferMs = 0;
+    let chunk: Float32Array[] | null = null;
+    let chunkPtr = 0;
+    const ensembleBuf = new Map<number, Float32Array[]>();
+    let routedHoldSteps = 0;
+
+    for (let step = 0; step < maxSteps; step++) {
+      if (this.activeRunAborted) {
+        result.code = 'PLAN_STALE';
+        this.io.servo_tracking = false;
+        return this.finalizeResult(result, startSimTime, startTimeMs, programId);
+      }
+
+      if (chunk === null || chunkPtr >= replanEvery || chunkPtr >= chunk.length) {
+        let cam = step === 0 ? initialCam : null;
+        if (!cam) {
+          onProgress?.(this.getSnapshot());
+          await new Promise((r) => setTimeout(r, 0));
+          cam = await this.requestCameraFrameWithMeta();
+        }
+        if (cam && cam.frame.length >= 2 * singleFrameBytes) {
+          const left = cam.frame.subarray(0, singleFrameBytes);
+          const right = cam.frame.subarray(singleFrameBytes, 2 * singleFrameBytes);
+          const t0 = performance.now();
+          chunk = await this.inferDualActActionChunk(left, right, 224, 224);
+          lastInferMs = Number((performance.now() - t0).toFixed(1));
+          inferCalls++;
+          this.io.act_infer_calls = inferCalls;
+          this.io.act_last_infer_ms = lastInferMs;
+          chunkPtr = 0;
+          for (let off = 0; off < chunk.length; off++) {
+            const arr = ensembleBuf.get(step + off) ?? [];
+            arr.push(chunk[off]);
+            ensembleBuf.set(step + off, arr);
+          }
+        }
+      }
+
+      const act = this.selectEnsembleAction(ensembleBuf, step, chunk, chunkPtr, 14, ensembleK);
+      if (!act) break;
+      chunkPtr++;
+
+      const actArr = Array.from(act);
+      this.targetPositions = actArr.slice();
+      for (let s = 0; s < substepsPerStep; s++) {
+        this.applyMotors(actArr);
+        this.mujoco.mj_step(this.model, this.data);
+        this.stepIo();
+      }
+      this.positions = this.readMotorPositions();
+      result.trajectorySamples = (result.trajectorySamples ?? 0) + 1;
+
+      this.evaluateDualCableProgress(result, isSandbox);
+
+      if (step % 2 === 0) {
+        onProgress?.(this.getSnapshot());
+      }
+      if (
+        result.stagesCompleted.clip1_seated &&
+        result.stagesCompleted.tip_grasped &&
+        result.stagesCompleted.clip2_routed
+      ) {
+        routedHoldSteps++;
+        if (routedHoldSteps >= 10) break;
+      }
+    }
+
+    this.io.servo_tracking = false;
+    onProgress?.(this.getSnapshot());
+
+    if (
+      result.stagesCompleted.clip1_seated &&
+      result.stagesCompleted.tip_grasped &&
+      result.stagesCompleted.clip2_routed
+    ) {
+      result.success = true;
+      return this.finalizeResult(result, startSimTime, startTimeMs, programId);
+    }
+
+    result.code = result.stagesCompleted.clip1_seated ? 'INVALID_COMMAND' : 'NOT_HOLDING';
+    result.message =
+      `Real dual-cam ACT-lite ONNX rollout finished ${inferCalls} inferences (clip1_seated=${Boolean(result.stagesCompleted.clip1_seated)}, tip_grasped=${Boolean(result.stagesCompleted.tip_grasped)}, clip2_routed=${Boolean(result.stagesCompleted.clip2_routed)}).`;
+    return this.finalizeResult(result, startSimTime, startTimeMs, programId);
   }
 
   /**
@@ -9696,7 +10374,7 @@ export class PhysicsEngineWorker {
     this.currentConfig = config;
     try {
       const planRes = this.armdCore.planCartesianSync({
-        q0_motor: this.positions.slice(0, this.idx.dof),
+        q0_motor: this.positions.slice(0, this.idx!.dof),
         goal: { xyz, rpy: goalRpy },
         speed_scale: config.speedScale,
         speed_mps: Math.min(0.15, config.linearSpeedMps || 0.05),
@@ -9723,13 +10401,13 @@ export class PhysicsEngineWorker {
         const sample = this.armdCore.samplePathSync(planRes.path_id, t);
         if (sample.ok && sample.q_motor) {
           const q = sample.q_motor.slice();
-          while (q.length < this.idx.dof) {
+          while (q.length < this.idx!.dof) {
             q.push(this.positions[q.length]);
           }
-          if (this.targetPositions && this.targetPositions.length >= this.idx.dof) {
-            q[this.idx.dof - 1] = this.targetPositions[this.idx.dof - 1];
+          if (this.targetPositions && this.targetPositions.length >= this.idx!.dof) {
+            q[this.idx!.dof - 1] = this.targetPositions[this.idx!.dof - 1];
           } else {
-            q[this.idx.dof - 1] = this.positions[this.idx.dof - 1];
+            q[this.idx!.dof - 1] = this.positions[this.idx!.dof - 1];
           }
           this.stepSimulation(q, dt);
           if (onStep) {
@@ -9756,8 +10434,9 @@ export class PhysicsEngineWorker {
     fastForward = false
   ): Promise<void> {
     const cur = this.positions.slice();
+    const dof = this.idx!.dof;
     const maxDelta = cur.reduce((mx, c, j) => {
-      if (j === this.idx.dof - 1 && targetQ.length < this.idx.dof) return mx;
+      if (j === dof - 1 && targetQ.length < dof) return mx;
       return Math.max(mx, Math.abs((targetQ[j] ?? c) - c));
     }, 0);
     const baseSteps = Math.max(10, Math.round(30 * (1.0 / Math.max(0.1, speedScale))));
@@ -9773,7 +10452,7 @@ export class PhysicsEngineWorker {
       const t = i / steps;
       const frac = t * t * t * (10 - 15 * t + 6 * t * t);
       const q = cur.map((c, j) => {
-        if (j === this.idx.dof - 1 && targetQ.length < this.idx.dof && this.targetPositions) {
+        if (j === dof - 1 && targetQ.length < dof && this.targetPositions) {
           return this.targetPositions[j];
         }
         return c + frac * ((targetQ[j] ?? c) - c);
@@ -9940,8 +10619,8 @@ export class PhysicsEngineWorker {
 
     this.positions = this.readMotorPositions();
 
-    // 2. Call armd guard step synchronously
-    if (this.armdCore) {
+    // 2. Call armd guard step synchronously (single-arm 6/7-DOF profile)
+    if (this.armdCore && !ix.isDualArm) {
       const torques: number[] = [];
       for (let i = 0; i < ix.dof; i++) {
         const act = ix.acts.find((a: any) => a.jIdx === i);
@@ -10006,6 +10685,20 @@ export class PhysicsEngineWorker {
     const q = this.readMotorPositions();
     this.lastExtra = new Array(ix.dof).fill(0);
     for (const dof of ix.dofAdr) d.qfrc_applied[dof] = 0;
+
+    if (ix.isDualArm) {
+      for (const act of ix.acts) {
+        const i = act.jIdx;
+        const qt = i < targets.length && Number.isFinite(targets[i]) ? targets[i] : q[i];
+        if (i < 6 || (i >= 7 && i < 13)) {
+          d.qfrc_applied[act.dof] = d.qfrc_bias[act.dof];
+          d.ctrl[act.a] = clamp(18.0 * (qt - q[i]), -4.5, 4.5);
+        } else {
+          d.ctrl[act.a] = clamp(18.0 * (qt - q[i]), -20.0, 20.0);
+        }
+      }
+      return;
+    }
 
     for (const act of ix.acts) {
       const i = act.jIdx;
@@ -10523,7 +11216,7 @@ export class PhysicsEngineWorker {
     }
 
     // Single-jaw grasp detection fallback for gripper clamps
-    if (this.idx.robot === 'so-arm101') {
+    if (this.idx?.robot === 'so-arm101') {
       for (const objName of leftContacts) held.add(objName);
       for (const objName of rightContacts) held.add(objName);
     }
@@ -10547,16 +11240,29 @@ export class PhysicsEngineWorker {
     const objectsRecord: Record<string, any> = {};
     for (const obj of this.objects) {
       if (d) {
-        objectsRecord[obj.name] = {
-          pos: [d.qpos[obj.qadr], d.qpos[obj.qadr + 1], d.qpos[obj.qadr + 2]],
-          quat: [
-            d.qpos[obj.qadr + 3],
-            d.qpos[obj.qadr + 4],
-            d.qpos[obj.qadr + 5],
-            d.qpos[obj.qadr + 6],
-          ],
-          grasped: held.has(obj.name),
-        };
+        const jid = m && m.body_jntadr ? m.body_jntadr[obj.bid] : -1;
+        const isFreeJoint = jid >= 0 && m?.jnt_type?.[jid] === 0;
+        objectsRecord[obj.name] = isFreeJoint
+          ? {
+              pos: [d.qpos[obj.qadr], d.qpos[obj.qadr + 1], d.qpos[obj.qadr + 2]],
+              quat: [
+                d.qpos[obj.qadr + 3],
+                d.qpos[obj.qadr + 4],
+                d.qpos[obj.qadr + 5],
+                d.qpos[obj.qadr + 6],
+              ],
+              grasped: held.has(obj.name),
+            }
+          : {
+              pos: [d.xpos[obj.bid * 3], d.xpos[obj.bid * 3 + 1], d.xpos[obj.bid * 3 + 2]],
+              quat: [
+                d.xquat[obj.bid * 4],
+                d.xquat[obj.bid * 4 + 1],
+                d.xquat[obj.bid * 4 + 2],
+                d.xquat[obj.bid * 4 + 3],
+              ],
+              grasped: held.has(obj.name),
+            };
       }
     }
 
@@ -10627,6 +11333,13 @@ export class PhysicsEngineWorker {
     const ix = this.idx;
     if (!d || !ix) return [];
     const out = new Array(ix.dof);
+    if (ix.isDualArm) {
+      for (let i = 0; i < ix.dof; i++) {
+        const v = d.qpos[ix.qposAdr[i]];
+        out[i] = i === 6 || i === 13 ? v / ix.toolScale : v;
+      }
+      return out;
+    }
     for (let i = 0; i < ix.dof; i++) {
       const v = d.qpos[ix.qposAdr[i]];
       out[i] = ix.robot === 'b601dm' ? (i < 6 ? v - ix.offsets[i] : v / ix.toolScale) : v;
@@ -10664,13 +11377,25 @@ export class PhysicsEngineWorker {
     const robot =
       robotRaw.includes('so101') || robotRaw.includes('so-arm101') ? 'so-arm101' : robotRaw;
 
+    const isDualArm =
+      this.findId(obj.mjOBJ_JOINT.value, 'L_joint1') >= 0 &&
+      this.findId(obj.mjOBJ_JOINT.value, 'R_joint1') >= 0;
+
     const joints: string[] = [];
     let offsets: number[] = [];
     let toolScale = 1.0;
     let armDof = 6;
     let coupledName: string | null = null;
 
-    if (robot === 'so-arm101') {
+    if (isDualArm) {
+      armDof = 12;
+      for (let i = 1; i <= 6; i++) joints.push(`L_joint${i}`);
+      joints.push('L_thin_jaw_left');
+      for (let i = 1; i <= 6; i++) joints.push(`R_joint${i}`);
+      joints.push('R_thin_jaw_left');
+      offsets = new Array(14).fill(0);
+      toolScale = DUAL_ARM_JAW_SCALE;
+    } else if (robot === 'so-arm101') {
       armDof = 5;
       joints.push(
         'shoulder_pan',
@@ -10705,26 +11430,52 @@ export class PhysicsEngineWorker {
     const dofAdr = jids.map((j) => (j >= 0 ? m.jnt_dofadr[j] : 0));
     const rightJid = coupledName ? this.findId(obj.mjOBJ_JOINT.value, coupledName) : -1;
 
-    const acts = [];
-    for (let i = 0; i < m.nu; i++) {
-      const trnJ = m.actuator_trnid[i * 2];
-      const jIdx = jids.indexOf(trnJ);
-      const isPos = Math.abs(m.actuator_biasprm[i * 10 + 1]) > 1e-6;
-      acts.push({
-        a: i,
-        name: this.mjName(m.name_actuatoradr, i),
-        trnJ,
-        jIdx: jIdx >= 0 ? jIdx : i,
-        dof: m.jnt_dofadr[trnJ],
-        gear: m.actuator_gear[i * 6] || 1.0,
-        isPos,
-        limLo: m.actuator_ctrllimited?.[i] ? m.actuator_ctrlrange[i * 2] : -Infinity,
-        limHi: m.actuator_ctrllimited?.[i] ? m.actuator_ctrlrange[i * 2 + 1] : Infinity,
-      });
+    const acts: MotorActuatorIndex[] = [];
+    if (isDualArm) {
+      const dualActNames = [
+        'L_m1', 'L_m2', 'L_m3', 'L_m4', 'L_m5', 'L_m6', 'L_m7_thin',
+        'R_m1', 'R_m2', 'R_m3', 'R_m4', 'R_m5', 'R_m6', 'R_m7_thin',
+      ];
+      for (let jIdx = 0; jIdx < dualActNames.length; jIdx++) {
+        const actName = dualActNames[jIdx];
+        const a = this.findId(obj.mjOBJ_ACTUATOR.value, actName);
+        if (a < 0) continue;
+        const trnJ = m.actuator_trnid[a * 2];
+        const isPos = Math.abs(m.actuator_biasprm[a * 10 + 1]) > 1e-6;
+        acts.push({
+          a,
+          name: actName,
+          trnJ,
+          jIdx,
+          dof: m.jnt_dofadr[trnJ],
+          gear: m.actuator_gear[a * 6] || 1.0,
+          isPos,
+          limLo: m.actuator_ctrllimited?.[a] ? m.actuator_ctrlrange[a * 2] : -Infinity,
+          limHi: m.actuator_ctrllimited?.[a] ? m.actuator_ctrlrange[a * 2 + 1] : Infinity,
+        });
+      }
+    } else {
+      for (let i = 0; i < m.nu; i++) {
+        const trnJ = m.actuator_trnid[i * 2];
+        const jIdx = jids.indexOf(trnJ);
+        const isPos = Math.abs(m.actuator_biasprm[i * 10 + 1]) > 1e-6;
+        acts.push({
+          a: i,
+          name: this.mjName(m.name_actuatoradr, i),
+          trnJ,
+          jIdx: jIdx >= 0 ? jIdx : i,
+          dof: m.jnt_dofadr[trnJ],
+          gear: m.actuator_gear[i * 6] || 1.0,
+          isPos,
+          limLo: m.actuator_ctrllimited?.[i] ? m.actuator_ctrlrange[i * 2] : -Infinity,
+          limHi: m.actuator_ctrllimited?.[i] ? m.actuator_ctrlrange[i * 2 + 1] : Infinity,
+        });
+      }
     }
 
     this.idx = {
       robot,
+      ...(isDualArm ? { isDualArm: true } : {}),
       armDof,
       dof: joints.length,
       joints,
@@ -10739,17 +11490,23 @@ export class PhysicsEngineWorker {
       acts,
     };
 
-    const tcpSite = tm?.tcp_site || (robot === 'so-arm101' ? 'pinch' : 'tcp');
+    const tcpSite = isDualArm ? 'R_tcp' : (tm?.tcp_site || (robot === 'so-arm101' ? 'pinch' : 'tcp'));
     this.tcpSiteId = this.findId(obj.mjOBJ_SITE.value, tcpSite);
     if (this.tcpSiteId < 0) {
-      this.tcpSiteId = this.findId(obj.mjOBJ_SITE.value, robot === 'so-arm101' ? 'pinch' : 'tcp');
+      this.tcpSiteId = this.findId(
+        obj.mjOBJ_SITE.value,
+        isDualArm ? 'L_tcp' : robot === 'so-arm101' ? 'pinch' : 'tcp'
+      );
       if (this.tcpSiteId < 0 && robot === 'so-arm101') {
         this.tcpSiteId = this.findId(obj.mjOBJ_SITE.value, 'tcp');
       }
     }
 
-    const attachBody = tm?.attach_body || (robot === 'so-arm101' ? 'gripper' : 'end_link');
+    const attachBody = isDualArm ? 'R_end_link' : (tm?.attach_body || (robot === 'so-arm101' ? 'gripper' : 'end_link'));
     this.attachBid = this.findId(obj.mjOBJ_BODY.value, attachBody);
+    if (this.attachBid < 0 && isDualArm) {
+      this.attachBid = this.findId(obj.mjOBJ_BODY.value, 'L_end_link');
+    }
   }
 
   private indexSceneAndWelds(): void {
@@ -10850,6 +11607,8 @@ export class PhysicsEngineWorker {
       'lid_plate',
       'lid_handle',
       'guide_rail',
+      'clip1_wall',
+      'clip2_wall',
       'baseplate_deck',
       'hinge_post',
       'pad',

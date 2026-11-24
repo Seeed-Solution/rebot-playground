@@ -102,6 +102,7 @@ const VALID_TEMPLATE_IDS: readonly SandboxTemplateId[] = [
   'template_so101_pick',
   'template_screwdriver',
   'template_module_assembly',
+  'template_dual_cable',
 ];
 
 const VALID_DIVIDER_HEIGHTS: readonly DividerHeightMm[] = [0, 50, 80, 110];
@@ -223,6 +224,13 @@ const TEMPLATE_CAPABILITIES: Record<SandboxTemplateId, TemplateSandboxCapabiliti
     supportsJitter: true,
     supportsNg: false,
   },
+  template_dual_cable: {
+    maxDividerMm: 80,
+    supportsAoi: false,
+    supportsShuttle: false,
+    supportsJitter: true,
+    supportsNg: false,
+  },
 };
 
 const TEMPLATE_OBSTACLE_LAYOUTS: Record<SandboxTemplateId, TemplateObstacleLayout> = {
@@ -281,6 +289,17 @@ const TEMPLATE_OBSTACLE_LAYOUTS: Record<SandboxTemplateId, TemplateObstacleLayou
     ],
     shuttleCorridorY: null,
   },
+  template_dual_cable: {
+    wallXY: [0.26, -0.01],
+    wallHalfXY: [0.065, 0.004],
+    aoiPos: null,
+    shuttleBasePos: null,
+    bypassWaypoints: [
+      [0.19, -0.06],
+      [0.19, 0.05],
+    ],
+    shuttleCorridorY: null,
+  },
 };
 
 const TEMPLATE_STATION_POINTS: Record<SandboxTemplateId, Array<[number, number, number]>> = {
@@ -294,6 +313,10 @@ const TEMPLATE_STATION_POINTS: Record<SandboxTemplateId, Array<[number, number, 
   template_module_assembly: [
     [0.26, 0.07, 0.028],
     [0.265, 0.07, 0.054],
+  ],
+  template_dual_cable: [
+    [0.27, 0.01, 0.022],
+    [0.27, -0.05, 0.022],
   ],
 };
 
@@ -321,6 +344,8 @@ export function defaultTargetLabelForTemplate(templateId: SandboxTemplateId | st
       return 'screw';
     case 'template_module_assembly':
       return 'joint_bracket';
+    case 'template_dual_cable':
+      return 'cable_plug_tip';
     case 'template_pcb':
     default:
       return 'pcb';
@@ -591,6 +616,7 @@ export function defaultBlocksForTemplate(
         createSandboxBlock('place', tid, { target: 'primary' }),
       ];
     case 'template_module_assembly':
+    case 'template_dual_cable':
       return [
         createSandboxBlock('detect', tid, { vision: 'yolo' }),
         createSandboxBlock('pick', tid),

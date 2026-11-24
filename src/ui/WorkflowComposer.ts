@@ -100,6 +100,18 @@ const CELL_LABELS: Record<string, CellPhaseLabels> = {
       isolate_all: 'wfAssemblyRouteIso',
     },
   },
+  template_dual_cable: {
+    station: {
+      default_process: 'wfAssemblyStationDefault',
+      quick_touch: 'wfAssemblyStationQuick',
+      skip_station: 'wfAssemblyStationSkip',
+    },
+    route: {
+      standard_place: 'wfAssemblyRouteStd',
+      arch_safe: 'wfAssemblyRouteArch',
+      isolate_all: 'wfAssemblyRouteIso',
+    },
+  },
 };
 
 const STATION_MODES: WorkflowStationMode[] = ['default_process', 'quick_touch', 'skip_station'];
