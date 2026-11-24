@@ -41,7 +41,7 @@ const DEFAULT_TOOLS_DIR = path.resolve('../rebot-companion/rebot_companion/scene
 const TOOLS_DIR = path.resolve(process.env.REBOT_TOOLS_DIR || DEFAULT_TOOLS_DIR);
 const DEFAULT_ARMD_BIN = path.resolve('../rebot-armd-public/target/debug/armd');
 const ARMD_BIN = path.resolve(process.env.ARMD_BIN || DEFAULT_ARMD_BIN);
-const SYNCED_B601_TOOL_IDS = ['screwdriver', 'wide_cup_gripper', 'soft_finray_gripper', 'suction'];
+const SYNCED_B601_TOOL_IDS = ['screwdriver', 'wide_cup_gripper', 'soft_finray_gripper', 'thin_compliant_gripper', 'suction'];
 const TOOL_DIGEST_RE = /^v1:[0-9a-f]{64}$/;
 
 export function normalizeRobotAlias(rawRobotId) {

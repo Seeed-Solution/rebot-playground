@@ -800,6 +800,98 @@ export const EXTENDED_LEVELS: ExtendedLevelSpec[] = [
       requireNoHold: true,
     },
   },
+  {
+    id: 'level8_assembly',
+    index: 8,
+    titleZh: '第八关：精密模块对插与合盖压锁（ACT 策略）',
+    titleEn: 'Level 8: Precision Module Assembly & Latch (ACT Policy)',
+    subtitleZh: '端到端模仿学习 (ACT) · 3mm 薄壁柔性指 + 24 步动作块',
+    subtitleEn: 'End-to-End Imitation Learning (ACT) · 3mm Thin Compliant Tips + 24-Step Chunking',
+    industrialScenarioZh:
+      '电子模组精密装配工位：从蓝色分区料盘中抓起随机偏移的橙色 U 形模块，精准对插进白色导向治具，再以非抓握接触弧度拨下并压紧铰链锁盖（红灯变绿灯）。',
+    industrialScenarioEn:
+      'Precision electronics module assembly cell: pick a randomly offset orange U-bracket from the partitioned tray, mate it into the guided fixture, then flip and press shut the hinged locking cover (LED red -> green).',
+    siGuide: {
+      phase: 'cell',
+      problemZh:
+        '盲抓固定点位与普通宽爪无法同时应对「料盘随机偏移抓取 + 窄缝导轨对插 + 非抓握合盖拨动」三段连续接触作业。',
+      problemEn:
+        'Blind fixed waypoints and stock jaws fail across the 3-stage contact chain: randomized tray grasp, tight-rail mating, and non-prehensile hinged cover flip.',
+      focusZh:
+        '01 末端换装「薄壁柔性精密指」（3mm TPU 避让导轨），02 视觉切至「ONNX 闭环视觉伺服 (ACT)」启用 24 步 Action Chunking。',
+      focusEn:
+        'Switch Slot 01 to Thin Compliant Tips (3mm TPU rail clearance) and Slot 02 to ONNX Visual Servo (ACT) with 24-step Action Chunking.',
+      goalZh:
+        '依次完成抓取 (module_grasped) → 导轨对插 (module_mated) → 拨合铰链锁盖并点亮绿灯 (latch_closed)。',
+      goalEn:
+        'Complete all 3 stages: grasp (module_grasped) -> rail mating (module_mated) -> flip & latch cover until green LED (latch_closed).',
+      takeawayZh:
+        '规则程序难以对铰链翻盖的连续接触弧度建模；轻量化 ACT-lite (MobileNetV3-Small + 24 步动作块) 可直接从单目腕部画面输出平滑关节轨迹，且适配 1 TOPS SG2002 端侧部署。',
+      takeawayEn:
+        'Rule scripts struggle with non-prehensile hinge contact arcs; ACT-lite (MobileNetV3-Small + 24-step action chunking) predicts smooth joint trajectories from a single wrist camera and fits on a 1 TOPS SG2002.',
+      realScenesZh: '消费电子模块装配、传感器/舵机外壳卡扣锁合、电池包翻盖治具作业。',
+      realScenesEn: 'Consumer electronics module assembly, actuator housing mating, and hinged fixture latching.',
+      sandboxTemplateId: 'template_module_assembly',
+    },
+    objectivesZh: [
+      '选配 3mm 薄壁柔性精密指，避免宽指干涉治具导轨并稳定夹持 U 形模块',
+      '启用 ACT-lite 端到端闭环视觉策略（Action Chunking = 24）适应料盘随机偏移',
+      '依次完成抓取、导轨对插与铰链合盖压锁三阶段，触发治具绿灯',
+    ],
+    objectivesEn: [
+      'Equip 3mm Thin Compliant Tips for rail clearance and compliant bracket grip',
+      'Enable ACT-lite closed-loop policy (Action Chunking = 24) for randomized tray poses',
+      'Complete grasp, rail mating, and hinged cover flip-and-press until the fixture LED turns green',
+    ],
+    hintsZh: [
+      '当前默认使用盲抓 + 原厂标准二指爪，会在随机偏移或窄缝导轨处失败。',
+      '切换「薄壁柔性精密指」并启用「ONNX 闭环视觉伺服」即可运行训练好的 ACT-lite 策略。',
+    ],
+    hintsEn: [
+      'The default blind mode + stock jaws fail on tray pose offsets and tight fixture rails.',
+      'Select Thin Compliant Tips and ONNX Visual Servo to run the trained ACT-lite policy.',
+    ],
+    bundlePath: './bundles/template_module_assembly/bundle.json',
+    unlockedSlots: ['tool', 'vision', 'motion'],
+    autoOpenSlot: 'tool',
+    initialConfig: {
+      programId: 'level8_assembly',
+      robot: 'b601dm',
+      toolId: 'default',
+      visionPreset: 'blind',
+      visionPipeline: presetToPipeline('blind'),
+      speedScale: 0.35,
+      linearSpeedMps: 0.05,
+      keepoutActive: true,
+      collisionGuard: true,
+      policyEnabled: false,
+    },
+    recommendedConfig: {
+      programId: 'level8_assembly',
+      robot: 'b601dm',
+      toolId: 'thin_compliant_gripper',
+      visionPreset: 'closed_loop',
+      visionPipeline: presetToPipeline('closed_loop'),
+      speedScale: 0.35,
+      linearSpeedMps: 0.05,
+      keepoutActive: true,
+      collisionGuard: true,
+      policyEnabled: true,
+    },
+    controls: {
+      toolSelector: true,
+      visionSelector: true,
+      policyToggle: true,
+      speedSliders: true,
+      collisionGuard: true,
+    },
+    passCriteria: {
+      maxCycleTimeS: 180.0,
+      requireTaskCompleted: true,
+      requireNoCollision: true,
+      requireNoHold: true,
+    },
+  },
 ];
 
 export const ALL_LEVELS: LevelSpec[] = [...LEVELS, ...EXTENDED_LEVELS];
@@ -898,6 +990,32 @@ export const SANDBOX_TEMPLATES: SandboxTemplateSpec[] = [
       linearSpeedMps: 0.04,
       keepoutActive: true,
       collisionGuard: true,
+    },
+  },
+  {
+    id: 'template_module_assembly',
+    nameZh: '精密模块对插与合盖压锁工作站 (ACT)',
+    nameEn: 'Modular Bracket Assembly & Latch Cell (ACT)',
+    shortNameZh: 'ACT 精密装配',
+    shortNameEn: 'ACT Assembly',
+    descriptionZh:
+      '三阶段端到端模仿学习装配场景：随机料盘抓取橙色 U 形模块 → 白色导轨治具对插 → 非抓握拨合铰链锁盖并点亮绿灯，支持 3mm 薄壁柔性精密指与 ACT-lite 动作块策略。',
+    descriptionEn:
+      '3-stage ACT imitation-learning assembly cell: randomized tray bracket grasp -> guided fixture mating -> non-prehensile hinged cover flip & press with LED feedback.',
+    bundlePath: './bundles/template_module_assembly/bundle.json',
+    robot: 'b601dm',
+    defaultTool: 'thin_compliant_gripper',
+    recommendedTools: ['thin_compliant_gripper', 'soft_finray_gripper', 'default'],
+    initialConfig: {
+      programId: 'template_module_assembly',
+      toolId: 'thin_compliant_gripper',
+      visionPreset: 'closed_loop',
+      visionPipeline: presetToPipeline('closed_loop'),
+      speedScale: 0.35,
+      linearSpeedMps: 0.05,
+      keepoutActive: true,
+      collisionGuard: true,
+      policyEnabled: true,
     },
   },
 ];
@@ -1545,6 +1663,19 @@ export function computeFeasibilityAndBom(
       reasonZh: '数控定扭矩旋转主轴，支持螺丝吸附与拧紧到位检测',
       reasonEn: 'Precision torque-controlled spindle for automated screw driving',
     });
+  } else if (config.toolId === 'thin_compliant_gripper') {
+    bom.push({
+      category: 'End-Effector',
+      sku: 'SEEED-EE-TCG01',
+      nameZh: '3mm 薄壁高摩擦柔性 TPU 精密指尖套件',
+      nameEn: '3mm Thin Compliant High-Friction TPU Finger Tip Kit',
+      qty: 1,
+      unitPriceRmb: 420,
+      unitPriceUsd: 59,
+      required: true,
+      reasonZh: '3mm 超薄柔性指尖兼顾治具导轨窄缝避让与高摩擦柔性夹持，适配精密对插与非抓握合盖作业',
+      reasonEn: '3mm slim compliant TPU tips provide tight fixture clearance and high-friction grip for precision mating and cover flipping',
+    });
   } else {
     bom.push({
       category: 'End-Effector',
@@ -1567,6 +1698,8 @@ export function computeFeasibilityAndBom(
     visionPipe.detector !== 'none' ||
     (levelOrTemplate &&
       (levelOrTemplate.id === 'level5_policy' ||
+        levelOrTemplate.id === 'level8_assembly' ||
+        levelOrTemplate.id === 'template_module_assembly' ||
         levelOrTemplate.id === 'level4_inspection' ||
         levelOrTemplate.id === 'level2_vision'));
   if (robot !== 'so-arm101') {

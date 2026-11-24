@@ -931,7 +931,9 @@ export function renderSandboxPython38Script(params: {
         ? [0.23, -0.025, 0.022]
         : templateId === 'template_so101_pick'
           ? [0.22, -0.068, 0.015]
-          : [0.23, -0.14, 0.018];
+          : templateId === 'template_module_assembly'
+            ? [0.25, -0.09, 0.025]
+            : [0.23, -0.14, 0.018];
   const stationXyz: [number, number, number] =
     templateId === 'template_coffee'
       ? [0.32, 0.088, 0.058]
@@ -939,7 +941,9 @@ export function renderSandboxPython38Script(params: {
         ? [0.27, 0.025, 0.022]
         : templateId === 'template_so101_pick'
           ? [0.22, 0.01, 0.085]
-          : [0.27, 0.01, 0.03];
+          : templateId === 'template_module_assembly'
+            ? [0.26, 0.07, 0.028]
+            : [0.27, 0.01, 0.03];
   const primaryXyz: [number, number, number] =
     templateId === 'template_coffee'
       ? [0.255, -0.14, 0.05]
@@ -947,7 +951,9 @@ export function renderSandboxPython38Script(params: {
         ? [0.25, 0.0, 0.09]
         : templateId === 'template_so101_pick'
           ? [0.22, 0.08, 0.045]
-          : [0.26, 0.14, 0.03];
+          : templateId === 'template_module_assembly'
+            ? [0.265, 0.07, 0.054]
+            : [0.26, 0.14, 0.03];
   const ngBinXyz: [number, number, number] = [0.16, 0.14, 0.03];
 
   const hasNgPlace = blocks.some((b) => b.kind === 'place' && b.target === 'ng_bin');

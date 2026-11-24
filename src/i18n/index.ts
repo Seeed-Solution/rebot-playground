@@ -33,6 +33,8 @@ const STRINGS = {
   toolScrewdriverTip: { zh: '专用定扭锁付工具，仅用于拧螺丝，不可搬运工件', en: 'Dedicated torque fastening; cannot pick or carry parts' },
   toolSoftFinray: { zh: 'FinRay 柔性夹爪', en: 'Soft FinRay Gripper' },
   toolSoftFinrayTip: { zh: '柔性自适应异形/易碎件（果蔬等）；对无支撑薄壁软杯仍有挤压风险', en: 'Adaptive soft fingers for irregular/fragile items; may still deform thin cups' },
+  toolThinCompliant: { zh: '薄壁柔性精密指', en: 'Thin Compliant Tips' },
+  toolThinCompliantTip: { zh: '3mm 薄壁高摩擦 TPU 精密指尖，专为紧密治具对插与非抓握合盖拨动设计', en: '3mm thin high-friction TPU tips for tight-clearance fixture mating and hinged latch flipping' },
   toolUnavailable: { zh: '当前方案未提供该工具包', en: 'Tool pack not available in this cell' },
   speedScale: { zh: '关节速度比例', en: 'Joint Speed Scale' },
   speedScaleTip: { zh: '> 0.5 时伺服跟踪误差与碰撞风险上升', en: 'Above 0.5 raises following-error and collision risk' },
@@ -399,6 +401,13 @@ const STRINGS = {
   wfScrewRouteStd: { zh: '标准下料', en: 'Standard Out' },
   wfScrewRouteArch: { zh: '高拱避障放料', en: 'High-Arc Safe' },
   wfScrewRouteIso: { zh: '全转隔离仓', en: 'Quarantine All' },
+
+  wfAssemblyStationDefault: { zh: '导轨对插 + 合盖压锁', en: 'Mate + Flip Latch' },
+  wfAssemblyStationQuick: { zh: '快速对插不压锁', en: 'Quick Mate Only' },
+  wfAssemblyStationSkip: { zh: '跳过装配直通', en: 'Skip Assembly' },
+  wfAssemblyRouteStd: { zh: '压锁绿灯完成', en: 'Latch & Verify LED' },
+  wfAssemblyRouteArch: { zh: '高抬安全越障', en: 'High-Arc Clear' },
+  wfAssemblyRouteIso: { zh: '不合格件隔离', en: 'Quarantine Part' },
 
   wfSo101StationDefault: { zh: '暂存台停顿', en: 'Staging Dwell' },
   wfSo101StationQuick: { zh: '快速中转 0.4s', en: 'Quick Stage 0.4s' },

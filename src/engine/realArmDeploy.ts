@@ -961,6 +961,8 @@ export function armdSceneManifestToCustomAsset(
     }
     if (robot === 'so-arm101') {
       baseTemplateId = 'template_so101_pick';
+    } else if (toolId.includes('thin_compliant') || rawId.includes('assembly')) {
+      baseTemplateId = 'template_module_assembly';
     } else if (toolId.includes('screwdriver') || rawId.includes('screw')) {
       baseTemplateId = 'template_screwdriver';
     } else if (toolId.includes('suction') || rawId.includes('pcb') || ioText.includes('vacuum') || ioText.includes('fixture')) {

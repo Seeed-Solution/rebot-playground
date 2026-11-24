@@ -215,8 +215,8 @@ async function withMockDom<T>(fn: (body: MockDomNode) => Promise<T> | T): Promis
 }
 
 describe('SI Onboarding, Pre-Selection Guidance & BOM Quote Conversion', () => {
-  it('defines complete bilingual siGuide for all 7 levels without spoiling L1 answer or using banned word', () => {
-    expect(ALL_LEVELS).toHaveLength(7);
+  it('defines complete bilingual siGuide for all 8 levels without spoiling L1 answer or using banned word', () => {
+    expect(ALL_LEVELS).toHaveLength(8);
 
     const expectedPhases: Record<string, 'hardware' | 'cell' | 'deploy'> = {
       level1_coffee: 'hardware',
@@ -226,6 +226,7 @@ describe('SI Onboarding, Pre-Selection Guidance & BOM Quote Conversion', () => {
       level5_policy: 'cell',
       level6_so101: 'deploy',
       level7_safety: 'deploy',
+      level8_assembly: 'cell',
     };
 
     for (const lv of ALL_LEVELS) {
@@ -303,6 +304,7 @@ describe('SI Onboarding, Pre-Selection Guidance & BOM Quote Conversion', () => {
             'tool-select-suction',
             'tool-select-screwdriver',
             'tool-select-soft_finray_gripper',
+            'tool-select-thin_compliant_gripper',
             'tool-select-custom_unknown_tool',
           ]);
 

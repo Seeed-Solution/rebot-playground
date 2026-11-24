@@ -101,6 +101,7 @@ const VALID_TEMPLATE_IDS: readonly SandboxTemplateId[] = [
   'template_pcb',
   'template_so101_pick',
   'template_screwdriver',
+  'template_module_assembly',
 ];
 
 const VALID_DIVIDER_HEIGHTS: readonly DividerHeightMm[] = [0, 50, 80, 110];
@@ -215,6 +216,13 @@ const TEMPLATE_CAPABILITIES: Record<SandboxTemplateId, TemplateSandboxCapabiliti
     supportsJitter: true,
     supportsNg: true,
   },
+  template_module_assembly: {
+    maxDividerMm: 80,
+    supportsAoi: false,
+    supportsShuttle: false,
+    supportsJitter: true,
+    supportsNg: false,
+  },
 };
 
 const TEMPLATE_OBSTACLE_LAYOUTS: Record<SandboxTemplateId, TemplateObstacleLayout> = {
@@ -262,6 +270,17 @@ const TEMPLATE_OBSTACLE_LAYOUTS: Record<SandboxTemplateId, TemplateObstacleLayou
     ],
     shuttleCorridorY: null,
   },
+  template_module_assembly: {
+    wallXY: [0.26, -0.01],
+    wallHalfXY: [0.065, 0.004],
+    aoiPos: null,
+    shuttleBasePos: null,
+    bypassWaypoints: [
+      [0.19, -0.06],
+      [0.19, 0.05],
+    ],
+    shuttleCorridorY: null,
+  },
 };
 
 const TEMPLATE_STATION_POINTS: Record<SandboxTemplateId, Array<[number, number, number]>> = {
@@ -272,6 +291,10 @@ const TEMPLATE_STATION_POINTS: Record<SandboxTemplateId, Array<[number, number, 
   ],
   template_screwdriver: [[0.27, 0.025, 0.022]],
   template_so101_pick: [[0.22, 0.01, 0.11]],
+  template_module_assembly: [
+    [0.26, 0.07, 0.028],
+    [0.265, 0.07, 0.054],
+  ],
 };
 
 const VISION_MODE_TO_PICK_VISION: Record<SandboxVisionMode, WorkflowPickVision> = {
@@ -296,6 +319,8 @@ export function defaultTargetLabelForTemplate(templateId: SandboxTemplateId | st
       return 'cube';
     case 'template_screwdriver':
       return 'screw';
+    case 'template_module_assembly':
+      return 'joint_bracket';
     case 'template_pcb':
     default:
       return 'pcb';
@@ -563,6 +588,13 @@ export function defaultBlocksForTemplate(
         createSandboxBlock('detect', tid, { vision: 'yolo' }),
         createSandboxBlock('pick', tid),
         createSandboxBlock('via', tid, { clearance: 'high', viaZ: 0.11 }),
+        createSandboxBlock('place', tid, { target: 'primary' }),
+      ];
+    case 'template_module_assembly':
+      return [
+        createSandboxBlock('detect', tid, { vision: 'yolo' }),
+        createSandboxBlock('pick', tid),
+        createSandboxBlock('station', tid, { station: 'dwell', dwellS: 1.0 }),
         createSandboxBlock('place', tid, { target: 'primary' }),
       ];
   }

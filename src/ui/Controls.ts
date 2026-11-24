@@ -43,6 +43,7 @@ export const TOOL_LABEL_KEYS: Record<string, StringKey> = {
   suction: 'toolSuction',
   screwdriver: 'toolScrewdriver',
   soft_finray_gripper: 'toolSoftFinray',
+  thin_compliant_gripper: 'toolThinCompliant',
 };
 
 export const TOOL_TIP_KEYS: Record<string, StringKey> = {
@@ -51,6 +52,7 @@ export const TOOL_TIP_KEYS: Record<string, StringKey> = {
   suction: 'toolSuctionTip',
   screwdriver: 'toolScrewdriverTip',
   soft_finray_gripper: 'toolSoftFinrayTip',
+  thin_compliant_gripper: 'toolThinCompliantTip',
 };
 
 export const TOOLS: Array<{ id: string; label: StringKey }> = [
@@ -59,6 +61,7 @@ export const TOOLS: Array<{ id: string; label: StringKey }> = [
   { id: 'suction', label: 'toolSuction' },
   { id: 'screwdriver', label: 'toolScrewdriver' },
   { id: 'soft_finray_gripper', label: 'toolSoftFinray' },
+  { id: 'thin_compliant_gripper', label: 'toolThinCompliant' },
 ];
 
 export interface ControlsOptions {

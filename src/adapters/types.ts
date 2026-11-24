@@ -13,6 +13,7 @@ export type ToolId =
   | 'suction'
   | 'screwdriver'
   | 'soft_finray_gripper'
+  | 'thin_compliant_gripper'
   | string;
 
 export interface ToolArmdDynamicsSpec {
@@ -215,7 +216,8 @@ export type SandboxTemplateId =
   | 'template_coffee'
   | 'template_pcb'
   | 'template_so101_pick'
-  | 'template_screwdriver';
+  | 'template_screwdriver'
+  | 'template_module_assembly';
 
 export type DividerHeightMm = 0 | 50 | 80 | 110;
 export type ShuttleMode = 'off' | 'normal' | 'fast';

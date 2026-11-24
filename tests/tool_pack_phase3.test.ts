@@ -4198,7 +4198,7 @@ describe('Phase 3: Canonical Tool Digest, Bundle Sync, Dynamic Controls, Live Id
     try {
       const scriptPath = path.resolve(process.cwd(), 'scripts/sync_tool_packs_and_bundles.mjs');
       const stubToolsDir = path.join(tmpRoot, 'tools');
-      for (const tid of ['screwdriver', 'wide_cup_gripper', 'soft_finray_gripper', 'suction']) {
+      for (const tid of ['screwdriver', 'wide_cup_gripper', 'soft_finray_gripper', 'thin_compliant_gripper', 'suction']) {
         const d = path.join(stubToolsDir, tid);
         fs.mkdirSync(d, { recursive: true });
         fs.writeFileSync(

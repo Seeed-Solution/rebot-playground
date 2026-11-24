@@ -140,6 +140,8 @@ function getSandboxBasePoints(templateId: SandboxTemplateId): SandboxBaseControl
       return { pick: [0.23, -0.025, 0.022], place: [0.27, 0.025, 0.022], ng: [0.16, 0.14, 0.03] };
     case 'template_so101_pick':
       return { pick: [0.22, -0.068, 0.015], place: [0.22, 0.08, 0.045], ng: [0.16, 0.14, 0.045] };
+    case 'template_module_assembly':
+      return { pick: [0.25, -0.09, 0.025], place: [0.26, 0.07, 0.032], ng: [0.16, 0.14, 0.035] };
     case 'template_pcb':
     default:
       return { pick: [0.23, -0.14, 0.018], place: [0.26, 0.14, 0.03], ng: [0.16, 0.14, 0.03] };

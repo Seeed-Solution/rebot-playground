@@ -542,7 +542,7 @@ export function buildAuthenticReCameraUnit(tools: ToolAssets, bag: ResourceBag, 
   return root;
 }
 
-type ToolKind = 'default' | 'wide_cup_gripper' | 'suction' | 'screwdriver' | 'soft_finray_gripper';
+type ToolKind = 'default' | 'wide_cup_gripper' | 'suction' | 'screwdriver' | 'soft_finray_gripper' | 'thin_compliant_gripper';
 
 export class B601RobotVisual {
   /** Robot root in MuJoCo world coordinates (add under the Z-up root group). */
@@ -680,7 +680,8 @@ export class B601RobotVisual {
       toolId === 'wide_cup_gripper' ||
       toolId === 'suction' ||
       toolId === 'screwdriver' ||
-      toolId === 'soft_finray_gripper'
+      toolId === 'soft_finray_gripper' ||
+      toolId === 'thin_compliant_gripper'
         ? toolId
         : 'default';
     this.kind = kind;
@@ -700,7 +701,9 @@ export class B601RobotVisual {
             ? this.buildSuction()
             : kind === 'soft_finray_gripper'
               ? this.buildSoftFinray()
-              : this.buildScrewdriver();
+              : kind === 'thin_compliant_gripper'
+                ? this.buildThinCompliant()
+                : this.buildScrewdriver();
       this.tools.set(kind, built);
     }
     this.tools.forEach((objs, k) => objs.forEach((o) => (o.visible = k === kind)));
@@ -848,6 +851,35 @@ export class B601RobotVisual {
       ] as const) {
         g.add(capScrew(b, steel, socket, new THREE.Vector3(x, side * y, 0.01675), upZ, 0.0023, 0.0014));
       }
+      out.push(this.attach(link, g, name));
+    }
+    return out;
+  }
+
+  /**
+   * 3 mm thin compliant TPU parallel tips bolted onto each B601 rail carriage for tight-clearance bracket mating
+   * and non-prehensile hinged cover flipping.
+   */
+  private buildThinCompliant(): THREE.Object3D[] {
+    const b = this.bag;
+    const mountMat = b.mat(std(0x232933, 0.35, 0.45));
+    const bladeMat = b.mat(
+      new THREE.MeshPhysicalMaterial({
+        color: 0x1ea870,
+        metalness: 0.0,
+        roughness: 0.48,
+        sheen: 0.3,
+        sheenColor: new THREE.Color(0x6ee7b7),
+      })
+    );
+    const out: THREE.Object3D[] = [];
+    for (const [link, name, side] of [
+      ['left_finger', 'tool_thin_compliant_left', 1],
+      ['right_finger', 'tool_thin_compliant_right', -1],
+    ] as const) {
+      const g = new THREE.Group();
+      g.add(mesh(b.geo(rbox(0.018, 0.008, 0.014, 0.0015)), mountMat, -0.028, side * 0.004, 0));
+      g.add(mesh(b.geo(rbox(0.056, 0.0032, 0.013, 0.0008)), bladeMat, 0.006, side * 0.0022, 0));
       out.push(this.attach(link, g, name));
     }
     return out;

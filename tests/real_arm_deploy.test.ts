@@ -7599,9 +7599,9 @@ describe('P1-4: L1 3-Step Interactive OnboardingTour', () => {
 describe('P1-4: Campaign Levels L6 (SO-ARM101) & L7 (Real-Arm Safety Rehearsal)', () => {
   it('keeps LEVELS backward-compatible (L1-L5) while exposing L6 and L7 in ALL_LEVELS & getLevel()', () => {
     expect(LEVELS).toHaveLength(5);
-    expect(EXTENDED_LEVELS).toHaveLength(2);
-    expect(ALL_LEVELS).toHaveLength(7);
-    expect(ALL_LEVELS.map((l) => l.index)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    expect(EXTENDED_LEVELS).toHaveLength(3);
+    expect(ALL_LEVELS).toHaveLength(8);
+    expect(ALL_LEVELS.map((l) => l.index)).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
     expect(getLevel(6)?.id).toBe('level6_so101');
     expect(getLevel('6')?.id).toBe('level6_so101');
     expect(getLevel('level6_so101')?.index).toBe(6);
