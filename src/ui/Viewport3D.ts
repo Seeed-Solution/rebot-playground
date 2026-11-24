@@ -88,6 +88,23 @@ function isArmGeom(m: GeomMeta): boolean {
   return ARM_BODIES.has(m.bodyName || '') || ARM_GEOM_RE.test(m.name || '');
 }
 
+function isDualArmGeom(m: GeomMeta): boolean {
+  const body = m.bodyName || '';
+  const name = m.name || '';
+  return (
+    body.startsWith('L_') ||
+    body.startsWith('R_') ||
+    name.startsWith('L_') ||
+    name.startsWith('R_')
+  );
+}
+
+const DUAL_ARM_READY_POSE = [
+  -0.434031, -1.868495, -2.272927, 1.972468, -0.000801, -0.435204, -2.6,
+  0.389782, -1.893919, -2.308503, 1.981748, 0.000265, 0.387505, -2.6,
+];
+const DUAL_ARM_BASE_Y_M = 0.165;
+
 interface RawGeom {
   meta: GeomMeta;
   mesh: THREE.Mesh;
@@ -166,7 +183,10 @@ export class Viewport3D {
   private baseUrl = '';
   private ctx: ViewportContext = { robot: 'b601dm', sceneId: '', toolId: 'default' };
   private sceneRobot: RobotId | 'unknown' = 'b601dm';
+  private isDualArm = false;
   private robotVisual: B601RobotVisual | null = null;
+  private dualRobotVisuals: [B601RobotVisual, B601RobotVisual] | null = null;
+  private b601Assets: Awaited<ReturnType<typeof loadB601Assets>> | null = null;
   private robotLoading = false;
   private robotLoadFailed = false;
   private lastSnap: SimSnapshot | null = null;
@@ -389,7 +409,14 @@ export class Viewport3D {
     if (this.lastRender > 0) this.trackFrameTime(elapsed);
     const dt = this.lastRender > 0 ? Math.min(0.1, elapsed / 1000) : 0;
     this.lastRender = now;
-    this.robotVisual?.animate(dt);
+    if (this.isDualArm) {
+      if (this.dualRobotVisuals) {
+        this.dualRobotVisuals[0].animate(dt);
+        this.dualRobotVisuals[1].animate(dt);
+      }
+    } else {
+      this.robotVisual?.animate(dt);
+    }
     this.sceneVisuals.animate(dt);
     this.stepGhostPulse(dt);
     this.stepFocusTween(now);
@@ -581,24 +608,86 @@ export class Viewport3D {
     this.ctx = { ...ctx };
     this.sceneRobot = ctx.robot;
     this.robotVisual?.setTool(ctx.toolId);
+    if (this.dualRobotVisuals) {
+      this.dualRobotVisuals[0].setTool(ctx.toolId);
+      this.dualRobotVisuals[1].setTool(ctx.toolId);
+    }
     this.ensureRobotVisual();
     this.applyVisibility();
   }
 
+  private applyDualArmPositions(positions: number[]): void {
+    if (!this.dualRobotVisuals || positions.length < 14) return;
+    // Dual-arm MuJoCo joint6 has zero motor offset, whereas B601RobotVisual.setPositions subtracts pi/2.
+    this.dualRobotVisuals[0].setPositions([
+      positions[0],
+      positions[1],
+      positions[2],
+      positions[3],
+      positions[4],
+      positions[5] + Math.PI / 2,
+      positions[6],
+    ]);
+    this.dualRobotVisuals[1].setPositions([
+      positions[7],
+      positions[8],
+      positions[9],
+      positions[10],
+      positions[11],
+      positions[12] + Math.PI / 2,
+      positions[13],
+    ]);
+  }
+
+  private createVisualsFromAssets(assets: Awaited<ReturnType<typeof loadB601Assets>>): void {
+    if (this.isDualArm) {
+      if (!this.dualRobotVisuals) {
+        const left = new B601RobotVisual(assets);
+        const right = new B601RobotVisual(assets);
+        // rootGroup is rotated -pi/2 around X, so local (x, y, z) maps to MuJoCo (x, y, z) -> world (x, z, -y).
+        left.object.position.set(0, DUAL_ARM_BASE_Y_M, 0);
+        right.object.position.set(0, -DUAL_ARM_BASE_Y_M, 0);
+        this.rootGroup.add(left.object, right.object);
+        this.dualRobotVisuals = [left, right];
+        left.setTool(this.ctx.toolId);
+        right.setTool(this.ctx.toolId);
+        if (this.lastSnap && this.lastSnap.positions && this.lastSnap.positions.length >= 14) {
+          this.applyDualArmPositions(this.lastSnap.positions);
+        } else {
+          this.applyDualArmPositions(DUAL_ARM_READY_POSE);
+        }
+      }
+      return;
+    }
+
+    if (!this.robotVisual) {
+      const v = new B601RobotVisual(assets);
+      this.robotVisual = v;
+      this.rootGroup.add(v.object);
+      v.setTool(this.ctx.toolId);
+      if (this.lastSnap) v.applySnapshot(this.lastSnap);
+      else v.setPositions(B601_READY_POSE);
+    }
+  }
+
   private ensureRobotVisual(): void {
-    if (this.robotVisual || this.robotLoading || this.robotLoadFailed || !this.baseUrl) return;
-    if (this.sceneRobot !== 'b601dm') return;
+    if (!this.baseUrl || this.robotLoadFailed) return;
+    if (!this.isDualArm && this.sceneRobot !== 'b601dm') return;
+    if (this.isDualArm ? this.dualRobotVisuals !== null : this.robotVisual !== null) return;
+    if (this.b601Assets) {
+      this.createVisualsFromAssets(this.b601Assets);
+      this.applyVisibility();
+      this.sceneVisuals.refreshParamFx();
+      return;
+    }
+    if (this.robotLoading) return;
     this.robotLoading = true;
     loadB601Assets(this.baseUrl)
       .then((assets) => {
         this.robotLoading = false;
         if (this.disposed) return;
-        const v = new B601RobotVisual(assets);
-        this.robotVisual = v;
-        this.rootGroup.add(v.object);
-        v.setTool(this.ctx.toolId);
-        if (this.lastSnap) v.applySnapshot(this.lastSnap);
-        else v.setPositions(B601_READY_POSE);
+        this.b601Assets = assets;
+        this.createVisualsFromAssets(assets);
         this.applyVisibility();
         this.sceneVisuals.refreshParamFx();
       })
@@ -610,14 +699,31 @@ export class Viewport3D {
   }
 
   private robotVisualActive(): boolean {
-    return this.robotVisual !== null && this.sceneRobot === 'b601dm';
+    return !this.isDualArm && this.robotVisual !== null && this.sceneRobot === 'b601dm';
   }
 
   private applyVisibility(): void {
-    const armHidden = this.robotVisualActive();
-    if (this.robotVisual) this.robotVisual.object.visible = armHidden;
+    if (this.isDualArm) {
+      const dualVisible = this.dualRobotVisuals !== null;
+      if (this.robotVisual) this.robotVisual.object.visible = false;
+      if (this.dualRobotVisuals) {
+        this.dualRobotVisuals[0].object.visible = dualVisible;
+        this.dualRobotVisuals[1].object.visible = dualVisible;
+      }
+      for (const r of this.raw) {
+        r.mesh.visible = !r.sceneHidden && !(dualVisible && r.arm);
+      }
+      return;
+    }
+
+    const singleVisible = this.robotVisualActive();
+    if (this.robotVisual) this.robotVisual.object.visible = singleVisible;
+    if (this.dualRobotVisuals) {
+      this.dualRobotVisuals[0].object.visible = false;
+      this.dualRobotVisuals[1].object.visible = false;
+    }
     for (const r of this.raw) {
-      r.mesh.visible = !r.sceneHidden && !(armHidden && r.arm);
+      r.mesh.visible = !r.sceneHidden && !(singleVisible && r.arm);
     }
   }
 
@@ -626,9 +732,12 @@ export class Viewport3D {
   public rebuildScene(metas: GeomMeta[]): void {
     this.clearGeoms();
     this.clearActualTrail();
+    this.isDualArm =
+      metas.some((m) => m.bodyName === 'L_end_link') &&
+      metas.some((m) => m.bodyName === 'R_end_link');
     // Robot from the geoms when conclusive, else from the context
-    if (metas.some((m) => m.bodyName === 'L_end_link') && metas.some((m) => m.bodyName === 'R_end_link')) {
-      this.sceneRobot = 'unknown';
+    if (this.isDualArm) {
+      this.sceneRobot = 'b601dm';
     } else if (metas.some((m) => m.bodyName === 'link6' || m.bodyName === 'end_link')) {
       this.sceneRobot = 'b601dm';
     } else if (metas.some((m) => /shoulder|so101|gripper/.test(m.bodyName || '') && m.type === 7)) {
@@ -681,7 +790,7 @@ export class Viewport3D {
         pcamMat: material,
         displayMat,
         sceneHidden: hiddenByScene.has(meta.id),
-        arm: this.sceneRobot === 'b601dm' && isArmGeom(meta),
+        arm: this.isDualArm ? isDualArmGeom(meta) : this.sceneRobot === 'b601dm' && isArmGeom(meta),
       });
       if (meta.type === 2 && /led|indicator/.test(meta.name)) {
         this.indicators.push({ name: meta.name, mat: material });
@@ -695,7 +804,10 @@ export class Viewport3D {
     // The snapshot may have arrived before the metas (tool hot-swap): re-apply it when it matches
     const snap = this.lastSnap;
     if (snap && snap.geomPos && snap.geomPos.length === metas.length * 3) this.updateSnapshot(snap);
-    else if (snap && this.robotVisual && this.robotVisualActive()) this.robotVisual.applySnapshot(snap);
+    else if (this.isDualArm && this.dualRobotVisuals) {
+      if (snap && snap.positions && snap.positions.length >= 14) this.applyDualArmPositions(snap.positions);
+      else this.applyDualArmPositions(DUAL_ARM_READY_POSE);
+    } else if (snap && this.robotVisual && this.robotVisualActive()) this.robotVisual.applySnapshot(snap);
     else if (this.robotVisual && this.robotVisualActive()) this.robotVisual.setPositions(B601_READY_POSE);
   }
 
@@ -777,7 +889,11 @@ export class Viewport3D {
         this.appendActualTrailPoint(snap.tcp);
       }
     }
-    if (this.robotVisual && this.robotVisualActive()) this.robotVisual.applySnapshot(snap);
+    if (this.isDualArm && this.dualRobotVisuals && snap.positions && snap.positions.length >= 14) {
+      this.applyDualArmPositions(snap.positions);
+    } else if (this.robotVisual && this.robotVisualActive()) {
+      this.robotVisual.applySnapshot(snap);
+    }
     this.sceneVisuals.update(snap);
     const io = snap.io || {};
     this.updateIndicators(io);
@@ -1218,6 +1334,9 @@ export class Viewport3D {
     if (this.idealRefLine) overlays.push(this.idealRefLine);
     if (this.ghostDot) overlays.push(this.ghostDot);
     if (this.robotVisual) overlays.push(this.robotVisual.object);
+    if (this.dualRobotVisuals) {
+      overlays.push(this.dualRobotVisuals[0].object, this.dualRobotVisuals[1].object);
+    }
     const prevVisible = overlays.map((o) => o.visible);
     const rawVisible = this.raw.map((g) => g.mesh.visible);
     const prevClear = r.getClearColor(new THREE.Color());
@@ -1401,6 +1520,9 @@ export class Viewport3D {
     if (this.idealRefLine) overlays.push(this.idealRefLine);
     if (this.ghostDot) overlays.push(this.ghostDot);
     if (this.robotVisual) overlays.push(this.robotVisual.object);
+    if (this.dualRobotVisuals) {
+      overlays.push(this.dualRobotVisuals[0].object, this.dualRobotVisuals[1].object);
+    }
     const prevVisible = overlays.map((o) => o.visible);
     const rawVisible = this.raw.map((g) => g.mesh.visible);
 
@@ -1488,6 +1610,12 @@ export class Viewport3D {
     for (const r of this.raw) if (r.displayMat !== r.pcamMat) r.displayMat.dispose();
     this.robotVisual?.dispose();
     this.robotVisual = null;
+    if (this.dualRobotVisuals) {
+      this.dualRobotVisuals[0].dispose();
+      this.dualRobotVisuals[1].dispose();
+      this.dualRobotVisuals = null;
+    }
+    this.b601Assets = null;
     this.sceneVisuals.setWristCameraPoseGetter(null);
     this.sceneVisuals.dispose();
     disposeTree(this.scene);

@@ -100,8 +100,8 @@ const COFFEE_BTN_HOVER_Q = [0.5973, -1.3746, -1.2417, 1.1471, 0.0, 1.571, 0.0];
 const JAW_M_PER_RAD = 0.0425 / 5.7;
 const DUAL_ARM_JAW_SCALE = -0.007456140350877194;
 const DUAL_ARM_READY_Q = [
-  -0.5478, -1.6521, -1.2073, 1.1261, 0.0001, -2.1184, -4.5,
-  0.245, -1.51, -1.1456, 1.2064, 0.0001, -1.3256, -4.5,
+  -0.434031, -1.868495, -2.272927, 1.972468, -0.000801, -0.435204, -2.6,
+  0.389782, -1.893919, -2.308503, 1.981748, 0.000265, 0.387505, -2.6,
 ];
 
 export interface DualCameraFramePayload {
@@ -9918,6 +9918,8 @@ export class PhysicsEngineWorker {
       n.startsWith('L_thin_') || n.startsWith('L_jaw_') || n.startsWith('L_finger');
     const isRightTip = (n: string): boolean =>
       n.startsWith('R_thin_') || n.startsWith('R_jaw_') || n.startsWith('R_finger');
+    const isPalmOrEndLink = (n: string): boolean =>
+      n === 'L_palm' || n === 'R_palm' || n === 'L_end_link' || n === 'R_end_link';
     const isClip1 = (n: string): boolean => n.startsWith('clip1_');
     const isClip2 = (n: string): boolean => n.startsWith('clip2_');
     const isTableOrMat = (n: string): boolean => n === 'table' || n === 'esd_mat';
@@ -9934,7 +9936,8 @@ export class PhysicsEngineWorker {
           isClip2(b) ||
           isCable(b) ||
           isLeftTip(b) ||
-          isRightTip(b)
+          isRightTip(b) ||
+          isPalmOrEndLink(b)
         );
       }
       if (isLeftTip(a)) {
@@ -10220,18 +10223,23 @@ export class PhysicsEngineWorker {
 
       const collar = this.getDualGeomPos('cable_collar_mid', [0.24, 0.0185, 0.022]);
       const rInit = this.positions.slice(7, 13);
-      const lInit = this.positions.slice(0, 6);
 
       // Stage 1: Left arm picks `cable_collar_mid` and seats into `clip1` (0.27, 0.01)
-      const lHov = this.planDualArmSide(lInit, 0.165, [collar[0], collar[1], 0.060]);
-      await this.stepDualMotorsTo([...lHov, -4.5, ...rInit, -4.5], 16, onProgress, fastForward, recordStep, result, myGen);
+      const lSeedLow = [-0.5478, -1.6521, -1.2073, 1.1261, 0.0001, -2.1184];
+      const rSeedLow = [0.245, -1.51, -1.1456, 1.2064, 0.0001, -1.3256];
+      const lHov = this.planDualArmSide(lSeedLow, 0.165, [collar[0], collar[1], 0.060]);
+      await this.stepDualMotorsTo([...lHov, -4.5, ...rInit, -2.6], 24, onProgress, fastForward, recordStep, result, myGen);
 
       const lDn = this.planDualArmSide(lHov, 0.165, [collar[0], collar[1], 0.018]);
-      await this.stepDualMotorsTo([...lDn, -4.5, ...rInit, -4.5], 12, onProgress, fastForward, recordStep, result, myGen);
-      await this.stepDualMotorsTo([...lDn, 0.0, ...rInit, -4.5], 12, onProgress, fastForward, recordStep, result, myGen);
+      await this.stepDualMotorsTo([...lDn, -4.5, ...rInit, -2.6], 12, onProgress, fastForward, recordStep, result, myGen);
+      await this.stepDualMotorsTo([...lDn, 0.0, ...rInit, -2.6], 12, onProgress, fastForward, recordStep, result, myGen);
 
-      const lClip1 = this.planDualArmSide(lDn, 0.165, [0.264, 0.024, 0.028]);
-      await this.stepDualMotorsTo([...lClip1, 0.0, ...rInit, -4.5], 20, onProgress, fastForward, recordStep, result, myGen);
+      const lLift = this.planDualArmSide(lDn, 0.165, [collar[0], collar[1], 0.060]);
+      await this.stepDualMotorsTo([...lLift, 0.0, ...rInit, -2.6], 10, onProgress, fastForward, recordStep, result, myGen);
+      const lClip1Abv = this.planDualArmSide(lLift, 0.165, [0.270, 0.010, 0.060]);
+      await this.stepDualMotorsTo([...lClip1Abv, 0.0, ...rInit, -2.6], 12, onProgress, fastForward, recordStep, result, myGen);
+      const lClip1 = this.planDualArmSide(lClip1Abv, 0.165, [0.270, 0.010, 0.020]);
+      await this.stepDualMotorsTo([...lClip1, 0.0, ...rInit, -2.6], 14, onProgress, fastForward, recordStep, result, myGen);
 
       if (!result.stagesCompleted.clip1_seated) {
         if (myGen === this.runGeneration || this.activeRunAborted) {
@@ -10244,8 +10252,8 @@ export class PhysicsEngineWorker {
 
       // Stage 2 & 3: Right arm grasps `cable_plug_tip` and routes into `clip2` (0.27, -0.082)
       const tip = this.getDualGeomPos('cable_plug_tip', [0.245, -0.092, 0.045]);
-      const rHov = this.planDualArmSide(rInit, -0.165, [tip[0], tip[1], 0.075]);
-      await this.stepDualMotorsTo([...lClip1, 0.0, ...rHov, -4.5], 16, onProgress, fastForward, recordStep, result, myGen);
+      const rHov = this.planDualArmSide(rSeedLow, -0.165, [tip[0], tip[1], 0.075]);
+      await this.stepDualMotorsTo([...lClip1, 0.0, ...rHov, -4.5], 24, onProgress, fastForward, recordStep, result, myGen);
 
       const rDn = this.planDualArmSide(rHov, -0.165, [tip[0], tip[1], Math.max(0.018, tip[2])]);
       await this.stepDualMotorsTo([...lClip1, 0.0, ...rDn, -4.5], 12, onProgress, fastForward, recordStep, result, myGen);
@@ -12165,13 +12173,15 @@ export class PhysicsEngineWorker {
         if (m.geom_conaffinity) m.geom_conaffinity[g] = 1;
         continue;
       }
+      // Match env_dual.py B601-DM `main` class collision bitmask (contype=2, conaffinity=1)
+      // on dual-arm link/palm/housing geoms so coarse palm boxes collide with world/cable (contype=1)
+      // without self-exploding against the opposing arm's coarse palm box at the z=0.25m scan pose.
       if (this.idx?.isDualArm && m.geom_contype && m.geom_conaffinity) {
-        if (gname.startsWith('L_') && (m.geom_contype[g] > 0 || m.geom_conaffinity[g] > 0)) {
+        const isArmBody = gname.startsWith('L_') || gname.startsWith('R_');
+        const isFingerTip = /_(thin_(left|right)_(blade|tip)|jaw_|finger_)/.test(gname);
+        if (isArmBody && !isFingerTip && (m.geom_contype[g] > 0 || m.geom_conaffinity[g] > 0)) {
           m.geom_contype[g] = 2;
-          m.geom_conaffinity[g] = 5;
-        } else if (gname.startsWith('R_') && (m.geom_contype[g] > 0 || m.geom_conaffinity[g] > 0)) {
-          m.geom_contype[g] = 4;
-          m.geom_conaffinity[g] = 3;
+          m.geom_conaffinity[g] = 1;
         }
       }
       if (gname.startsWith(CUSTOM_KEEPOUT_GEOM_PREFIX)) {

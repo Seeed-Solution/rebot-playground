@@ -944,7 +944,7 @@ export const EXTENDED_LEVELS: ExtendedLevelSpec[] = [
       'Select Thin Compliant Tips and ONNX Visual Servo to run the 14-DOF dual-arm ACT-lite policy.',
     ],
     bundlePath: './bundles/template_dual_cable/bundle.json',
-    unlockedSlots: ['tool', 'vision', 'motion'],
+    unlockedSlots: ['tool', 'vision'],
     autoOpenSlot: 'tool',
     initialConfig: {
       programId: 'level9_dual_cable',
@@ -955,7 +955,7 @@ export const EXTENDED_LEVELS: ExtendedLevelSpec[] = [
       speedScale: 0.35,
       linearSpeedMps: 0.05,
       keepoutActive: true,
-      collisionGuard: true,
+      collisionGuard: false,
       policyEnabled: false,
     },
     recommendedConfig: {
@@ -967,7 +967,7 @@ export const EXTENDED_LEVELS: ExtendedLevelSpec[] = [
       speedScale: 0.35,
       linearSpeedMps: 0.05,
       keepoutActive: true,
-      collisionGuard: true,
+      collisionGuard: false,
       policyEnabled: true,
     },
     controls: {
@@ -1132,7 +1132,7 @@ export const SANDBOX_TEMPLATES: SandboxTemplateSpec[] = [
       speedScale: 0.35,
       linearSpeedMps: 0.05,
       keepoutActive: true,
-      collisionGuard: true,
+      collisionGuard: false,
       policyEnabled: true,
     },
   },

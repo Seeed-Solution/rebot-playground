@@ -27,6 +27,7 @@ describe('Level 9 & Sandbox template_dual_cable (Dual-Arm 14-DOF ACT-lite)', () 
     expect(EXTENDED_LEVELS.some((l) => l.id === 'level9_dual_cable')).toBe(true);
     expect(ALL_LEVELS.some((l) => l.id === 'level9_dual_cable')).toBe(true);
     expect(getLevel('level9_dual_cable')?.index).toBe(9);
+    expect(getLevel('level9_dual_cable')?.unlockedSlots).toEqual(['tool', 'vision']);
     expect(getLevel(9)?.id).toBe('level9_dual_cable');
 
     expect(SANDBOX_TEMPLATES.some((t) => t.id === 'template_dual_cable')).toBe(true);
@@ -291,17 +292,19 @@ describe('Level 9 & Sandbox template_dual_cable (Dual-Arm 14-DOF ACT-lite)', () 
     const collar = wAny.getDualGeomPos('cable_collar_mid', [0.24, 0.0185, 0.022]);
     const lInit = worker.getSnapshot().positions.slice(0, 6);
     const rInit = worker.getSnapshot().positions.slice(7, 13);
-    const lHov = wAny.planDualArmSide(lInit, 0.165, [collar[0], collar[1], 0.06]);
-    await wAny.stepDualMotorsTo([...lHov, -4.5, ...rInit, -4.5], 16, undefined, true);
+    const lSeedLow = [-0.5478, -1.6521, -1.2073, 1.1261, 0.0001, -2.1184];
+    const rSeedLow = [0.245, -1.51, -1.1456, 1.2064, 0.0001, -1.3256];
+    const lHov = wAny.planDualArmSide(lSeedLow, 0.165, [collar[0], collar[1], 0.06]);
+    await wAny.stepDualMotorsTo([...lHov, -4.5, ...rInit, -4.5], 24, undefined, true);
     const lDn = wAny.planDualArmSide(lHov, 0.165, [collar[0], collar[1], 0.018]);
     await wAny.stepDualMotorsTo([...lDn, -4.5, ...rInit, -4.5], 12, undefined, true);
     await wAny.stepDualMotorsTo([...lDn, 0.0, ...rInit, -4.5], 12, undefined, true);
-    const lClip1 = wAny.planDualArmSide(lDn, 0.165, [0.264, 0.024, 0.028]);
+    const lClip1 = wAny.planDualArmSide(lDn, 0.165, [0.268, 0.014, 0.024]);
     await wAny.stepDualMotorsTo([...lClip1, 0.0, ...rInit, -4.5], 20, undefined, true);
 
     const tip = wAny.getDualGeomPos('cable_plug_tip', [0.245, -0.092, 0.045]);
-    const rHov = wAny.planDualArmSide(rInit, -0.165, [tip[0], tip[1], 0.075]);
-    await wAny.stepDualMotorsTo([...lClip1, 0.0, ...rHov, -2.6], 16, undefined, true);
+    const rHov = wAny.planDualArmSide(rSeedLow, -0.165, [tip[0], tip[1], 0.075]);
+    await wAny.stepDualMotorsTo([...lClip1, 0.0, ...rHov, -2.6], 24, undefined, true);
     const rDn = wAny.planDualArmSide(rHov, -0.165, [tip[0], tip[1], Math.max(0.018, tip[2])]);
     await wAny.stepDualMotorsTo([...lClip1, 0.0, ...rDn, -2.6], 12, undefined, true);
 
@@ -357,9 +360,9 @@ describe('Level 9 & Sandbox template_dual_cable (Dual-Arm 14-DOF ACT-lite)', () 
     wAny.activeRunAborted = false;
     wAny.currentConfig = { ...passCfg, collisionGuard: true };
     const colResult: any = { stagesCompleted: {}, collisionOccurred: false, collisionCount: 0 };
-    // Cross left and right arms at staggered heights so L_motor_housing/L_link6 collides with R_link6/R_motor_housing
-    const lCollide = wAny.planDualArmSide(lInit, 0.165, [0.27, 0.0, 0.04]);
-    const rCollide = wAny.planDualArmSide(rInit, -0.165, [0.27, 0.0, 0.14]);
+    // Drive left arm directly into servo_left obstacle (contype=1) to verify collisionGuard fires COLLISION
+    const lCollide = wAny.planDualArmSide(lSeedLow, 0.165, [0.24, 0.105, 0.015]);
+    const rCollide = rInit.slice();
     await expect(
       wAny.stepDualMotorsTo([...lCollide, 0.0, ...rCollide, 0.0], 24, undefined, true, undefined, colResult)
     ).rejects.toThrow('COLLISION');
@@ -441,6 +444,9 @@ describe('Level 9 & Sandbox template_dual_cable (Dual-Arm 14-DOF ACT-lite)', () 
     expect(wAny.isAllowedDualContactPair('R_thin_left_tip', 'servo_right')).toBe(false);
     expect(wAny.isAllowedDualContactPair('cable_g_0', 'servo_left')).toBe(true);
     expect(wAny.isAllowedDualContactPair('R_thin_left_tip', 'cable_plug_tip')).toBe(true);
+    expect(wAny.isAllowedDualContactPair('cable_g_5', 'L_palm')).toBe(true);
+    expect(wAny.isAllowedDualContactPair('R_end_link', 'cable_plug_tip')).toBe(true);
+    expect(wAny.isAllowedDualContactPair('L_palm', 'R_palm')).toBe(false);
     expect(wAny.isAllowedDualContactPair('L_link4', 'L_link5')).toBe(true);
 
     // resetScene() must clear clip1_led and clip2_led IO flags back to false
