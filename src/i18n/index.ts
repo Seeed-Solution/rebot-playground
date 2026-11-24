@@ -402,10 +402,10 @@ const STRINGS = {
   wfScrewRouteArch: { zh: '高拱避障放料', en: 'High-Arc Safe' },
   wfScrewRouteIso: { zh: '全转隔离仓', en: 'Quarantine All' },
 
-  wfAssemblyStationDefault: { zh: '导轨对插 + 合盖压锁', en: 'Mate + Flip Latch' },
-  wfAssemblyStationQuick: { zh: '快速对插不压锁', en: 'Quick Mate Only' },
-  wfAssemblyStationSkip: { zh: '跳过装配直通', en: 'Skip Assembly' },
-  wfAssemblyRouteStd: { zh: '压锁绿灯完成', en: 'Latch & Verify LED' },
+  wfAssemblyStationDefault: { zh: '半壳对扣 + 顶部压紧', en: 'Clamshell Mate + Crown Press' },
+  wfAssemblyStationQuick: { zh: '快速对扣不压紧', en: 'Quick Mate Only' },
+  wfAssemblyStationSkip: { zh: '跳过拼合直通', en: 'Skip Mating' },
+  wfAssemblyRouteStd: { zh: '压紧绿灯完成', en: 'Press-Seat & Verify LED' },
   wfAssemblyRouteArch: { zh: '高抬安全越障', en: 'High-Arc Clear' },
   wfAssemblyRouteIso: { zh: '不合格件隔离', en: 'Quarantine Part' },
 

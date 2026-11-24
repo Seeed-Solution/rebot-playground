@@ -803,45 +803,45 @@ export const EXTENDED_LEVELS: ExtendedLevelSpec[] = [
   {
     id: 'level8_assembly',
     index: 8,
-    titleZh: '第八关：精密模块对插与合盖压锁（ACT 策略）',
-    titleEn: 'Level 8: Precision Module Assembly & Latch (ACT Policy)',
+    titleZh: '第八关：双曲面半壳对扣拼合与压紧（ACT 策略）',
+    titleEn: 'Level 8: Two-Half Curved Clamshell Mating & Crown Press (ACT Policy)',
     subtitleZh: '端到端模仿学习 (ACT) · 3mm 薄壁柔性指 + 24 步动作块',
     subtitleEn: 'End-to-End Imitation Learning (ACT) · 3mm Thin Compliant Tips + 24-Step Chunking',
     industrialScenarioZh:
-      '电子模组精密装配工位：从蓝色分区料盘中抓起随机偏移的橙色 U 形模块，精准对插进白色导向治具，再以非抓握接触弧度拨下并压紧铰链锁盖（红灯变绿灯）。',
+      '双曲面半壳精密拼合工位：从蓝色分区料盘中视觉辨别并抓起带有青色对位键的橙色上半壳（避开同色镜像干扰件，适应随机 XY 与偏航角），旋转对扣进白色下半壳底座，再下压顶部完成压紧装配（红灯变绿灯）。',
     industrialScenarioEn:
-      'Precision electronics module assembly cell: pick a randomly offset orange U-bracket from the partitioned tray, mate it into the guided fixture, then flip and press shut the hinged locking cover (LED red -> green).',
+      'Two-half curved clamshell mating cell: visually discriminate and grasp the orange upper half-shell (cyan alignment tab) from a same-color mirror distractor in the tray at random XY + yaw, rotate and mate flush onto the white lower half-shell cradle, then crown press-seat the enclosure shut (LED red -> green).',
     siGuide: {
       phase: 'cell',
       problemZh:
-        '盲抓固定点位与普通宽爪无法同时应对「料盘随机偏移抓取 + 窄缝导轨对插 + 非抓握合盖拨动」三段连续接触作业。',
+        '盲抓固定点位与普通宽爪无法应对「同色手性辨别 + 料盘随机 XY/偏航角抓取 + 双曲面半壳对扣与顶部压紧」三段连续接触作业。',
       problemEn:
-        'Blind fixed waypoints and stock jaws fail across the 3-stage contact chain: randomized tray grasp, tight-rail mating, and non-prehensile hinged cover flip.',
+        'Blind fixed waypoints and stock jaws fail across chirality discrimination, randomized XY/yaw tray grasping, flush clamshell mating, and crown press-seating.',
       focusZh:
-        '01 末端换装「薄壁柔性精密指」（3mm TPU 避让导轨），02 视觉切至「ONNX 闭环视觉伺服 (ACT)」启用 24 步 Action Chunking。',
+        '01 末端换装「薄壁柔性精密指」（3mm TPU 避让半壳限位边沿），02 视觉切至「ONNX 闭环视觉伺服 (ACT)」启用 24 步 Action Chunking。',
       focusEn:
-        'Switch Slot 01 to Thin Compliant Tips (3mm TPU rail clearance) and Slot 02 to ONNX Visual Servo (ACT) with 24-step Action Chunking.',
+        'Switch Slot 01 to Thin Compliant Tips (3mm TPU rim clearance) and Slot 02 to ONNX Visual Servo (ACT) with 24-step Action Chunking.',
       goalZh:
-        '依次完成抓取 (module_grasped) → 导轨对插 (module_mated) → 拨合铰链锁盖并点亮绿灯 (latch_closed)。',
+        '依次完成手性识别抓取 (module_grasped) → 半壳对扣拼合 (module_mated) → 顶部压紧点亮绿灯 (latch_closed)。',
       goalEn:
-        'Complete all 3 stages: grasp (module_grasped) -> rail mating (module_mated) -> flip & latch cover until green LED (latch_closed).',
+        'Complete all 3 stages: chirality-aware grasp (module_grasped) -> flush clamshell mating (module_mated) -> crown press-seat until green LED (latch_closed).',
       takeawayZh:
-        '规则程序难以对铰链翻盖的连续接触弧度建模；轻量化 ACT-lite (MobileNetV3-Small + 24 步动作块) 可直接从单目腕部画面输出平滑关节轨迹，且适配 1 TOPS SG2002 端侧部署。',
+        '规则程序难以兼顾手性视觉辨别、偏航对齐与半壳压紧的连续接触力度；轻量化 ACT-lite (MobileNetV3-Small + 24 步动作块) 可直接从单目腕部画面输出平滑关节轨迹，且适配 1 TOPS SG2002 端侧部署。',
       takeawayEn:
-        'Rule scripts struggle with non-prehensile hinge contact arcs; ACT-lite (MobileNetV3-Small + 24-step action chunking) predicts smooth joint trajectories from a single wrist camera and fits on a 1 TOPS SG2002.',
-      realScenesZh: '消费电子模块装配、传感器/舵机外壳卡扣锁合、电池包翻盖治具作业。',
-      realScenesEn: 'Consumer electronics module assembly, actuator housing mating, and hinged fixture latching.',
+        'Rule scripts struggle to combine chirality visual discrimination, yaw alignment, and tactile crown press-seating; ACT-lite (MobileNetV3-Small + 24-step action chunking) predicts smooth joint trajectories from a single wrist camera and fits on a 1 TOPS SG2002.',
+      realScenesZh: '机器人头部/传感器双半壳扣合装配、曲面外壳手性件分拣拼装、可穿戴设备外壳压合工位。',
+      realScenesEn: 'Robot head/sensor two-half clamshell mating, curved housing chirality sorting & assembly, and wearable enclosure press-seating.',
       sandboxTemplateId: 'template_module_assembly',
     },
     objectivesZh: [
-      '选配 3mm 薄壁柔性精密指，避免宽指干涉治具导轨并稳定夹持 U 形模块',
-      '启用 ACT-lite 端到端闭环视觉策略（Action Chunking = 24）适应料盘随机偏移',
-      '依次完成抓取、导轨对插与铰链合盖压锁三阶段，触发治具绿灯',
+      '选配 3mm 薄壁柔性精密指，避免宽指干涉半壳限位边沿并稳定夹持曲面半壳',
+      '启用 ACT-lite 端到端闭环视觉策略（Action Chunking = 24）辨别正确手性件并适应随机偏移',
+      '依次完成抓取、双曲面半壳对扣拼合与顶部压紧三阶段，触发底座绿灯',
     ],
     objectivesEn: [
-      'Equip 3mm Thin Compliant Tips for rail clearance and compliant bracket grip',
-      'Enable ACT-lite closed-loop policy (Action Chunking = 24) for randomized tray poses',
-      'Complete grasp, rail mating, and hinged cover flip-and-press until the fixture LED turns green',
+      'Equip 3mm Thin Compliant Tips for cradle rim clearance and compliant curved-shell grip',
+      'Enable ACT-lite closed-loop policy (Action Chunking = 24) to discriminate chirality and handle random tray poses',
+      'Complete grasp, curved clamshell mating, and crown press-seat until the cradle LED turns green',
     ],
     hintsZh: [
       '当前默认使用盲抓 + 原厂标准二指爪，会在随机偏移或窄缝导轨处失败。',
@@ -1086,14 +1086,14 @@ export const SANDBOX_TEMPLATES: SandboxTemplateSpec[] = [
   },
   {
     id: 'template_module_assembly',
-    nameZh: '精密模块对插与合盖压锁工作站 (ACT)',
-    nameEn: 'Modular Bracket Assembly & Latch Cell (ACT)',
-    shortNameZh: 'ACT 精密装配',
-    shortNameEn: 'ACT Assembly',
+    nameZh: '双曲面半壳对扣拼合与压紧工作站 (ACT)',
+    nameEn: 'Two-Half Curved Clamshell Mating & Crown Press Cell (ACT)',
+    shortNameZh: 'ACT 半壳对扣',
+    shortNameEn: 'Clamshell ACT',
     descriptionZh:
-      '三阶段端到端模仿学习装配场景：随机料盘抓取橙色 U 形模块 → 白色导轨治具对插 → 非抓握拨合铰链锁盖并点亮绿灯，支持 3mm 薄壁柔性精密指与 ACT-lite 动作块策略。',
+      '三阶段端到端模仿学习拼合场景：手性辨别抓取随机位姿橙色上半壳 → 对扣拼合至白色下半壳底座 → 顶部压紧点亮绿灯，支持 3mm 薄壁柔性精密指与 ACT-lite 动作块策略。',
     descriptionEn:
-      '3-stage ACT imitation-learning assembly cell: randomized tray bracket grasp -> guided fixture mating -> non-prehensile hinged cover flip & press with LED feedback.',
+      '3-stage ACT imitation-learning clamshell mating cell: chirality-aware randomized tray grasp -> flush two-half curved clamshell mating -> tactile crown press-seat with LED feedback.',
     bundlePath: './bundles/template_module_assembly/bundle.json',
     robot: 'b601dm',
     defaultTool: 'thin_compliant_gripper',

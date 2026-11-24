@@ -40,7 +40,7 @@ describe('Level 8 & Sandbox template_module_assembly (MIT ACT-lite)', () => {
     const chunking = (bundle.policy_manifest as any)?.chunking;
     expect(chunking).toEqual({
       chunk_size: 24,
-      replan_every: 12,
+      replan_every: 8,
       temporal_ensemble_k: 0.01,
     });
   });

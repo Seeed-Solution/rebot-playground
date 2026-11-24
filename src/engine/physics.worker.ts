@@ -1794,7 +1794,7 @@ export class PhysicsEngineWorker {
     if (!m || !mjObj?.mjOBJ_BODY) return;
 
     const bodyNames = new Set<string>(this.objects.map((o) => o.body));
-    for (const extra of ['assembly_carrier', 'screw1', 'screw2', 'pcb', 'cup', 'pod', 'cube', 'joint_bracket', 'latch_lid']) {
+    for (const extra of ['assembly_carrier', 'screw1', 'screw2', 'pcb', 'cup', 'pod', 'cube', 'joint_bracket', 'distractor_shell', 'lower_shell_seat', 'latch_lid']) {
       bodyNames.add(extra);
     }
     for (const bname of bodyNames) {
@@ -7728,7 +7728,7 @@ export class PhysicsEngineWorker {
       setTimeout(() => {
         self.removeEventListener('message', handler);
         resolve(null);
-      }, 500);
+      }, 3000);
     });
   }
 
@@ -9177,9 +9177,9 @@ export class PhysicsEngineWorker {
 
   /**
    * 3-stage ACT assembly execution for Level 8 (`level8_assembly`) and Sandbox (`template_module_assembly`):
-   *   1) Visually grasp the randomized orange U-bracket (`joint_bracket`) from the partitioned tray;
-   *   2) Mate it into the white guided baseplate fixture (`base_mating_slot`);
-   *   3) Flip and press shut the physical hinged locking cover (`latch_hinge` <= -1.25 rad) -> `latch_led` green.
+   *   1) Visually discriminate & grasp the orange upper half-shell (`joint_bracket`) from the partitioned tray;
+   *   2) Rotate and mate it flush onto the white lower half-shell cradle (`base_mating_slot`);
+   *   3) Crown press-seat the mated clamshell enclosure (`press_seat_joint` <= -0.0018 m, `joint_bracket` xy_err <= 15 mm, z <= 55 mm) -> `latch_led` green.
    */
   private async executeModuleAssembly(
     config: JobRunConfig,
@@ -9193,8 +9193,8 @@ export class PhysicsEngineWorker {
     isSandbox = false
   ): Promise<EpisodeRunResult> {
     const topRpy: [number, number, number] = [0, Math.PI / 2, 0];
-    const [bx, by, bz] = this.getObjectPosMj('joint_bracket', [0.25, -0.09, 0.017]);
-    const nominalPick: [number, number] = [0.25, -0.09];
+    const [bx, by, bz] = this.getObjectPosMj('joint_bracket', [0.242, -0.082, 0.0145]);
+    const nominalPick: [number, number] = [0.242, -0.082];
     const useActPolicy = Boolean(config.policyEnabled || vision.onnxServo);
     const chunkCfg = (this.currentBundle?.policy_manifest as any)?.chunking;
     if (useActPolicy && chunkCfg && typeof chunkCfg.chunk_size === 'number') {
@@ -9202,7 +9202,7 @@ export class PhysicsEngineWorker {
       this.io.act_replan_every = Number(chunkCfg.replan_every ?? 1);
     }
 
-    // 1. Tool compatibility check: 3 mm thin compliant (or soft FinRay) tips are required for rail clearance & grip.
+    // 1. Tool compatibility check: 3 mm thin compliant (or soft FinRay) tips are required for rim clearance & grip.
     if (config.toolId !== 'thin_compliant_gripper' && config.toolId !== 'soft_finray_gripper') {
       await this.executeCartesianMove([bx, by, 0.12], config, onProgress, fastForward, topRpy);
       await this.executeGripperAction(1.0, 0.2, onProgress, fastForward);
@@ -9211,7 +9211,7 @@ export class PhysicsEngineWorker {
       await this.executeCartesianMove([bx, by, 0.12], config, onProgress, fastForward, topRpy);
       result.code = 'NOT_HOLDING';
       result.message =
-        `Tool '${config.toolId}' cannot clear the 20mm bracket fixture rails or hold the U-bracket reliably. Switch to Thin Compliant Tips.`;
+        `Tool '${config.toolId}' cannot clear the clamshell mating rim or hold the curved upper half-shell reliably. Switch to Thin Compliant Tips.`;
       result.failureVisual = makeToolMismatch({
         kind: 'grasp_slip',
         focusMj: [bx, by, Math.max(0.02, bz)],
@@ -9220,8 +9220,8 @@ export class PhysicsEngineWorker {
         recommendedToolEn: 'Thin Compliant Tips',
         badgeZh: '夹爪过宽/打滑 · 需薄壁柔性精密指',
         badgeEn: 'Tool Mismatch · Thin Compliant Tips Needed',
-        detailZh: '普通夹爪在狭窄导向槽内易干涉且缺少柔性摩擦力；请换装 3mm 薄壁柔性精密指。',
-        detailEn: 'Standard tooling interferes with the fixture guide rails and slips on the U-bracket; equip 3mm Thin Compliant Tips.',
+        detailZh: '普通夹爪在双曲面半壳对扣工位易干涉限位边沿且易打滑；请换装 3mm 薄壁柔性精密指。',
+        detailEn: 'Standard tooling interferes with the clamshell cradle rim and slips on the curved upper half-shell; equip 3mm Thin Compliant Tips.',
         fixZh: '打开 01 末端执行器，切换为「薄壁柔性精密指」。',
         fixEn: 'Open Slot 01 End-Effector and select Thin Compliant Tips.',
       });
@@ -9231,13 +9231,13 @@ export class PhysicsEngineWorker {
     // 2. Perception / ACT policy check
     const isDepthOnly = vision.detector === 'none' && vision.depth && !vision.onnxServo;
     if (vision.detector === 'aruco' || isDepthOnly) {
-      await this.executeCartesianMove([0.25, -0.09, 0.20], config, onProgress, fastForward, topRpy);
+      await this.executeCartesianMove([0.25, -0.095, 0.20], config, onProgress, fastForward, topRpy);
       const percFail = await this.validateScenePerception({
         vision,
         focusMj: [bx, by, 0.025],
         targetGeom: 'joint_bracket_col',
         arucoMessage:
-          'No ArUco marker on the U-bracket (TASK_UNSUPPORTED). Switch to ONNX Closed-Loop ACT Policy or YOLO Detection.',
+          'No ArUco marker on the upper half-shell (TASK_UNSUPPORTED). Switch to ONNX Closed-Loop ACT Policy or YOLO Detection.',
         result,
         startSimTime,
         startTimeMs,
@@ -9261,25 +9261,25 @@ export class PhysicsEngineWorker {
       await this.executeCartesianMove([missX, missY, 0.13], config, onProgress, fastForward, topRpy);
       result.code = 'NOT_HOLDING';
       result.message =
-        'Blind fixed-pose approach missed the randomized U-bracket in the parts tray. Enable ONNX Closed-Loop ACT Policy.';
+        'Blind fixed-pose approach missed the randomized upper half-shell in the parts tray. Enable ONNX Closed-Loop ACT Policy.';
       result.failureVisual = makePoseOffsetMiss({
         kind: 'vision_blind_miss',
         nominalMj: [missX, missY, 0.02],
-        actualMj: [bx, by, Math.max(0.017, bz)],
+        actualMj: [bx, by, Math.max(0.0145, bz)],
         targetGeom: 'joint_bracket_col',
         badgeZh: '盲抓偏移落空 · 需启用 ACT 闭环策略',
         badgeEn: 'Blind Approach Missed · Enable ACT Policy',
-        detailZh: '料盘内的 U 形模块存在随机位姿偏移，盲抓固定点位落空且无法自适应铰链合盖接触弧度。',
-        detailEn: 'The U-bracket pose varies in the parts tray; blind waypoints miss the grasp and cannot adapt to hinge contact arcs.',
+        detailZh: '料盘内的曲面半壳存在随机 XY 与偏航角偏移，盲抓固定点位落空且无法自适应对扣与顶部压紧接触。',
+        detailEn: 'The upper half-shell pose varies in XY and yaw inside the tray; blind waypoints miss the grasp and cannot adapt to clamshell mating & crown press.',
         fixZh: '打开 02 视觉感知，切换至「ONNX 闭环视觉伺服 (ACT)」。',
         fixEn: 'Open Slot 02 Vision and select ONNX Visual Servo (ACT).',
       });
       return this.finalizeResult(result, startSimTime, startTimeMs, programId);
     }
 
-    // 3. Stage 1: Overhead wrist-camera scan & grasp U-bracket (`module_grasped`)
+    // 3. Stage 1: Overhead wrist-camera scan & grasp upper half-shell (`module_grasped`)
     if (isSandbox) this.io.workflow_phase = 1;
-    await this.executeCartesianMove([0.25, -0.09, 0.21], config, onProgress, fastForward, topRpy);
+    await this.executeCartesianMove([0.25, -0.095, 0.21], config, onProgress, fastForward, topRpy);
     if (useActPolicy && this.currentBundle?.model_onnx_rel) {
       // Set gripper to exact training scan opening (-2.6 rad) and probe live browser wrist camera
       const scanOpenPos = this.readMotorPositions();
@@ -9310,24 +9310,24 @@ export class PhysicsEngineWorker {
     const [pickX, pickY] = this.getObjectPosMj('joint_bracket', [bx, by, bz]);
     await this.executeGripperAction(1.0, 0.25, onProgress, fastForward);
     await this.executeCartesianMove([pickX, pickY, 0.105], config, onProgress, fastForward, topRpy);
-    await this.executeCartesianMove([pickX, pickY, 0.022], config, onProgress, fastForward, topRpy);
+    await this.executeCartesianMove([pickX, pickY, 0.016], config, onProgress, fastForward, topRpy);
     await this.executeGripperAction(0.0, 0.45, onProgress, fastForward);
     await this.executeCartesianMove([pickX, pickY, 0.115], config, onProgress, fastForward, topRpy);
     await this.simulateDwell(0.15, fastForward);
 
-    const [, , liftedZ] = this.getObjectPosMj('joint_bracket', [pickX, pickY, 0.017]);
+    const [, , liftedZ] = this.getObjectPosMj('joint_bracket', [pickX, pickY, 0.0145]);
     if (liftedZ < 0.05) {
       result.code = 'NOT_HOLDING';
-      result.message = `U-bracket was not lifted clear of the tray (z=${liftedZ.toFixed(3)}m < 0.050m).`;
+      result.message = `Upper half-shell was not lifted clear of the tray (z=${liftedZ.toFixed(3)}m < 0.050m).`;
       return this.finalizeResult(result, startSimTime, startTimeMs, programId);
     }
     result.stagesCompleted.module_grasped = true;
 
-    // 4. Stage 2: Transit & guided mating into baseplate fixture (`module_mated`)
+    // 4. Stage 2: Transit & flush mating onto lower half-shell cradle (`module_mated`)
     if (isSandbox) this.io.workflow_phase = 2;
     const transitZ = Math.max(0.115, config.viaPointZ ?? 0.115);
     await this.executeCartesianMove([0.26, 0.07, transitZ], config, onProgress, fastForward, topRpy);
-    await this.executeCartesianMove([0.26, 0.07, 0.032], config, onProgress, fastForward, topRpy);
+    await this.executeCartesianMove([0.26, 0.07, 0.038], config, onProgress, fastForward, topRpy);
     await this.executeGripperAction(1.0, 0.3, onProgress, fastForward);
     await this.executeCartesianMove([0.26, 0.07, 0.110], config, onProgress, fastForward, topRpy);
     await this.simulateDwell(0.15, fastForward);
@@ -9336,7 +9336,7 @@ export class PhysicsEngineWorker {
     const mateErr = Math.hypot(mx - 0.26, my - 0.07);
     if (mateErr > 0.032 || mz > 0.060) {
       result.code = 'NOT_HOLDING';
-      result.message = `U-bracket not seated in fixture slot (xy_err=${(mateErr * 1000).toFixed(1)}mm, z=${mz.toFixed(3)}m).`;
+      result.message = `Upper half-shell not seated on lower cradle (xy_err=${(mateErr * 1000).toFixed(1)}mm, z=${mz.toFixed(3)}m).`;
       return this.finalizeResult(result, startSimTime, startTimeMs, programId);
     }
     result.stagesCompleted.module_mated = true;
@@ -9348,39 +9348,56 @@ export class PhysicsEngineWorker {
       return this.finalizeResult(result, startSimTime, startTimeMs, programId);
     }
 
-    // 5. Stage 3: Non-prehensile hinged cover flip & press (`latch_closed` -> `latch_led` green)
-    // Intentional compliant contact sweep at the top handle lever arm (max torque, low force).
+    // 5. Stage 3: Crown press-seat (`latch_closed` -> `latch_led` green)
+    // Close gripper into a compact press tip, descend gently onto the mated dome crown, dwell, and retract.
     if (isSandbox) this.io.workflow_phase = 3;
-    const sweepConfig: JobRunConfig = {
+    const pressConfig: JobRunConfig = {
       ...config,
       collisionGuard: false,
       speedScale: Math.min(config.speedScale ?? 0.3, 0.28),
       linearSpeedMps: Math.min(config.linearSpeedMps ?? 0.04, 0.04),
     };
     await this.executeGripperAction(0.0, 0.25, onProgress, fastForward);
-    // Clear above the upright lid handle (z ~ 0.098 m at x = 0.311 m) before descending behind it
-    await this.executeCartesianMove([0.26, 0.07, 0.150], config, onProgress, fastForward, topRpy);
-    await this.executeCartesianMove([0.348, 0.07, 0.150], config, onProgress, fastForward, topRpy);
-    await this.executeCartesianMove([0.348, 0.07, 0.092], sweepConfig, onProgress, fastForward, topRpy);
-    await this.executeCartesianMove([0.305, 0.07, 0.090], sweepConfig, onProgress, fastForward, topRpy);
-    await this.executeCartesianMove([0.272, 0.07, 0.072], sweepConfig, onProgress, fastForward, topRpy);
-    await this.executeCartesianMove([0.262, 0.07, 0.058], sweepConfig, onProgress, fastForward, topRpy);
-    await this.simulateDwell(0.25, fastForward);
+    await this.executeCartesianMove([0.26, 0.07, 0.095], config, onProgress, fastForward, topRpy);
+    await this.executeCartesianMove([0.26, 0.07, 0.044], pressConfig, onProgress, fastForward, topRpy);
+    await this.simulateDwell(0.20, fastForward);
 
-    let latchQ = 0;
     const mjObj = this.mujoco?.mjtObj;
+    let dwellSeatQ = 0;
+    let hasPressSeat = false;
+    let pressJid = -1;
     if (this.model && this.data && mjObj?.mjOBJ_JOINT) {
-      const jid = this.findId(mjObj.mjOBJ_JOINT.value, 'latch_hinge');
-      if (jid >= 0) {
-        const qadr = this.model.jnt_qposadr[jid];
-        latchQ = Number(this.data.qpos[qadr] ?? 0);
+      pressJid = this.findId(mjObj.mjOBJ_JOINT.value, 'press_seat_joint');
+      if (pressJid >= 0) {
+        hasPressSeat = true;
+        dwellSeatQ = Number(this.data.qpos[this.model.jnt_qposadr[pressJid]] ?? 0);
       }
     }
 
-    await this.executeCartesianMove([0.262, 0.07, 0.115], config, onProgress, fastForward, topRpy);
+    await this.executeCartesianMove([0.26, 0.07, 0.115], config, onProgress, fastForward, topRpy);
     this.io.servo_tracking = false;
 
-    if (latchQ <= -1.25) {
+    let postSeatQ = dwellSeatQ;
+    let latchQ = 0;
+    if (this.model && this.data && mjObj?.mjOBJ_JOINT) {
+      if (pressJid >= 0) {
+        postSeatQ = Number(this.data.qpos[this.model.jnt_qposadr[pressJid]] ?? 0);
+      } else {
+        const latchJid = this.findId(mjObj.mjOBJ_JOINT.value, 'latch_hinge');
+        if (latchJid >= 0) {
+          latchQ = Number(this.data.qpos[this.model.jnt_qposadr[latchJid]] ?? 0);
+        }
+      }
+    }
+    const pressSeatQ = Math.min(dwellSeatQ, postSeatQ);
+
+    const [sx, sy, sz] = this.getObjectPosMj('joint_bracket', [0.26, 0.07, 0.029]);
+    const seatedErr = Math.hypot(sx - 0.26, sy - 0.07);
+    const crownSeated = hasPressSeat
+      ? (pressSeatQ <= -0.0018 || Boolean(this.latched.latch_closed)) && seatedErr <= 0.015 && sz <= 0.055
+      : latchQ <= -1.25;
+
+    if (crownSeated) {
       this.io.latch_led = true;
       result.stagesCompleted.latch_closed = true;
       if (this.model && mjObj?.mjOBJ_GEOM) {
@@ -9397,7 +9414,9 @@ export class PhysicsEngineWorker {
     }
 
     result.code = 'INVALID_COMMAND';
-    result.message = `Hinged locking cover did not latch shut (latch_hinge=${latchQ.toFixed(2)} rad, need <= -1.25 rad).`;
+    result.message = hasPressSeat
+      ? `Clamshell crown press-seat incomplete (press_seat_joint=${(pressSeatQ * 1000).toFixed(2)}mm, xy_err=${(seatedErr * 1000).toFixed(1)}mm, z=${sz.toFixed(3)}m).`
+      : `Hinged locking cover did not latch shut (latch_hinge=${latchQ.toFixed(2)} rad, need <= -1.25 rad).`;
     return this.finalizeResult(result, startSimTime, startTimeMs, programId);
   }
 
@@ -10545,7 +10564,7 @@ export class PhysicsEngineWorker {
       result.trajectorySamples = (result.trajectorySamples ?? 0) + 1;
 
       // Evaluate 3-stage progress live from MuJoCo state
-      const [bx, by, bz] = this.getObjectPosMj('joint_bracket', [0.25, -0.09, 0.017]);
+      const [bx, by, bz] = this.getObjectPosMj('joint_bracket', [0.242, -0.082, 0.0145]);
       if (!result.stagesCompleted.module_grasped && bz >= 0.055) {
         result.stagesCompleted.module_grasped = true;
         result.stagesCompleted.vision_localized = true;
@@ -10561,12 +10580,30 @@ export class PhysicsEngineWorker {
         if (isSandbox) this.io.workflow_phase = 3;
       }
       if (result.stagesCompleted.module_mated && this.model && this.data && mjObj?.mjOBJ_JOINT) {
-        const jid = this.findId(mjObj.mjOBJ_JOINT.value, 'latch_hinge');
-        if (jid >= 0) {
-          const q = Number(this.data.qpos[this.model.jnt_qposadr[jid]] ?? 0);
-          if (q <= -1.25 || this.latched.latch_closed) {
-            result.stagesCompleted.latch_closed = true;
-            this.io.latch_led = true;
+        const pressJid = this.findId(mjObj.mjOBJ_JOINT.value, 'press_seat_joint');
+        const flushSeated = Math.hypot(bx - 0.26, by - 0.07) <= 0.015 && bz <= 0.055;
+        let seatedNow = false;
+        if (pressJid >= 0) {
+          const q = Number(this.data.qpos[this.model.jnt_qposadr[pressJid]] ?? 0);
+          seatedNow = (q <= -0.0018 && flushSeated) || Boolean(this.latched.latch_closed);
+        } else {
+          const jid = this.findId(mjObj.mjOBJ_JOINT.value, 'latch_hinge');
+          if (jid >= 0) {
+            const q = Number(this.data.qpos[this.model.jnt_qposadr[jid]] ?? 0);
+            seatedNow = q <= -1.25 || Boolean(this.latched.latch_closed);
+          }
+        }
+        if (seatedNow) {
+          result.stagesCompleted.latch_closed = true;
+          this.io.latch_led = true;
+          if (mjObj?.mjOBJ_GEOM) {
+            const ledGid = this.findId(mjObj.mjOBJ_GEOM.value, 'latch_led');
+            if (ledGid >= 0) {
+              this.model.geom_rgba[ledGid * 4] = 0.15;
+              this.model.geom_rgba[ledGid * 4 + 1] = 0.90;
+              this.model.geom_rgba[ledGid * 4 + 2] = 0.35;
+              this.model.geom_rgba[ledGid * 4 + 3] = 1.0;
+            }
           }
         }
       }
@@ -11292,21 +11329,30 @@ export class PhysicsEngineWorker {
           this.io.brew_led = true;
         }
       }
-      const latchJid = this.findId(this.mujoco.mjtObj.mjOBJ_JOINT.value, 'latch_hinge');
-      if (latchJid >= 0) {
-        const qposAdr = m.jnt_qposadr[latchJid];
-        const latched = d.qpos[qposAdr] <= -1.25;
-        if (latched) {
-          this.latched.latch_closed = true;
-          this.io.latch_led = true;
-          if (this.mujoco.mjtObj.mjOBJ_GEOM) {
-            const ledGid = this.findId(this.mujoco.mjtObj.mjOBJ_GEOM.value, 'latch_led');
-            if (ledGid >= 0) {
-              m.geom_rgba[ledGid * 4] = 0.15;
-              m.geom_rgba[ledGid * 4 + 1] = 0.90;
-              m.geom_rgba[ledGid * 4 + 2] = 0.35;
-              m.geom_rgba[ledGid * 4 + 3] = 1.0;
-            }
+      const pressJid = this.findId(this.mujoco.mjtObj.mjOBJ_JOINT.value, 'press_seat_joint');
+      let latched = false;
+      if (pressJid >= 0) {
+        const qposAdr = m.jnt_qposadr[pressJid];
+        const [bx, by, bz] = this.getObjectPosMj('joint_bracket', [0, 0, 0]);
+        const flushSeated = Math.hypot(bx - 0.26, by - 0.07) <= 0.015 && bz <= 0.055;
+        latched = d.qpos[qposAdr] <= -0.0018 && flushSeated;
+      } else {
+        const latchJid = this.findId(this.mujoco.mjtObj.mjOBJ_JOINT.value, 'latch_hinge');
+        if (latchJid >= 0) {
+          const qposAdr = m.jnt_qposadr[latchJid];
+          latched = d.qpos[qposAdr] <= -1.25;
+        }
+      }
+      if (latched) {
+        this.latched.latch_closed = true;
+        this.io.latch_led = true;
+        if (this.mujoco.mjtObj.mjOBJ_GEOM) {
+          const ledGid = this.findId(this.mujoco.mjtObj.mjOBJ_GEOM.value, 'latch_led');
+          if (ledGid >= 0) {
+            m.geom_rgba[ledGid * 4] = 0.15;
+            m.geom_rgba[ledGid * 4 + 1] = 0.90;
+            m.geom_rgba[ledGid * 4 + 2] = 0.35;
+            m.geom_rgba[ledGid * 4 + 3] = 1.0;
           }
         }
       }
@@ -12158,6 +12204,12 @@ export class PhysicsEngineWorker {
       'clip2_wall',
       'baseplate_deck',
       'hinge_post',
+      'lower_shell',
+      'lower_rim',
+      'lower_lip',
+      'lower_visor',
+      'cradle',
+      'align_pin',
       'pad',
       'bottom',
       'floor',
