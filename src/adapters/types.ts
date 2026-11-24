@@ -737,7 +737,17 @@ export interface BatchRunResult {
   results: EpisodeRunResult[];
 }
 
-export type PolicyCameraProvider = () => Uint8Array | Promise<Uint8Array>;
+export interface DualCameraFramePayload {
+  kind: 'dual';
+  width: number;
+  height: number;
+  left: Uint8Array;
+  right: Uint8Array;
+}
+
+export type CameraFrameResult = Uint8Array | DualCameraFramePayload | null;
+
+export type PolicyCameraProvider = () => CameraFrameResult | Promise<CameraFrameResult>;
 
 export interface SimAdapter {
   readonly mode: SimMode;

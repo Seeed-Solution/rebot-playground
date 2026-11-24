@@ -225,10 +225,10 @@ const TEMPLATE_CAPABILITIES: Record<SandboxTemplateId, TemplateSandboxCapabiliti
     supportsNg: false,
   },
   template_dual_cable: {
-    maxDividerMm: 80,
+    maxDividerMm: 0,
     supportsAoi: false,
     supportsShuttle: false,
-    supportsJitter: true,
+    supportsJitter: false,
     supportsNg: false,
   },
 };

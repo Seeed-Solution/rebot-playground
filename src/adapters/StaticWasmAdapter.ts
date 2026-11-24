@@ -6,14 +6,19 @@
 import type {
   BatchRunResult,
   BundleFile,
+  CameraFrameResult,
+  DualCameraFramePayload,
   EpisodeRunResult,
   GeomMeta,
   JobRunConfig,
-  PolicyCameraProvider,
   SimAdapter,
   SimMode,
   SimSnapshot,
 } from './types.ts';
+
+function isDualCameraFrame(frame: CameraFrameResult): frame is DualCameraFramePayload {
+  return Boolean(frame && typeof frame === 'object' && 'kind' in frame && frame.kind === 'dual');
+}
 
 export class StaticWasmAdapter implements SimAdapter {
   public readonly mode: SimMode = 'game';
@@ -30,7 +35,7 @@ export class StaticWasmAdapter implements SimAdapter {
   private currentConfig: JobRunConfig | null = null;
   private cachedSnapshot: SimSnapshot | null = null;
   private cachedGeomMetas: GeomMeta[] = [];
-  private cameraFrameProvider: PolicyCameraProvider | null = null;
+  private cameraFrameProvider: (() => CameraFrameResult | Promise<CameraFrameResult>) | null = null;
   private geomMetasCallback: ((metas: GeomMeta[]) => void) | null = null;
   private batchAborted = false;
   private configChain: Promise<void> = Promise.resolve();
@@ -39,7 +44,7 @@ export class StaticWasmAdapter implements SimAdapter {
     this.geomMetasCallback = cb;
   }
 
-  public setCameraFrameProvider(fn: PolicyCameraProvider | null): void {
+  public setCameraFrameProvider(fn: (() => CameraFrameResult | Promise<CameraFrameResult>) | null): void {
     this.cameraFrameProvider = fn;
   }
 
@@ -70,10 +75,29 @@ export class StaticWasmAdapter implements SimAdapter {
 
         if (type === 'requestCameraFrame') {
           if (this.cameraFrameProvider) {
-            Promise.resolve(this.cameraFrameProvider())
+            Promise.resolve()
+              .then(() => this.cameraFrameProvider!())
               .then((frame) => {
+                if (isDualCameraFrame(frame)) {
+                  this.worker?.postMessage(
+                    {
+                      type: 'cameraFrame',
+                      requestId,
+                      frame: null,
+                      dualFrame: {
+                        kind: 'dual',
+                        width: frame.width,
+                        height: frame.height,
+                        left: frame.left,
+                        right: frame.right,
+                      },
+                    },
+                    [frame.left.buffer, frame.right.buffer]
+                  );
+                  return;
+                }
                 this.worker?.postMessage(
-                  { type: 'cameraFrame', requestId, frame },
+                  { type: 'cameraFrame', requestId, frame: frame ?? null },
                   frame ? [frame.buffer] : []
                 );
               })

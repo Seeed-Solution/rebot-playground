@@ -974,7 +974,7 @@ export const EXTENDED_LEVELS: ExtendedLevelSpec[] = [
       toolSelector: true,
       visionSelector: true,
       policyToggle: true,
-      speedSliders: true,
+      speedSliders: false,
       collisionGuard: true,
     },
     passCriteria: {
@@ -1123,7 +1123,7 @@ export const SANDBOX_TEMPLATES: SandboxTemplateSpec[] = [
     bundlePath: './bundles/template_dual_cable/bundle.json',
     robot: 'b601dm',
     defaultTool: 'thin_compliant_gripper',
-    recommendedTools: ['thin_compliant_gripper', 'soft_finray_gripper', 'default'],
+    recommendedTools: ['thin_compliant_gripper'],
     initialConfig: {
       programId: 'template_dual_cable',
       toolId: 'thin_compliant_gripper',
@@ -1710,6 +1710,11 @@ export function computeFeasibilityAndBom(
     safetyMargin = 'Warn';
   }
 
+  const isDualArm =
+    levelOrTemplate?.id === 'level9_dual_cable' ||
+    levelOrTemplate?.id === 'template_dual_cable';
+  const armQty = isDualArm ? 2 : 1;
+
   const bom: BomLineItem[] = [];
 
   // 1. Robot
@@ -1732,7 +1737,7 @@ export function computeFeasibilityAndBom(
       sku: 'SEEED-102110756',
       nameZh: 'reBot B601-DM 工业级直驱力控机械臂',
       nameEn: 'reBot B601-DM 6-DOF Industrial Direct-Drive Arm',
-      qty: 1,
+      qty: armQty,
       unitPriceRmb: 12800,
       unitPriceUsd: 1780,
       required: true,
@@ -1748,7 +1753,7 @@ export function computeFeasibilityAndBom(
       sku: 'SEEED-EE-WCG01',
       nameZh: '分体式环口托杯夹爪套件 (48mm 锥形纸杯防挤瘪限位版)',
       nameEn: 'Split-Ring Contoured Cup Holder Kit (48mm Cup w/ Crush-Stop)',
-      qty: 1,
+      qty: armQty,
       unitPriceRmb: 680,
       unitPriceUsd: 95,
       required: true,
@@ -1761,7 +1766,7 @@ export function computeFeasibilityAndBom(
       sku: 'SEEED-EE-VAC01',
       nameZh: '工业级真空吸嘴套件含文丘里发生器与气电阀组',
       nameEn: 'Industrial Vacuum Suction Kit w/ Venturi Generator & Valve',
-      qty: 1,
+      qty: armQty,
       unitPriceRmb: 850,
       unitPriceUsd: 120,
       required: true,
@@ -1774,7 +1779,7 @@ export function computeFeasibilityAndBom(
       sku: 'SEEED-EE-SCR01',
       nameZh: '电动定扭数控螺丝刀末端模组 (M2-M4)',
       nameEn: 'Electric Torque-Controlled Screwdriver Module (M2-M4)',
-      qty: 1,
+      qty: armQty,
       unitPriceRmb: 1450,
       unitPriceUsd: 200,
       required: true,
@@ -1787,12 +1792,25 @@ export function computeFeasibilityAndBom(
       sku: 'SEEED-EE-TCG01',
       nameZh: '3mm 薄壁高摩擦柔性 TPU 精密指尖套件',
       nameEn: '3mm Thin Compliant High-Friction TPU Finger Tip Kit',
-      qty: 1,
+      qty: armQty,
       unitPriceRmb: 420,
       unitPriceUsd: 59,
       required: true,
       reasonZh: '3mm 超薄柔性指尖兼顾治具导轨窄缝避让与高摩擦柔性夹持，适配精密对插与非抓握合盖作业',
       reasonEn: '3mm slim compliant TPU tips provide tight fixture clearance and high-friction grip for precision mating and cover flipping',
+    });
+  } else if (config.toolId === 'soft_finray_gripper') {
+    bom.push({
+      category: 'End-Effector',
+      sku: 'SEEED-EE-FRG01',
+      nameZh: 'FinRay 柔性自适应夹爪套件 (TPU 柔性仿生指)',
+      nameEn: 'Soft FinRay Adaptive Gripper Kit (TPU Compliant Fingers)',
+      qty: armQty,
+      unitPriceRmb: 520,
+      unitPriceUsd: 73,
+      required: true,
+      reasonZh: '仿生 FinRay 柔性结构自适应贴合异形及易碎工件，降低刚性挤压损伤风险',
+      reasonEn: 'Compliant FinRay finger geometry conforms to irregular and fragile parts to reduce rigid crush risk',
     });
   } else {
     bom.push({
@@ -1800,7 +1818,7 @@ export function computeFeasibilityAndBom(
       sku: 'SEEED-EE-PAR01',
       nameZh: '原厂基础二指平行爪套件',
       nameEn: 'Standard 2-Finger Parallel Jaw Gripper',
-      qty: 1,
+      qty: armQty,
       unitPriceRmb: 350,
       unitPriceUsd: 50,
       required: true,
@@ -1828,7 +1846,7 @@ export function computeFeasibilityAndBom(
       sku: 'SEEED-102991896',
       nameZh: 'Seeed reCamera 2002w 端侧 AI 视觉与算力主控 (SG2002 1 TOPS, 含 B4 CAN 底板与腕部支架)',
       nameEn: 'Seeed reCamera 2002w Edge AI Vision & Compute Controller (SG2002 1 TOPS, w/ B4 CAN Board & Wrist Mount)',
-      qty: 1,
+      qty: armQty,
       unitPriceRmb: 699,
       unitPriceUsd: 99,
       required: true,

@@ -1730,7 +1730,9 @@ class App {
             ? () => this.viewport.capturePolicyCamFrame()
             : spec.id === 'level8_assembly' || spec.id === 'template_module_assembly'
               ? () => this.viewport.captureWristCamFrame(224)
-              : spec.id === 'level9_dual_cable' || spec.id === 'template_dual_cable'
+              : spec.id === 'level9_dual_cable' ||
+                  spec.id === 'template_dual_cable' ||
+                  bundle?.scene_id === 'dual_cable_routing'
                 ? () => this.viewport.captureDualWristCamFrames(224)
                 : null
         );
@@ -1858,7 +1860,9 @@ class App {
             ? () => this.viewport.capturePolicyCamFrame()
             : spec.id === 'level8_assembly' || spec.id === 'template_module_assembly'
               ? () => this.viewport.captureWristCamFrame(224)
-              : spec.id === 'level9_dual_cable' || spec.id === 'template_dual_cable'
+              : spec.id === 'level9_dual_cable' ||
+                  spec.id === 'template_dual_cable' ||
+                  bundle?.scene_id === 'dual_cable_routing'
                 ? () => this.viewport.captureDualWristCamFrames(224)
                 : null
         );

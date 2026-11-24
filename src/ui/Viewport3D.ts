@@ -11,7 +11,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
-import type { FailureVisualSpec, GeomMeta, RobotId, SimSnapshot, ToolId } from '../adapters/types.ts';
+import type { DualCameraFramePayload, FailureVisualSpec, GeomMeta, RobotId, SimSnapshot, ToolId } from '../adapters/types.ts';
 import { computeDynamicClearance, computeEffectiveLinearSpeedMps } from '../engine/levels.ts';
 import { pick } from '../i18n/index.ts';
 import { B601RobotVisual, B601_READY_POSE, loadB601Assets, loadToolAssets, releaseCachedRobotGpu } from './RobotVisual.ts';
@@ -779,11 +779,31 @@ export class Viewport3D {
     }
     if (this.robotVisual && this.robotVisualActive()) this.robotVisual.applySnapshot(snap);
     this.sceneVisuals.update(snap);
-    this.updateIndicators(snap.io || {});
+    const io = snap.io || {};
+    this.updateIndicators(io);
+    this.updateClipLeds(io);
+  }
+
+  private updateClipLeds(io: Record<string, boolean | number>): void {
+    for (const { meta, pcamMat, displayMat } of this.raw) {
+      if (meta.name !== 'clip1_led' && meta.name !== 'clip2_led') continue;
+      const v = io[meta.name];
+      const lit = v === true || v === 1;
+      const hex = lit ? 0x26e659 : 0xd93333;
+      const mats = displayMat === pcamMat ? [pcamMat] : [pcamMat, displayMat];
+      for (const mat of mats) {
+        if (mat instanceof THREE.MeshStandardMaterial) {
+          mat.color.setHex(hex);
+          mat.emissive.setHex(hex);
+          mat.emissiveIntensity = lit ? 1.6 : 0.4;
+        }
+      }
+    }
   }
 
   private updateIndicators(io: Record<string, boolean | number>): void {
     for (const { name, mat } of this.indicators) {
+      if (name === 'clip1_led' || name === 'clip2_led') continue;
       let emissive: number | null = null;
       if (name.includes('test_pass') || name.includes('fixture')) {
         const v = io['fixture_test_pass'];
@@ -1148,11 +1168,11 @@ export class Viewport3D {
     return { target: this.wristRenderTarget, pixels: this.wristPixels! };
   }
 
-  private positionWristCameraFromObject(
+  private computeWristCameraMatrix(
     obj: THREE.Object3D | null,
     bodyLocalOffsetX = 0
-  ): void {
-    if (!obj) return;
+  ): THREE.Matrix4 | null {
+    if (!obj) return null;
     // Exact MuJoCo wrist camera extrinsics relative to end_link:
     // pos=[-0.0731, 0.0005, 0.066], quat(w,x,y,z)=[-0.49997684, -0.50002316, 0.49997684, 0.50002316]
     const localMat = new THREE.Matrix4().compose(
@@ -1162,8 +1182,21 @@ export class Viewport3D {
     );
     obj.updateWorldMatrix(true, false);
     const camWorld = new THREE.Matrix4().multiplyMatrices(obj.matrixWorld, localMat);
+    if (!camWorld.elements.every((n) => Number.isFinite(n))) {
+      return null;
+    }
+    return camWorld;
+  }
+
+  private positionWristCameraFromObject(
+    obj: THREE.Object3D | null,
+    bodyLocalOffsetX = 0
+  ): boolean {
+    const camWorld = this.computeWristCameraMatrix(obj, bodyLocalOffsetX);
+    if (!camWorld) return false;
     camWorld.decompose(this.wristCamera.position, this.wristCamera.quaternion, this.wristCamera.scale);
     this.wristCamera.updateMatrixWorld(true);
+    return true;
   }
 
   private withRawPcamState(fn: () => void): void {
@@ -1259,12 +1292,14 @@ export class Viewport3D {
 
   /**
    * Renders both `L_wrist` (`L_end_link`) and `R_wrist` (`R_end_link`) at `fovy=48.0°` using `this.raw`
-   * flat-shaded geoms, returning a single concatenated `Uint8Array(2 * size * size * 4)` of top-row-first
-   * RGBA frames (`[L_wrist, R_wrist]`).
+   * flat-shaded geoms, returning a typed `DualCameraFramePayload` with separate `left` and `right`
+   * top-row-first RGBA frames, or `null` if either wrist mount is missing or degenerate.
    */
-  public captureDualWristCamFrames(size = 224): Uint8Array {
-    const { target, pixels } = this.ensureWristRenderTarget(size);
-    const findEndLink = (side: 'L' | 'R'): { obj: THREE.Object3D | null; offsetX: number } => {
+  public captureDualWristCamFrames(size = 224): DualCameraFramePayload | null {
+    const findMount = (side: 'L' | 'R'): { obj: THREE.Object3D | null; offsetX: number } => {
+      const camName = `${side}_wrist`;
+      const namedCamGeom = this.raw.find((g) => g.meta.name === camName);
+      if (namedCamGeom) return { obj: namedCamGeom.mesh, offsetX: 0 };
       const bodyName = `${side}_end_link`;
       const direct = this.raw.find((g) => g.meta.name.includes(bodyName));
       if (direct) return { obj: direct.mesh, offsetX: 0 };
@@ -1278,11 +1313,40 @@ export class Viewport3D {
       return { obj: fallback?.mesh ?? null, offsetX: 0 };
     };
 
-    const leftEndLink = findEndLink('L');
-    const rightEndLink = findEndLink('R');
+    const leftMount = findMount('L');
+    const rightMount = findMount('R');
+    if (!leftMount.obj || !rightMount.obj) {
+      return null;
+    }
+
+    const leftCamWorld = this.computeWristCameraMatrix(leftMount.obj, leftMount.offsetX);
+    const rightCamWorld = this.computeWristCameraMatrix(rightMount.obj, rightMount.offsetX);
+    if (!leftCamWorld || !rightCamWorld) {
+      return null;
+    }
+
+    const leftPos = new THREE.Vector3();
+    const leftQuat = new THREE.Quaternion();
+    const leftScale = new THREE.Vector3();
+    leftCamWorld.decompose(leftPos, leftQuat, leftScale);
+
+    const rightPos = new THREE.Vector3();
+    const rightQuat = new THREE.Quaternion();
+    const rightScale = new THREE.Vector3();
+    rightCamWorld.decompose(rightPos, rightQuat, rightScale);
+
+    if (
+      leftPos.distanceToSquared(rightPos) < 1e-10 &&
+      Math.abs(leftQuat.dot(rightQuat)) > 1 - 1e-7
+    ) {
+      return null;
+    }
+
+    const { target, pixels } = this.ensureWristRenderTarget(size);
     const frameBytes = size * size * 4;
     const rowBytes = size * 4;
-    const out = new Uint8Array(2 * frameBytes);
+    const left = new Uint8Array(frameBytes);
+    const right = new Uint8Array(frameBytes);
     const prevFov = this.wristCamera.fov;
 
     try {
@@ -1293,28 +1357,29 @@ export class Viewport3D {
         const r = this.renderer;
         r.setRenderTarget(target);
 
-        const renderSide = (link: { obj: THREE.Object3D | null; offsetX: number }, outOffset: number) => {
-          this.positionWristCameraFromObject(link.obj, link.offsetX);
+        const renderSide = (camWorld: THREE.Matrix4, outBuf: Uint8Array) => {
+          camWorld.decompose(this.wristCamera.position, this.wristCamera.quaternion, this.wristCamera.scale);
+          this.wristCamera.updateMatrixWorld(true);
           r.clear();
           r.render(this.scene, this.wristCamera);
           r.readRenderTargetPixels(target, 0, 0, size, size, pixels);
           for (let row = 0; row < size; row++) {
-            out.set(
+            outBuf.set(
               pixels.subarray(row * rowBytes, (row + 1) * rowBytes),
-              outOffset + (size - 1 - row) * rowBytes
+              (size - 1 - row) * rowBytes
             );
           }
         };
 
-        renderSide(leftEndLink, 0);
-        renderSide(rightEndLink, frameBytes);
+        renderSide(leftCamWorld, left);
+        renderSide(rightCamWorld, right);
       });
     } finally {
       this.wristCamera.fov = prevFov;
       this.wristCamera.updateProjectionMatrix();
     }
 
-    return out;
+    return { kind: 'dual', width: size, height: size, left, right };
   }
 
   private renderPolicyFrame(): Uint8Array {
