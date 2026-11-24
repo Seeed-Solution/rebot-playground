@@ -765,6 +765,9 @@ export class Viewport3D {
       if (meta.type === 0) {
         material.metalness = 0;
         material.roughness = 0.9;
+        if (this.isDualArm && meta.name === 'table') {
+          material.color.setRGB(0.85, 0.87, 0.90, THREE.SRGBColorSpace);
+        }
       }
       let displayMat: THREE.Material = material;
       if (meta.type === 7) {

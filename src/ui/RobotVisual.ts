@@ -878,7 +878,8 @@ export class B601RobotVisual {
       ['right_finger', 'tool_thin_compliant_right', -1],
     ] as const) {
       const g = new THREE.Group();
-      g.add(mesh(b.geo(rbox(0.018, 0.008, 0.014, 0.0015)), mountMat, -0.028, side * 0.004, 0));
+      // Bolt thin compliant blade solidly onto the B601 rail carriage (x=-0.058 .. -0.020) with zero air gap
+      g.add(mesh(b.geo(rbox(0.040, 0.010, 0.014, 0.0015)), mountMat, -0.040, side * 0.004, 0));
       g.add(mesh(b.geo(rbox(0.056, 0.0032, 0.013, 0.0008)), bladeMat, 0.006, side * 0.0022, 0));
       out.push(this.attach(link, g, name));
     }
