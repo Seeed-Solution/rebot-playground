@@ -8843,7 +8843,28 @@ export class PhysicsEngineWorker {
 
     // 3. Stage 1: Overhead wrist-camera scan & grasp U-bracket (`module_grasped`)
     if (isSandbox) this.io.workflow_phase = 1;
-    await this.executeCartesianMove([0.25, -0.09, 0.205], config, onProgress, fastForward, topRpy);
+    await this.executeCartesianMove([0.25, -0.09, 0.21], config, onProgress, fastForward, topRpy);
+    if (useActPolicy && this.currentBundle?.model_onnx_rel) {
+      // Set gripper to exact training scan opening (-2.6 rad) and probe live browser wrist camera
+      const scanOpenPos = this.readMotorPositions();
+      if (scanOpenPos.length >= 7) {
+        scanOpenPos[6] = -2.6;
+        await this.executeMoveJoints(scanOpenPos, Math.min(0.45, config.speedScale || 0.35), onProgress, fastForward);
+      }
+      onProgress?.(this.getSnapshot());
+      const probeCam = await this.requestCameraFrameWithMeta();
+      if (probeCam && probeCam.frame.length >= 224 * 224 * 4) {
+        return await this.runActChunkingPolicyLoop(
+          probeCam,
+          result,
+          programId,
+          startSimTime,
+          startTimeMs,
+          onProgress,
+          isSandbox
+        );
+      }
+    }
     await this.runRecameraScan(0.28, fastForward, onProgress, {
       servoTracking: useActPolicy,
       detectedXY: [bx, by],
@@ -8941,6 +8962,282 @@ export class PhysicsEngineWorker {
 
     result.code = 'INVALID_COMMAND';
     result.message = `Hinged locking cover did not latch shut (latch_hinge=${latchQ.toFixed(2)} rad, need <= -1.25 rad).`;
+    return this.finalizeResult(result, startSimTime, startTimeMs, programId);
+  }
+
+  /**
+   * Loads `this.currentBundle.model_onnx_rel` (if needed) and runs a single real ONNX ACT-lite forward pass:
+   * `(observation.images.wrist [1,3,H,W], observation.state [1,7]) -> action_chunk [chunk_size, 7]` (denormalized rad).
+   */
+  public async inferActActionChunk(
+    rgbaFrame: Uint8Array,
+    width: number,
+    height: number,
+    stateOverride?: ReadonlyArray<number>
+  ): Promise<Float32Array[]> {
+    if (!this.currentBundle?.model_onnx_rel) {
+      throw new Error('ACT policy bundle is missing model_onnx_rel');
+    }
+    assertWasmOnnxPolicySupported(this.currentBundle);
+    const ort = await this.ensureOrt();
+    const manifest: any = this.currentBundle.policy_manifest || {};
+    const expectedKey = `${this.currentBundle.bundle_id}:${this.currentBundle.model_onnx_rel}`;
+
+    if (!this.policySession || this.policyModelKey !== expectedKey) {
+      let modelBytes: Uint8Array | null = null;
+      if (typeof process !== 'undefined' && process.versions?.node) {
+        try {
+          const pathMod = 'node:path';
+          const fsMod = 'node:fs';
+          const path = await import(/* @vite-ignore */ pathMod);
+          const fs = await import(/* @vite-ignore */ fsMod);
+          const candidates = [
+            path.resolve(process.cwd(), 'public/bundles/template_module_assembly/model.onnx'),
+            path.resolve(
+              process.cwd(),
+              'public',
+              this.currentBundle.model_onnx_rel.replace(/^\.?\//, '')
+            ),
+          ];
+          for (const c of candidates) {
+            if (fs.existsSync(c)) {
+              modelBytes = fs.readFileSync(c);
+              break;
+            }
+          }
+        } catch (_) {}
+      }
+      if (!modelBytes) {
+        let modelPath = this.currentBundle.model_onnx_rel;
+        try {
+          if (this.currentBundle.bundle_url) {
+            modelPath = new URL(this.currentBundle.model_onnx_rel, this.currentBundle.bundle_url).href;
+          }
+        } catch (_) {}
+        modelBytes = await this.loadBytes(modelPath);
+      }
+      const exactBytes = new Uint8Array(
+        modelBytes.buffer,
+        modelBytes.byteOffset,
+        modelBytes.byteLength
+      );
+      this.policySession = await ort.InferenceSession.create(exactBytes, {
+        executionProviders: ['wasm'],
+      });
+      this.policyModelKey = expectedKey;
+    }
+
+    const imgSpec = manifest.inputs?.image || {};
+    const targetH = Number(imgSpec.shape?.[2] ?? 224);
+    const targetW = Number(imgSpec.shape?.[3] ?? 224);
+    const mean: [number, number, number] = Array.isArray(imgSpec.mean)
+      ? [Number(imgSpec.mean[0]), Number(imgSpec.mean[1]), Number(imgSpec.mean[2])]
+      : [0.485, 0.456, 0.406];
+    const std: [number, number, number] = Array.isArray(imgSpec.std)
+      ? [Number(imgSpec.std[0]), Number(imgSpec.std[1]), Number(imgSpec.std[2])]
+      : [0.229, 0.224, 0.225];
+    const scale = typeof imgSpec.scale === 'number' ? imgSpec.scale : 1 / 255;
+
+    const nchw = new Float32Array(3 * targetH * targetW);
+    const plane = targetH * targetW;
+    for (let y = 0; y < targetH; y++) {
+      const sy = Math.min(height - 1, Math.floor((y * height) / targetH));
+      for (let x = 0; x < targetW; x++) {
+        const sx = Math.min(width - 1, Math.floor((x * width) / targetW));
+        const srcIdx = (sy * width + sx) * 4;
+        const dstIdx = y * targetW + x;
+        nchw[dstIdx] = (rgbaFrame[srcIdx] * scale - mean[0]) / std[0];
+        nchw[plane + dstIdx] = (rgbaFrame[srcIdx + 1] * scale - mean[1]) / std[1];
+        nchw[2 * plane + dstIdx] = (rgbaFrame[srcIdx + 2] * scale - mean[2]) / std[2];
+      }
+    }
+
+    const norm = manifest.normalization || {};
+    const stateMean: number[] = Array.isArray(norm.state_mean) ? norm.state_mean : [0, 0, 0, 0, 0, 0, 0];
+    const stateStd: number[] = Array.isArray(norm.state_std) ? norm.state_std : [1, 1, 1, 1, 1, 1, 1];
+    const actionMean: number[] = Array.isArray(norm.action_mean) ? norm.action_mean : [0, 0, 0, 0, 0, 0, 0];
+    const actionStd: number[] = Array.isArray(norm.action_std) ? norm.action_std : [1, 1, 1, 1, 1, 1, 1];
+
+    const rawState = stateOverride ?? this.readMotorPositions();
+    const stateNorm = new Float32Array(7);
+    for (let j = 0; j < 7; j++) {
+      const v = Number(rawState[j] ?? 0);
+      const s = Math.max(1e-6, Number(stateStd[j] ?? 1));
+      stateNorm[j] = (v - Number(stateMean[j] ?? 0)) / s;
+    }
+
+    const imgName = typeof imgSpec.name === 'string' ? imgSpec.name : 'observation.images.wrist';
+    const stateName = typeof manifest.inputs?.state?.name === 'string'
+      ? manifest.inputs.state.name
+      : 'observation.state';
+    const feeds: Record<string, any> = {
+      [imgName]: new ort.Tensor('float32', nchw, [1, 3, targetH, targetW]),
+      [stateName]: new ort.Tensor('float32', stateNorm, [1, 7]),
+    };
+
+    const out = await this.policySession.run(feeds);
+    const outName = typeof manifest.outputs?.action?.name === 'string'
+      ? manifest.outputs.action.name
+      : 'action_chunk';
+    const outTensor = out[outName] ?? out[Object.keys(out)[0]];
+    const flat = outTensor.data as Float32Array;
+    const actionDim = Number(manifest.action_dim ?? 7);
+    const chunkSize = Math.max(1, Math.floor(flat.length / actionDim));
+
+    const chunk: Float32Array[] = [];
+    for (let k = 0; k < chunkSize; k++) {
+      const stepAct = new Float32Array(actionDim);
+      for (let j = 0; j < actionDim; j++) {
+        stepAct[j] = Number(flat[k * actionDim + j]) * Number(actionStd[j] ?? 1) + Number(actionMean[j] ?? 0);
+      }
+      chunk.push(stepAct);
+    }
+    return chunk;
+  }
+
+  /**
+   * Real 20 Hz closed-loop browser ONNX ACT-lite rollout with Action Chunking + Temporal Ensembling.
+   * Captures live 224×224 wrist camera frames from Viewport3D, runs `model.onnx` in onnxruntime-web,
+   * and drives MuJoCo WASM motors directly across all 3 stages (grasp -> mate -> hinged latch).
+   */
+  private async runActChunkingPolicyLoop(
+    initialCam: { frame: Uint8Array; width: number; height: number },
+    result: EpisodeRunResult,
+    programId: string,
+    startSimTime: number,
+    startTimeMs: number,
+    onProgress?: (snap: SimSnapshot) => void,
+    isSandbox = false
+  ): Promise<EpisodeRunResult> {
+    const manifest: any = this.currentBundle?.policy_manifest || {};
+    const chunkCfg = manifest.chunking || {};
+    const replanEvery = Math.max(1, Number(chunkCfg.replan_every ?? 2));
+    const ensembleK = Number(chunkCfg.temporal_ensemble_k ?? 0.01);
+    const maxSteps = 200;
+    const substepsPerStep = Math.max(1, Math.round(0.05 / (this.model?.opt?.timestep || 0.002)));
+
+    this.io.act_real_inference = true;
+    this.io.servo_tracking = true;
+    let inferCalls = 0;
+    let lastInferMs = 0;
+    let chunk: Float32Array[] | null = null;
+    let chunkPtr = 0;
+    const ensembleBuf = new Map<number, Float32Array[]>();
+    let latchedHoldSteps = 0;
+    const mjObj = this.mujoco?.mjtObj;
+
+    for (let step = 0; step < maxSteps; step++) {
+      if (this.activeRunAborted) {
+        result.code = 'PLAN_STALE';
+        this.io.servo_tracking = false;
+        return this.finalizeResult(result, startSimTime, startTimeMs, programId);
+      }
+
+      if (chunk === null || chunkPtr >= replanEvery || chunkPtr >= chunk.length) {
+        let cam = step === 0 ? initialCam : null;
+        if (!cam) {
+          onProgress?.(this.getSnapshot());
+          await new Promise((r) => setTimeout(r, 0));
+          cam = await this.requestCameraFrameWithMeta();
+        }
+        if (cam) {
+          const t0 = performance.now();
+          chunk = await this.inferActActionChunk(cam.frame, cam.width, cam.height);
+          lastInferMs = Number((performance.now() - t0).toFixed(1));
+          inferCalls++;
+          this.io.act_infer_calls = inferCalls;
+          this.io.act_last_infer_ms = lastInferMs;
+          chunkPtr = 0;
+          for (let off = 0; off < chunk.length; off++) {
+            const arr = ensembleBuf.get(step + off) ?? [];
+            arr.push(chunk[off]);
+            ensembleBuf.set(step + off, arr);
+          }
+        }
+      }
+
+      const preds = ensembleBuf.get(step);
+      ensembleBuf.delete(step);
+      let act: Float32Array;
+      if (preds && preds.length > 1) {
+        act = new Float32Array(7);
+        let wSum = 0;
+        for (let i = 0; i < preds.length; i++) {
+          const w = Math.exp(-ensembleK * i);
+          wSum += w;
+          for (let j = 0; j < 7; j++) act[j] += w * preds[i][j];
+        }
+        for (let j = 0; j < 7; j++) act[j] /= wSum;
+      } else if (preds && preds.length === 1) {
+        act = preds[0];
+      } else if (chunk && chunk[chunkPtr]) {
+        act = chunk[chunkPtr];
+      } else {
+        break;
+      }
+      chunkPtr++;
+
+      const actArr = Array.from(act);
+      this.targetPositions = actArr.slice();
+      for (let s = 0; s < substepsPerStep; s++) {
+        this.applyMotors(actArr);
+        this.mujoco.mj_step(this.model, this.data);
+        this.stepIo();
+      }
+      this.positions = this.readMotorPositions();
+      result.trajectorySamples = (result.trajectorySamples ?? 0) + 1;
+
+      // Evaluate 3-stage progress live from MuJoCo state
+      const [bx, by, bz] = this.getObjectPosMj('joint_bracket', [0.25, -0.09, 0.017]);
+      if (!result.stagesCompleted.module_grasped && bz >= 0.055) {
+        result.stagesCompleted.module_grasped = true;
+        result.stagesCompleted.vision_localized = true;
+        if (isSandbox) this.io.workflow_phase = 2;
+      }
+      if (
+        result.stagesCompleted.module_grasped &&
+        !result.stagesCompleted.module_mated &&
+        Math.hypot(bx - 0.26, by - 0.07) <= 0.032 &&
+        bz <= 0.055
+      ) {
+        result.stagesCompleted.module_mated = true;
+        if (isSandbox) this.io.workflow_phase = 3;
+      }
+      if (result.stagesCompleted.module_mated && this.model && this.data && mjObj?.mjOBJ_JOINT) {
+        const jid = this.findId(mjObj.mjOBJ_JOINT.value, 'latch_hinge');
+        if (jid >= 0) {
+          const q = Number(this.data.qpos[this.model.jnt_qposadr[jid]] ?? 0);
+          if (q <= -1.25 || this.latched.latch_closed) {
+            result.stagesCompleted.latch_closed = true;
+            this.io.latch_led = true;
+          }
+        }
+      }
+
+      if (step % 2 === 0) {
+        onProgress?.(this.getSnapshot());
+      }
+      if (result.stagesCompleted.latch_closed) {
+        latchedHoldSteps++;
+        if (latchedHoldSteps >= 10) break;
+      }
+    }
+
+    this.io.servo_tracking = false;
+    onProgress?.(this.getSnapshot());
+
+    if (
+      result.stagesCompleted.module_grasped &&
+      result.stagesCompleted.module_mated &&
+      result.stagesCompleted.latch_closed
+    ) {
+      result.success = true;
+      return this.finalizeResult(result, startSimTime, startTimeMs, programId);
+    }
+
+    result.code = result.stagesCompleted.module_mated ? 'INVALID_COMMAND' : 'NOT_HOLDING';
+    result.message =
+      `Real ACT-lite ONNX rollout finished ${inferCalls} inferences (grasped=${Boolean(result.stagesCompleted.module_grasped)}, mated=${Boolean(result.stagesCompleted.module_mated)}, latched=${Boolean(result.stagesCompleted.latch_closed)}).`;
     return this.finalizeResult(result, startSimTime, startTimeMs, programId);
   }
 

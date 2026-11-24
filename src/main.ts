@@ -1621,7 +1621,11 @@ class App {
 
       if (this.adapter.setCameraFrameProvider) {
         this.adapter.setCameraFrameProvider(
-          spec.id === 'level5_policy' ? () => this.viewport.capturePolicyCamFrame() : null
+          spec.id === 'level5_policy'
+            ? () => this.viewport.capturePolicyCamFrame()
+            : spec.id === 'level8_assembly' || spec.id === 'template_module_assembly'
+              ? () => this.viewport.captureWristCamFrame(224)
+              : null
         );
       }
       if (isLevel(spec)) recordFunnelEvent('level_start', { levelId: spec.id, toolId: this.config.toolId });
@@ -1742,7 +1746,13 @@ class App {
       this.refreshKeepouts();
       this.pushParamPreview();
       if (this.adapter.setCameraFrameProvider) {
-        this.adapter.setCameraFrameProvider(spec.id === 'level5_policy' ? () => this.viewport.capturePolicyCamFrame() : null);
+        this.adapter.setCameraFrameProvider(
+          spec.id === 'level5_policy'
+            ? () => this.viewport.capturePolicyCamFrame()
+            : spec.id === 'level8_assembly' || spec.id === 'template_module_assembly'
+              ? () => this.viewport.captureWristCamFrame(224)
+              : null
+        );
       }
       this.engineReady = true;
       await this.refreshGhost();

@@ -96,4 +96,33 @@ describe('Level 8 & Sandbox template_module_assembly (MIT ACT-lite)', () => {
     expect(res.stagesCompleted.latch_closed).toBe(true);
     expect(res.finalIo.latch_led).toBe(true);
   }, 60_000);
+
+  it('runs real onnxruntime-web forward inference on model.onnx and returns finite 24x7 denormalized action chunks', async () => {
+    const bundle = loadAssemblyBundle();
+    const worker = new PhysicsEngineWorker();
+    await worker.init('http://127.0.0.1/');
+    await worker.loadBundle(bundle, 42);
+
+    const syntheticFrame = new Uint8Array(224 * 224 * 4);
+    for (let i = 0; i < 224 * 224; i++) {
+      syntheticFrame[i * 4] = 46;
+      syntheticFrame[i * 4 + 1] = 112;
+      syntheticFrame[i * 4 + 2] = 158;
+      syntheticFrame[i * 4 + 3] = 255;
+    }
+
+    const chunk = await worker.inferActActionChunk(
+      syntheticFrame,
+      224,
+      224,
+      [0.0, -1.65, -1.27, 1.18, 0.0, 0.0, -2.6]
+    );
+    expect(chunk).toHaveLength(24);
+    for (const stepAct of chunk) {
+      expect(stepAct).toHaveLength(7);
+      for (let j = 0; j < 7; j++) {
+        expect(Number.isFinite(stepAct[j])).toBe(true);
+      }
+    }
+  }, 60_000);
 });

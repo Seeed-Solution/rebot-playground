@@ -154,6 +154,9 @@ export class Viewport3D {
   private readonly policyCamera: THREE.PerspectiveCamera;
   private readonly policyRenderTarget: THREE.WebGLRenderTarget;
   private readonly rawPixels = new Uint8Array(PCAM_SIZE * PCAM_SIZE * 4);
+  private readonly wristCamera = new THREE.PerspectiveCamera(24.6505, 1.0, 0.02, 2.0);
+  private wristRenderTarget: THREE.WebGLRenderTarget | null = null;
+  private wristPixels: Uint8Array | null = null;
   private policyFrameListener: ((frame: Uint8Array) => void) | null = null;
 
   private meshes = new Map<number, THREE.Mesh>();
@@ -1123,6 +1126,112 @@ export class Viewport3D {
     return flipped;
   }
 
+  /**
+   * Renders the B601-DM wrist reCamera (`fovy=24.65°`, attached to `end_link`) synchronously at `size×size`
+   * (default 224×224) using MuJoCo flat-shaded geoms, returning a top-row-first RGBA buffer for ONNX ACT inference.
+   */
+  public captureWristCamFrame(size = 224): Uint8Array {
+    if (!this.wristRenderTarget || this.wristRenderTarget.width !== size) {
+      this.wristRenderTarget?.dispose();
+      this.wristRenderTarget = new THREE.WebGLRenderTarget(size, size, {
+        format: THREE.RGBAFormat,
+        type: THREE.UnsignedByteType,
+      });
+      this.wristRenderTarget.texture.colorSpace = THREE.SRGBColorSpace;
+      this.wristPixels = new Uint8Array(size * size * 4);
+    }
+
+    // Position wristCamera from end_link using the exact MuJoCo `wrist` camera extrinsics:
+    // pos=[-0.0731, 0.0005, 0.066], quat(w,x,y,z)=[-0.49997684, -0.50002316, 0.49997684, 0.50002316]
+    const localMat = new THREE.Matrix4().compose(
+      new THREE.Vector3(-0.0731, 0.0005, 0.066),
+      new THREE.Quaternion(-0.50002316, 0.49997684, 0.50002316, -0.49997684),
+      new THREE.Vector3(1, 1, 1)
+    );
+    const endLinkObj =
+      this.robotVisual?.getLink('end_link') ??
+      this.raw.find((g) => g.meta.name.includes('end_link'))?.mesh ??
+      null;
+    if (endLinkObj) {
+      endLinkObj.updateWorldMatrix(true, false);
+      const camWorld = new THREE.Matrix4().multiplyMatrices(endLinkObj.matrixWorld, localMat);
+      camWorld.decompose(this.wristCamera.position, this.wristCamera.quaternion, this.wristCamera.scale);
+      this.wristCamera.updateMatrixWorld(true);
+    }
+
+    const r = this.renderer;
+    const prevShadows = r.shadowMap.enabled;
+    const prevToneMapping = r.toneMapping;
+    const prevBackground = this.scene.background;
+    const prevFog = this.scene.fog;
+    const prevEnv = this.scene.environment;
+    const overlays: THREE.Object3D[] = [
+      this.keepoutGroup,
+      this.triad,
+      this.grid,
+      this.sky,
+      this.sceneVisuals.root,
+      this.actualTrailLine,
+    ];
+    if (this.ghostLine) overlays.push(this.ghostLine);
+    if (this.idealRefLine) overlays.push(this.idealRefLine);
+    if (this.ghostDot) overlays.push(this.ghostDot);
+    if (this.robotVisual) overlays.push(this.robotVisual.object);
+    const prevVisible = overlays.map((o) => o.visible);
+    const rawVisible = this.raw.map((g) => g.mesh.visible);
+
+    r.toneMapping = THREE.NoToneMapping;
+    r.shadowMap.enabled = false;
+    this.scene.background = null;
+    this.scene.fog = null;
+    this.scene.environment = null;
+    overlays.forEach((o) => (o.visible = false));
+    for (const g of this.raw) {
+      g.mesh.visible = true;
+      g.mesh.material = g.pcamMat;
+    }
+    this.mainLights.forEach(({ light }) => (light.intensity = 0));
+    this.pcamAmbient.intensity = 1.2;
+    this.pcamSun.intensity = 1.4;
+
+    const prevClear = r.getClearColor(new THREE.Color());
+    const prevAlpha = r.getClearAlpha();
+    r.setClearColor(0x000000, 1);
+    r.setRenderTarget(this.wristRenderTarget);
+    r.clear();
+    r.render(this.scene, this.wristCamera);
+    r.setRenderTarget(null);
+    r.setClearColor(prevClear, prevAlpha);
+
+    const pixels = this.wristPixels!;
+    r.readRenderTargetPixels(this.wristRenderTarget, 0, 0, size, size, pixels);
+
+    r.toneMapping = prevToneMapping;
+    r.shadowMap.enabled = prevShadows;
+    this.scene.background = prevBackground;
+    this.scene.fog = prevFog;
+    this.scene.environment = prevEnv;
+    overlays.forEach((o, i) => (o.visible = prevVisible[i]));
+    this.raw.forEach((g, i) => {
+      g.mesh.visible = rawVisible[i];
+      g.mesh.material = g.displayMat;
+    });
+    this.mainLights.forEach(({ light, intensity }) => (light.intensity = intensity));
+    this.pcamAmbient.intensity = 0;
+    this.pcamSun.intensity = 0;
+
+    const rowBytes = size * 4;
+    const flipped = new Uint8Array(size * size * 4);
+    for (let row = 0; row < size; row++) {
+      flipped.set(
+        pixels.subarray(row * rowBytes, (row + 1) * rowBytes),
+        (size - 1 - row) * rowBytes
+      );
+    }
+    this.policyFrameListener?.(flipped);
+    return flipped;
+  }
+
   private renderPolicyFrame(): Uint8Array {
     const r = this.renderer;
     const prevShadows = r.shadowMap.enabled;
@@ -1237,6 +1346,8 @@ export class Viewport3D {
     this.envRT.dispose();
     this.pmrem.dispose();
     this.policyRenderTarget.dispose();
+    this.wristRenderTarget?.dispose();
+    this.wristRenderTarget = null;
     this.renderer.dispose();
     this.renderer.domElement.remove();
   }
