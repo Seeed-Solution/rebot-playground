@@ -282,7 +282,7 @@ class App {
   private initialSandboxRestored = false;
   private sandboxScene: SandboxSceneSpec = defaultSandboxSceneForTemplate('template_pcb');
   private sandboxBlocks: SandboxBlock[] = defaultBlocksForTemplate('template_pcb');
-  private sandboxTab: SandboxWorkbenchTab = 'blocks';
+  private sandboxTab: SandboxWorkbenchTab = 'api';
   private sandboxExpandedBlockId: string | null = null;
   private sandboxActiveBlockIndex: number | null = null;
   private sandboxFailedBlockId: string | null = null;
@@ -999,6 +999,110 @@ class App {
         return snap;
       },
       exportArtifact: () => this.exportSandboxArtifact(),
+      moveTo: async (params: unknown) => {
+        if (this.running || this.loading || this.applyingAsset || !(this.adapter instanceof StaticWasmAdapter)) {
+          throw new BridgeRpcError('BUSY', 'Simulation is busy or not running in WASM sandbox mode.');
+        }
+        const p = (typeof params === 'object' && params !== null ? params : {}) as Record<string, unknown>;
+        if (!Array.isArray(p.xyz) || p.xyz.length !== 3) {
+          throw new BridgeRpcError('INVALID_PARAMS', 'moveTo requires xyz: [x, y, z].');
+        }
+        const res = await this.adapter.agentMoveTo(
+          {
+            xyz: [Number(p.xyz[0]), Number(p.xyz[1]), Number(p.xyz[2])],
+            rpy: Array.isArray(p.rpy) && p.rpy.length === 3
+              ? [Number(p.rpy[0]), Number(p.rpy[1]), Number(p.rpy[2])]
+              : undefined,
+            speedScale: typeof p.speedScale === 'number' ? p.speedScale : undefined,
+            linearSpeedMps: typeof p.linearSpeedMps === 'number' ? p.linearSpeedMps : undefined,
+          },
+          (snap) => this.applySnapshot(snap)
+        );
+        return res;
+      },
+      moveJoints: async (params: unknown) => {
+        if (this.running || this.loading || this.applyingAsset || !(this.adapter instanceof StaticWasmAdapter)) {
+          throw new BridgeRpcError('BUSY', 'Simulation is busy or not running in WASM sandbox mode.');
+        }
+        const p = (typeof params === 'object' && params !== null ? params : {}) as Record<string, unknown>;
+        if (!Array.isArray(p.positions) || p.positions.length < 6) {
+          throw new BridgeRpcError('INVALID_PARAMS', 'moveJoints requires positions: number[6..7].');
+        }
+        return this.adapter.agentMoveJoints(
+          {
+            positions: p.positions.map(Number),
+            speedScale: typeof p.speedScale === 'number' ? p.speedScale : undefined,
+          },
+          (snap) => this.applySnapshot(snap)
+        );
+      },
+      gripper: async (params: unknown) => {
+        if (this.running || this.loading || this.applyingAsset || !(this.adapter instanceof StaticWasmAdapter)) {
+          throw new BridgeRpcError('BUSY', 'Simulation is busy or not running in WASM sandbox mode.');
+        }
+        const p = (typeof params === 'object' && params !== null ? params : {}) as Record<string, unknown>;
+        if (typeof p.fraction !== 'number' || !Number.isFinite(p.fraction)) {
+          throw new BridgeRpcError('INVALID_PARAMS', 'gripper requires fraction in [0, 1].');
+        }
+        return this.adapter.agentGripper({ fraction: p.fraction }, (snap) => this.applySnapshot(snap));
+      },
+      setIo: async (params: unknown) => {
+        if (this.running || this.loading || this.applyingAsset) {
+          throw new BridgeRpcError('BUSY', 'Simulation is busy or loading.');
+        }
+        const p = (typeof params === 'object' && params !== null ? params : {}) as Record<string, unknown>;
+        if (typeof p.channel !== 'string' || !p.channel.trim()) {
+          throw new BridgeRpcError('INVALID_PARAMS', 'setIo requires channel and value.');
+        }
+        await this.adapter.setIo(p.channel, p.value as boolean | number);
+        const snap = await this.adapter.getSnapshot();
+        if (snap) this.applySnapshot(snap);
+        return { ok: true, channel: p.channel, value: p.value, io: snap?.io ?? {} };
+      },
+      captureCamera: async (params?: unknown) => {
+        const p = (typeof params === 'object' && params !== null ? params : {}) as Record<string, unknown>;
+        const camera = p.camera === 'overhead' ? 'overhead' : 'wrist';
+        const size = camera === 'overhead'
+          ? 64
+          : Math.max(64, Math.min(512, Math.round(Number(p.size ?? 224) || 224)));
+        const rgba =
+          camera === 'overhead'
+            ? this.viewport.capturePolicyCamFrame()
+            : this.viewport.captureWristCamFrame(size);
+        let dataUrl = '';
+        if (typeof document !== 'undefined') {
+          const canvas = document.createElement('canvas');
+          canvas.width = size;
+          canvas.height = size;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            const imgData = new ImageData(new Uint8ClampedArray(rgba), size, size);
+            ctx.putImageData(imgData, 0, 0);
+            dataUrl = canvas.toDataURL('image/png');
+          }
+        }
+        return { ok: true, camera, width: size, height: size, format: 'image/png;base64', dataUrl };
+      },
+      detect: async (params?: unknown) => {
+        if (!(this.adapter instanceof StaticWasmAdapter)) {
+          throw new BridgeRpcError('UNSUPPORTED', 'detect requires WASM sandbox adapter.');
+        }
+        const p = (typeof params === 'object' && params !== null ? params : {}) as Record<string, unknown>;
+        return this.adapter.agentDetect({ label: typeof p.label === 'string' ? p.label : undefined });
+      },
+      executeSteps: async (params: unknown) => {
+        if (this.running || this.loading || this.applyingAsset || !(this.adapter instanceof StaticWasmAdapter)) {
+          throw new BridgeRpcError('BUSY', 'Simulation is busy or not running in WASM sandbox mode.');
+        }
+        const p = (typeof params === 'object' && params !== null ? params : {}) as Record<string, unknown>;
+        if (!Array.isArray(p.steps) || p.steps.length === 0) {
+          throw new BridgeRpcError('INVALID_PARAMS', 'executeSteps requires non-empty steps array.');
+        }
+        return this.adapter.agentExecuteSteps(
+          { steps: p.steps as Array<Record<string, unknown>> },
+          (snap) => this.applySnapshot(snap)
+        );
+      },
       importCustomAsset: async (params: unknown) => {
         if (this.running || this.loading || this.applyingAsset) {
           throw new BridgeRpcError('BUSY', 'Simulation is busy or loading.');

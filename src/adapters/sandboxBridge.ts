@@ -38,7 +38,14 @@ export type SandboxBridgeMethod =
   | 'importCustomAsset'
   | 'clearCustomAsset'
   | 'listArmdSandboxPacks'
-  | 'loadArmdSandboxScene';
+  | 'loadArmdSandboxScene'
+  | 'moveTo'
+  | 'moveJoints'
+  | 'gripper'
+  | 'setIo'
+  | 'captureCamera'
+  | 'detect'
+  | 'executeSteps';
 
 export type SandboxBridgeEventName =
   | 'ready'
@@ -113,6 +120,13 @@ export interface SandboxBridgeController {
   clearCustomAsset?: () => Promise<unknown>;
   listArmdSandboxPacks?: (params?: unknown) => Promise<unknown>;
   loadArmdSandboxScene?: (params?: unknown) => Promise<unknown>;
+  moveTo?: (params: unknown) => Promise<unknown>;
+  moveJoints?: (params: unknown) => Promise<unknown>;
+  gripper?: (params: unknown) => Promise<unknown>;
+  setIo?: (params: unknown) => Promise<unknown>;
+  captureCamera?: (params?: unknown) => Promise<unknown>;
+  detect?: (params?: unknown) => Promise<unknown>;
+  executeSteps?: (params: unknown) => Promise<unknown>;
   runTest: (seed?: number) => Promise<EpisodeRunResult>;
   runBatch: (count?: number) => Promise<unknown>;
   reset: (seed?: number) => Promise<SandboxStateSnapshot>;
@@ -131,6 +145,13 @@ export interface SandboxBridgeApi {
   clearCustomAsset?: () => Promise<unknown>;
   listArmdSandboxPacks?: (params?: unknown) => Promise<unknown>;
   loadArmdSandboxScene?: (params?: unknown) => Promise<unknown>;
+  moveTo?: (params: unknown) => Promise<unknown>;
+  moveJoints?: (params: unknown) => Promise<unknown>;
+  gripper?: (params: unknown) => Promise<unknown>;
+  setIo?: (params: unknown) => Promise<unknown>;
+  captureCamera?: (params?: unknown) => Promise<unknown>;
+  detect?: (params?: unknown) => Promise<unknown>;
+  executeSteps?: (params: unknown) => Promise<unknown>;
   runTest: (seed?: number) => Promise<EpisodeRunResult>;
   runBatch: (count?: number) => Promise<unknown>;
   reset: (seed?: number) => Promise<SandboxStateSnapshot>;
@@ -155,6 +176,13 @@ const ALLOWED_METHODS = new Set<string>([
   'runBatch',
   'reset',
   'exportArtifact',
+  'moveTo',
+  'moveJoints',
+  'gripper',
+  'setIo',
+  'captureCamera',
+  'detect',
+  'executeSteps',
 ]);
 
 export const SANDBOX_BRIDGE_METHODS: MethodDescriptor[] = [
@@ -317,6 +345,128 @@ export const SANDBOX_BRIDGE_METHODS: MethodDescriptor[] = [
     examples: [{ sceneId: 'pcb_suction', armdUrl: 'http://127.0.0.1:8765' }],
     timeoutMs: 15000,
   },
+  {
+    name: 'moveTo',
+    kind: 'action',
+    summary: 'Move TCP to Cartesian target [x, y, z] (metres) with optional [roll, pitch, yaw] through MuJoCo + armd_core IK & safety guards.',
+    inputSchema: {
+      type: 'object',
+      required: ['xyz'],
+      additionalProperties: false,
+      properties: {
+        xyz: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 },
+        rpy: { type: 'array', items: { type: 'number' }, minItems: 3, maxItems: 3 },
+        speedScale: { type: 'number', minimum: 0.1, maximum: 1.0 },
+        linearSpeedMps: { type: 'number', minimum: 0.01, maximum: 0.25 },
+      },
+    },
+    examples: [{ xyz: [0.25, -0.09, 0.12], rpy: [0, 1.5708, 0], speedScale: 0.35 }],
+    timeoutMs: 30000,
+  },
+  {
+    name: 'moveJoints',
+    kind: 'action',
+    summary: 'Move arm/gripper joints directly to target radian positions.',
+    inputSchema: {
+      type: 'object',
+      required: ['positions'],
+      additionalProperties: false,
+      properties: {
+        positions: { type: 'array', items: { type: 'number' }, minItems: 6, maxItems: 7 },
+        speedScale: { type: 'number', minimum: 0.1, maximum: 1.0 },
+      },
+    },
+    examples: [{ positions: [0, -1.167, -1.565, 1.435, 0, 1.5708, 0], speedScale: 0.35 }],
+    timeoutMs: 30000,
+  },
+  {
+    name: 'gripper',
+    kind: 'action',
+    summary: 'Open or close the gripper (0.0 closed .. 1.0 open) and report contact-grasped objects.',
+    inputSchema: {
+      type: 'object',
+      required: ['fraction'],
+      additionalProperties: false,
+      properties: {
+        fraction: { type: 'number', minimum: 0, maximum: 1 },
+      },
+    },
+    examples: [{ fraction: 1.0 }, { fraction: 0.0 }],
+    timeoutMs: 15000,
+  },
+  {
+    name: 'setIo',
+    kind: 'write',
+    summary: 'Write an output IO channel (e.g. vacuum suction or screwdriver spindle).',
+    inputSchema: {
+      type: 'object',
+      required: ['channel', 'value'],
+      additionalProperties: false,
+      properties: {
+        channel: { type: 'string' },
+        value: { oneOf: [{ type: 'boolean' }, { type: 'number' }] },
+      },
+    },
+    examples: [{ channel: 'vacuum', value: true }],
+    timeoutMs: 10000,
+  },
+  {
+    name: 'captureCamera',
+    kind: 'read',
+    summary: 'Capture a live WebGL frame from the wrist or overhead camera as a base64 PNG data URL.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        camera: { type: 'string', enum: ['wrist', 'overhead'] },
+        size: { type: 'integer', minimum: 64, maximum: 512 },
+      },
+    },
+    examples: [{ camera: 'wrist', size: 224 }],
+    timeoutMs: 10000,
+  },
+  {
+    name: 'detect',
+    kind: 'read',
+    summary: 'Return current scene object detections (name, label, 3D pos, quat) along with TCP and joint state.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        label: { type: 'string', description: 'Optional substring filter on object label or name.' },
+      },
+    },
+    examples: [{}, { label: 'joint_bracket' }],
+    timeoutMs: 10000,
+  },
+  {
+    name: 'executeSteps',
+    kind: 'action',
+    summary: 'Execute an ordered batch of atomic steps (moveTo, moveJoints, gripper, setIo, wait) in a single RPC.',
+    inputSchema: {
+      type: 'object',
+      required: ['steps'],
+      additionalProperties: false,
+      properties: {
+        steps: {
+          type: 'array',
+          items: { type: 'object' },
+          minItems: 1,
+          maxItems: 50,
+        },
+      },
+    },
+    examples: [
+      {
+        steps: [
+          { op: 'moveTo', xyz: [0.25, -0.09, 0.12], rpy: [0, 1.5708, 0] },
+          { op: 'gripper', fraction: 1.0 },
+          { op: 'wait', seconds: 0.2 },
+        ],
+      },
+    ],
+    timeoutMs: 120000,
+  },
 ];
 
 export const SANDBOX_BRIDGE_EVENTS: PageBridgeEventDescriptor[] = [
@@ -327,6 +477,59 @@ export const SANDBOX_BRIDGE_EVENTS: PageBridgeEventDescriptor[] = [
   { name: 'batchCompleted', summary: 'Emitted when a batch run finishes with a BatchRunResult.' },
   { name: 'reset', summary: 'Emitted when the simulation cell is reset.' },
 ];
+
+export function buildSandboxApiSchema(context?: {
+  templateId?: string;
+  robot?: string;
+  toolId?: string;
+  bridgeEndpoint?: string | null;
+}): Record<string, unknown> {
+  return {
+    protocol: SANDBOX_BRIDGE_PROTOCOL,
+    transport: {
+      windowGlobal: 'window.__REBOT_SANDBOX__',
+      pageBridgeProtocol: 'sensecraft-page/v1',
+      bridgeEndpoint: context?.bridgeEndpoint ?? null,
+    },
+    activeContext: {
+      templateId: context?.templateId ?? null,
+      robot: context?.robot ?? 'b601dm',
+      toolId: context?.toolId ?? 'default',
+    },
+    methods: SANDBOX_BRIDGE_METHODS,
+    events: SANDBOX_BRIDGE_EVENTS,
+  };
+}
+
+export function buildAgentPromptForSandbox(context: {
+  templateId: string;
+  robot?: string;
+  toolId?: string;
+  bridgeEndpoint?: string | null;
+}): string {
+  const lines: string[] = [
+    '# reBot Cyclops Sandbox Agent API (`rebot-sandbox/v1`)',
+    '',
+    `- Active scene: \`${context.templateId}\``,
+    `- Robot: \`${context.robot ?? 'b601dm'}\` | Tool: \`${context.toolId ?? 'default'}\``,
+    `- Call via Page Bridge WebSocket (\`sensecraft-page/v1\`)${context.bridgeEndpoint ? ` at \`${context.bridgeEndpoint}\`` : ''} or \`window.__REBOT_SANDBOX__.<method>(params)\`.`,
+    '',
+    '## Available Methods',
+    '',
+  ];
+  for (const m of SANDBOX_BRIDGE_METHODS) {
+    const ex = m.examples && m.examples.length > 0 ? ` — e.g. \`${JSON.stringify(m.examples[0])}\`` : '';
+    lines.push(`- \`${m.name}\` [${m.kind}]: ${m.summary}${ex}`);
+  }
+  lines.push(
+    '',
+    '## Recommended Workflow',
+    '1. Call `getState()` and `detect()` (or `captureCamera({ camera: "wrist", size: 224 })`) to inspect current poses.',
+    '2. Drive the arm with `moveTo`, `moveJoints`, `gripper`, `setIo`, or batch `executeSteps`.',
+    '3. Verify with `runTest({ seed: 42 })` / `runBatch({ count: 10 })`, then export with `exportArtifact()`.'
+  );
+  return lines.join('\n');
+}
 
 export interface InstallSandboxBridgeOptions {
   webSocketFactory?: PageBridgeWebSocketFactory;
@@ -472,6 +675,41 @@ export function installSandboxBridge(
           throw new BridgeRpcError('UNSUPPORTED', 'loadArmdSandboxScene is not supported by this bridge instance.');
         }
         return controller.loadArmdSandboxScene(params);
+      case 'moveTo':
+        if (!controller.moveTo) {
+          throw new BridgeRpcError('UNSUPPORTED', 'moveTo is not supported by this bridge instance.');
+        }
+        return controller.moveTo(params);
+      case 'moveJoints':
+        if (!controller.moveJoints) {
+          throw new BridgeRpcError('UNSUPPORTED', 'moveJoints is not supported by this bridge instance.');
+        }
+        return controller.moveJoints(params);
+      case 'gripper':
+        if (!controller.gripper) {
+          throw new BridgeRpcError('UNSUPPORTED', 'gripper is not supported by this bridge instance.');
+        }
+        return controller.gripper(params);
+      case 'setIo':
+        if (!controller.setIo) {
+          throw new BridgeRpcError('UNSUPPORTED', 'setIo is not supported by this bridge instance.');
+        }
+        return controller.setIo(params);
+      case 'captureCamera':
+        if (!controller.captureCamera) {
+          throw new BridgeRpcError('UNSUPPORTED', 'captureCamera is not supported by this bridge instance.');
+        }
+        return controller.captureCamera(params);
+      case 'detect':
+        if (!controller.detect) {
+          throw new BridgeRpcError('UNSUPPORTED', 'detect is not supported by this bridge instance.');
+        }
+        return controller.detect(params);
+      case 'executeSteps':
+        if (!controller.executeSteps) {
+          throw new BridgeRpcError('UNSUPPORTED', 'executeSteps is not supported by this bridge instance.');
+        }
+        return controller.executeSteps(params);
     }
   };
 
@@ -483,6 +721,13 @@ export function installSandboxBridge(
     ...(controller.clearCustomAsset ? { clearCustomAsset: () => controller.clearCustomAsset!() } : {}),
     ...(controller.listArmdSandboxPacks ? { listArmdSandboxPacks: (p?: unknown) => controller.listArmdSandboxPacks!(p) } : {}),
     ...(controller.loadArmdSandboxScene ? { loadArmdSandboxScene: (p?: unknown) => controller.loadArmdSandboxScene!(p) } : {}),
+    ...(controller.moveTo ? { moveTo: (p: unknown) => controller.moveTo!(p) } : {}),
+    ...(controller.moveJoints ? { moveJoints: (p: unknown) => controller.moveJoints!(p) } : {}),
+    ...(controller.gripper ? { gripper: (p: unknown) => controller.gripper!(p) } : {}),
+    ...(controller.setIo ? { setIo: (p: unknown) => controller.setIo!(p) } : {}),
+    ...(controller.captureCamera ? { captureCamera: (p?: unknown) => controller.captureCamera!(p) } : {}),
+    ...(controller.detect ? { detect: (p?: unknown) => controller.detect!(p) } : {}),
+    ...(controller.executeSteps ? { executeSteps: (p: unknown) => controller.executeSteps!(p) } : {}),
     runTest: (seed?: number) => controller.runTest(seed),
     runBatch,
     reset: (seed?: number) => controller.reset(seed),

@@ -3220,6 +3220,167 @@ export class PhysicsEngineWorker {
     this.stepIo();
   }
 
+  public getTcpPosition(): [number, number, number] {
+    if (this.tcpSiteId >= 0 && this.data) {
+      return [
+        Number(this.data.site_xpos[this.tcpSiteId * 3]),
+        Number(this.data.site_xpos[this.tcpSiteId * 3 + 1]),
+        Number(this.data.site_xpos[this.tcpSiteId * 3 + 2]),
+      ];
+    }
+    return [0, 0, 0];
+  }
+
+  public async agentMoveTo(
+    params: {
+      xyz: [number, number, number];
+      rpy?: [number, number, number];
+      speedScale?: number;
+      linearSpeedMps?: number;
+    },
+    onProgress?: (snap: SimSnapshot) => void
+  ): Promise<{ ok: true; tcp: [number, number, number]; positions: number[]; io: Record<string, boolean | number> }> {
+    const cfg: JobRunConfig = {
+      ...(this.currentConfig ?? { toolId: this.activeToolId, speedScale: 0.35, linearSpeedMps: 0.05, keepoutActive: true }),
+      ...(typeof params.speedScale === 'number' ? { speedScale: params.speedScale } : {}),
+      ...(typeof params.linearSpeedMps === 'number' ? { linearSpeedMps: params.linearSpeedMps } : {}),
+    };
+    this.activeRunAborted = false;
+    await this.executeCartesianMove(params.xyz, cfg, onProgress, false, params.rpy);
+    onProgress?.(this.getSnapshot());
+    return {
+      ok: true,
+      tcp: this.getTcpPosition(),
+      positions: this.readMotorPositions(),
+      io: { ...this.io },
+    };
+  }
+
+  public async agentMoveJoints(
+    params: { positions: number[]; speedScale?: number },
+    onProgress?: (snap: SimSnapshot) => void
+  ): Promise<{ ok: true; tcp: [number, number, number]; positions: number[]; io: Record<string, boolean | number> }> {
+    this.activeRunAborted = false;
+    const speed = typeof params.speedScale === 'number' ? Math.max(0.1, Math.min(1.0, params.speedScale)) : 0.35;
+    await this.executeMoveJoints(params.positions, speed, onProgress, false);
+    onProgress?.(this.getSnapshot());
+    return {
+      ok: true,
+      tcp: this.getTcpPosition(),
+      positions: this.readMotorPositions(),
+      io: { ...this.io },
+    };
+  }
+
+  public async agentGripper(
+    params: { fraction: number },
+    onProgress?: (snap: SimSnapshot) => void
+  ): Promise<{ ok: true; fraction: number; positions: number[]; holding: string[] }> {
+    this.activeRunAborted = false;
+    const frac = Math.max(0, Math.min(1, Number(params.fraction)));
+    await this.executeGripperAction(frac, 0.35, onProgress, false);
+    onProgress?.(this.getSnapshot());
+    return {
+      ok: true,
+      fraction: frac,
+      positions: this.readMotorPositions(),
+      holding: Array.from(this.graspedByContacts()),
+    };
+  }
+
+  public agentDetect(params?: { label?: string }): {
+    ok: true;
+    objects: Array<{ name: string; label: string; pos: [number, number, number]; quat: [number, number, number, number] }>;
+    tcp: [number, number, number];
+    positions: number[];
+    io: Record<string, boolean | number>;
+  } {
+    const filter = typeof params?.label === 'string' && params.label.trim() ? params.label.trim().toLowerCase() : null;
+    const objects = this.objects
+      .map((o) => {
+        const p = this.data
+          ? ([
+              Number(this.data.xpos[o.bid * 3]),
+              Number(this.data.xpos[o.bid * 3 + 1]),
+              Number(this.data.xpos[o.bid * 3 + 2]),
+            ] as [number, number, number])
+          : ([0, 0, 0] as [number, number, number]);
+        const q = this.data
+          ? ([
+              Number(this.data.xquat[o.bid * 4]),
+              Number(this.data.xquat[o.bid * 4 + 1]),
+              Number(this.data.xquat[o.bid * 4 + 2]),
+              Number(this.data.xquat[o.bid * 4 + 3]),
+            ] as [number, number, number, number])
+          : ([1, 0, 0, 0] as [number, number, number, number]);
+        return { name: o.name, label: o.name, pos: p, quat: q };
+      })
+      .filter((o) => !filter || o.label.toLowerCase().includes(filter) || o.name.toLowerCase().includes(filter));
+    return {
+      ok: true,
+      objects,
+      tcp: this.getTcpPosition(),
+      positions: this.readMotorPositions(),
+      io: { ...this.io },
+    };
+  }
+
+  public async agentExecuteSteps(
+    params: { steps: Array<Record<string, any>> },
+    onProgress?: (snap: SimSnapshot) => void
+  ): Promise<{
+    ok: boolean;
+    completed: number;
+    results: Array<Record<string, unknown>>;
+    tcp: [number, number, number];
+    positions: number[];
+    io: Record<string, boolean | number>;
+    error?: { stepIndex: number; message: string };
+  }> {
+    const steps = Array.isArray(params?.steps) ? params.steps : [];
+    const results: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < steps.length; i++) {
+      const s = steps[i] || {};
+      const op = String(s.op || '');
+      try {
+        if (op === 'moveTo') {
+          results.push(await this.agentMoveTo(s as any, onProgress));
+        } else if (op === 'moveJoints') {
+          results.push(await this.agentMoveJoints(s as any, onProgress));
+        } else if (op === 'gripper') {
+          results.push(await this.agentGripper(s as any, onProgress));
+        } else if (op === 'setIo') {
+          this.setIo(String(s.channel), s.value);
+          results.push({ ok: true, channel: s.channel, value: s.value, io: { ...this.io } });
+        } else if (op === 'wait') {
+          const sec = Math.max(0.02, Math.min(10, Number(s.seconds ?? 0.25)));
+          await this.simulateDwell(sec, false, onProgress);
+          results.push({ ok: true, waited_s: sec });
+        } else {
+          throw new Error(`Unsupported step op '${op}'`);
+        }
+      } catch (err: any) {
+        return {
+          ok: false,
+          completed: i,
+          results,
+          tcp: this.getTcpPosition(),
+          positions: this.readMotorPositions(),
+          io: { ...this.io },
+          error: { stepIndex: i, message: err?.message || String(err) },
+        };
+      }
+    }
+    return {
+      ok: true,
+      completed: steps.length,
+      results,
+      tcp: this.getTcpPosition(),
+      positions: this.readMotorPositions(),
+      io: { ...this.io },
+    };
+  }
+
   public async runJobProgram(
     config: JobRunConfig,
     onProgress?: (snap: SimSnapshot) => void,
@@ -9949,6 +10110,98 @@ export class PhysicsEngineWorker {
     }
   }
 
+  private computePayloadEnvelopePointsEndFrame(
+    obj: { name: string; geoms: number[] },
+    attachBid: number
+  ): [number, number, number][] {
+    const m = this.model;
+    const d = this.data;
+    if (!m || !d || obj.geoms.length === 0) {
+      return obj.name === 'pcb' ? PCB_CORNER_OFFSETS_END_FRAME : [];
+    }
+    const r1 = d.xmat.subarray(attachBid * 9, attachBid * 9 + 9);
+    const p1 = d.xpos.subarray(attachBid * 3, attachBid * 3 + 3);
+    let minX = Infinity,
+      maxX = -Infinity,
+      minY = Infinity,
+      maxY = -Infinity,
+      minZ = Infinity,
+      maxZ = -Infinity;
+    let found = false;
+
+    for (const gi of obj.geoms) {
+      // Skip decorative non-colliding geoms (contype == 0 && conaffinity == 0)
+      if (m.geom_contype[gi] === 0 && m.geom_conaffinity[gi] === 0) continue;
+      const gt = m.geom_type[gi];
+      let hx = 0,
+        hy = 0,
+        hz = 0;
+      if (gt === 6) {
+        // mjGEOM_BOX
+        hx = m.geom_size[gi * 3];
+        hy = m.geom_size[gi * 3 + 1];
+        hz = m.geom_size[gi * 3 + 2];
+      } else if (gt === 5 || gt === 3) {
+        // mjGEOM_CYLINDER or mjGEOM_CAPSULE
+        const rad = m.geom_size[gi * 3];
+        const halfLen = m.geom_size[gi * 3 + 1] + (gt === 3 ? rad : 0);
+        hx = rad;
+        hy = rad;
+        hz = halfLen;
+      } else if (gt === 2) {
+        // mjGEOM_SPHERE
+        const rad = m.geom_size[gi * 3];
+        hx = rad;
+        hy = rad;
+        hz = rad;
+      } else if (gt === 4) {
+        // mjGEOM_ELLIPSOID
+        hx = m.geom_size[gi * 3];
+        hy = m.geom_size[gi * 3 + 1];
+        hz = m.geom_size[gi * 3 + 2];
+      } else {
+        continue;
+      }
+      const gp = d.geom_xpos.subarray(gi * 3, gi * 3 + 3);
+      const gm = d.geom_xmat.subarray(gi * 9, gi * 9 + 9);
+      for (const sx of [-1, 1]) {
+        for (const sy of [-1, 1]) {
+          for (const sz of [-1, 1]) {
+            const lx = sx * hx;
+            const ly = sy * hy;
+            const lz = sz * hz;
+            const wx = gp[0] + gm[0] * lx + gm[1] * ly + gm[2] * lz;
+            const wy = gp[1] + gm[3] * lx + gm[4] * ly + gm[5] * lz;
+            const wz = gp[2] + gm[6] * lx + gm[7] * ly + gm[8] * lz;
+            const dx = wx - p1[0];
+            const dy = wy - p1[1];
+            const dz = wz - p1[2];
+            const ex = r1[0] * dx + r1[3] * dy + r1[6] * dz;
+            const ey = r1[1] * dx + r1[4] * dy + r1[7] * dz;
+            const ez = r1[2] * dx + r1[5] * dy + r1[8] * dz;
+            if (ex < minX) minX = ex;
+            if (ex > maxX) maxX = ex;
+            if (ey < minY) minY = ey;
+            if (ey > maxY) maxY = ey;
+            if (ez < minZ) minZ = ez;
+            if (ez > maxZ) maxZ = ez;
+            found = true;
+          }
+        }
+      }
+    }
+    if (!found) {
+      return obj.name === 'pcb' ? PCB_CORNER_OFFSETS_END_FRAME : [];
+    }
+    // 4 distal (+X in end_link frame) footprint corners representing the leading/outermost payload face
+    return [
+      [maxX, minY, minZ],
+      [maxX, minY, maxZ],
+      [maxX, maxY, minZ],
+      [maxX, maxY, maxZ],
+    ];
+  }
+
   private tryEngageSuction(): void {
     const m = this.model;
     const d = this.data;
@@ -9961,6 +10214,16 @@ export class PhysicsEngineWorker {
     const alignDown = Math.max(Math.abs(smat[6]), Math.abs(smat[8])) >= cos20;
 
     if (!alignDown) return;
+
+    // Oriented contact window scaled by manifest suction_range_m (baseline 0.030 m -> axial 8 mm, radial 14 mm).
+    const activeTm = this.resolveActiveToolManifest(this.currentBundle, this.activeToolId);
+    const rawRange = activeTm?.suction_range_m;
+    const rangeScale =
+      typeof rawRange === 'number' && Number.isFinite(rawRange) && rawRange > 0
+        ? clamp(rawRange / 0.030, 0.25, 2.0)
+        : 1.0;
+    const axialMax = 0.008 * rangeScale;
+    const radialMax = 0.014 * rangeScale;
 
     for (const obj of this.objects) {
       if (!(obj.body in this.suctionWelds)) continue;
@@ -9984,7 +10247,7 @@ export class PhysicsEngineWorker {
       const axialGap = tcp[2] - topZ;
       const radialErr = Math.hypot(tcp[0] - objPos[0], tcp[1] - objPos[1]);
 
-      if (axialGap >= -0.005 && axialGap <= 0.008 && radialErr <= 0.014) {
+      if (axialGap >= -0.005 && axialGap <= axialMax && radialErr <= radialMax) {
         const eqId = this.suctionWelds[obj.body];
         const b1 = this.attachBid;
         const b2 = obj.bid;
@@ -10016,10 +10279,10 @@ export class PhysicsEngineWorker {
         const rz = w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2;
 
         const activePack = this.currentBundle?.tool_packs?.[this.activeToolId];
-        const activeTm = this.resolveActiveToolManifest(this.currentBundle, this.activeToolId);
         const activeXml = typeof activePack?.tool_xml === 'string' ? activePack.tool_xml : null;
         if (this.armdCore) {
-          this.syncToolEnvelope(activeTm, PCB_CORNER_OFFSETS_END_FRAME, activeXml, this.activeToolId);
+          const payloadCorners = this.computePayloadEnvelopePointsEndFrame(obj, b1);
+          this.syncToolEnvelope(activeTm, payloadCorners, activeXml, this.activeToolId);
         }
 
         const eo = eqId * 11;
@@ -10584,6 +10847,11 @@ export class PhysicsEngineWorker {
       'brew_btn_cap',
       'brew_button',
       'btn_housing',
+      'lid_plate',
+      'lid_handle',
+      'guide_rail',
+      'baseplate_deck',
+      'hinge_post',
       'pad',
       'bottom',
       'floor',
@@ -10686,11 +10954,6 @@ export class PhysicsEngineWorker {
     ];
 
     const hasVisualGroup2 = Array.from(
-      'lid_plate',
-      'lid_handle',
-      'guide_rail',
-      'baseplate_deck',
-      'hinge_post',
       { length: m.ngeom },
       (_, i) => m.geom_type[i] === 7 && m.geom_group?.[i] === 2
     ).some(Boolean);
@@ -10897,6 +11160,39 @@ export function createWorkerMessageHandler(
           postReply({ id, ok: true, data: res });
           break;
         }
+        case 'agentMoveTo': {
+          const res = await engineInstance.agentMoveTo(payload, (progressSnap) => {
+            postReply({ type: 'cycleProgress', snapshot: progressSnap });
+          });
+          postReply({ id, ok: true, data: res });
+          break;
+        }
+        case 'agentMoveJoints': {
+          const res = await engineInstance.agentMoveJoints(payload, (progressSnap) => {
+            postReply({ type: 'cycleProgress', snapshot: progressSnap });
+          });
+          postReply({ id, ok: true, data: res });
+          break;
+        }
+        case 'agentGripper': {
+          const res = await engineInstance.agentGripper(payload, (progressSnap) => {
+            postReply({ type: 'cycleProgress', snapshot: progressSnap });
+          });
+          postReply({ id, ok: true, data: res });
+          break;
+        }
+        case 'agentDetect': {
+          const res = engineInstance.agentDetect(payload);
+          postReply({ id, ok: true, data: res });
+          break;
+        }
+        case 'agentExecuteSteps': {
+          const res = await engineInstance.agentExecuteSteps(payload, (progressSnap) => {
+            postReply({ type: 'cycleProgress', snapshot: progressSnap });
+          });
+          postReply({ id, ok: true, data: res });
+          break;
+        }
         default:
           postReply({ id, ok: false, error: `Unknown worker message type: ${type}` });
       }
@@ -10911,7 +11207,11 @@ export function createWorkerMessageHandler(
         type === 'setConfig' ||
         type === 'setIo' ||
         type === 'inject_embedding' ||
-        type === 'runJobProgram';
+        type === 'runJobProgram' ||
+        type === 'agentMoveTo' ||
+        type === 'agentMoveJoints' ||
+        type === 'agentGripper' ||
+        type === 'agentExecuteSteps';
       if (mutating) {
         await enqueueWorkerMutation(dispatch);
       } else {

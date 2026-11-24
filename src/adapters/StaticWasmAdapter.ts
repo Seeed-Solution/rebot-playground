@@ -131,6 +131,63 @@ export class StaticWasmAdapter implements SimAdapter {
     await this.sendRpc('setIo', { channel, value });
   }
 
+  public async agentMoveTo(
+    params: {
+      xyz: [number, number, number];
+      rpy?: [number, number, number];
+      speedScale?: number;
+      linearSpeedMps?: number;
+    },
+    onProgress?: (snapshot: SimSnapshot) => void
+  ): Promise<Record<string, unknown>> {
+    this.onProgressCallback = onProgress;
+    try {
+      return await this.sendRpc<Record<string, unknown>>('agentMoveTo', params);
+    } finally {
+      this.onProgressCallback = undefined;
+    }
+  }
+
+  public async agentMoveJoints(
+    params: { positions: number[]; speedScale?: number },
+    onProgress?: (snapshot: SimSnapshot) => void
+  ): Promise<Record<string, unknown>> {
+    this.onProgressCallback = onProgress;
+    try {
+      return await this.sendRpc<Record<string, unknown>>('agentMoveJoints', params);
+    } finally {
+      this.onProgressCallback = undefined;
+    }
+  }
+
+  public async agentGripper(
+    params: { fraction: number },
+    onProgress?: (snapshot: SimSnapshot) => void
+  ): Promise<Record<string, unknown>> {
+    this.onProgressCallback = onProgress;
+    try {
+      return await this.sendRpc<Record<string, unknown>>('agentGripper', params);
+    } finally {
+      this.onProgressCallback = undefined;
+    }
+  }
+
+  public async agentDetect(params?: { label?: string }): Promise<Record<string, unknown>> {
+    return await this.sendRpc<Record<string, unknown>>('agentDetect', params ?? {});
+  }
+
+  public async agentExecuteSteps(
+    params: { steps: Array<Record<string, unknown>> },
+    onProgress?: (snapshot: SimSnapshot) => void
+  ): Promise<Record<string, unknown>> {
+    this.onProgressCallback = onProgress;
+    try {
+      return await this.sendRpc<Record<string, unknown>>('agentExecuteSteps', params);
+    } finally {
+      this.onProgressCallback = undefined;
+    }
+  }
+
   public async runCycle(onProgress?: (snapshot: SimSnapshot) => void): Promise<EpisodeRunResult> {
     this.onProgressCallback = onProgress;
     try {

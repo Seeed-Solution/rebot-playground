@@ -31,13 +31,18 @@ import {
   normalizeSandboxSceneForTemplate,
 } from '../engine/sandboxSpec.ts';
 import type { PageBridgeStatus } from '../adapters/pageBridgeClient.ts';
+import {
+  SANDBOX_BRIDGE_METHODS,
+  buildAgentPromptForSandbox,
+  buildSandboxApiSchema,
+} from '../adapters/sandboxBridge.ts';
 import { generateSandboxPythonScript } from '../exporter/zipExporter.ts';
 import { pick, t } from '../i18n/index.ts';
 import { trapFocus } from './BomModal.ts';
 import { resolveToolDisplayLabel } from './Controls.ts';
 import { el } from './dom.ts';
 
-export type SandboxWorkbenchTab = 'blocks' | 'cell';
+export type SandboxWorkbenchTab = 'api' | 'blocks' | 'cell';
 
 export interface SandboxWorkbenchBridgeProps {
   status: PageBridgeStatus;
@@ -1378,22 +1383,117 @@ function buildBridgeControl(opts: SandboxWorkbenchOptions): HTMLElement {
   return controlWrap;
 }
 
-/** Build the Sandbox Workbench containing modular block pipeline, cell & chaos controls, and Python modal trigger. */
+function buildAgentApiTab(opts: SandboxWorkbenchOptions, tid: SandboxTemplateId): HTMLElement {
+  const bridgeEndpoint = opts.pageBridge?.status?.endpoint ?? null;
+  const ctx = {
+    templateId: tid,
+    robot: opts.config.robot ?? (tid === 'template_so101_pick' ? 'so-arm101' : 'b601dm'),
+    toolId: opts.config.toolId,
+    bridgeEndpoint,
+  };
+
+  const copyPromptIcon = el('span', { class: 'btn-ico-wrap' }, [svgIcon('copy')]);
+  const copyPromptLabel = el('span', {}, [pick('复制给 Agent', 'Copy for Agent')]);
+  const copyPromptBtn = el('button', {
+    type: 'button',
+    class: 'sandbox-tool-btn is-primary',
+    'data-testid': 'sandbox-copy-agent-prompt-btn',
+  }, [copyPromptIcon, copyPromptLabel]);
+  bindCopyAction(copyPromptBtn, copyPromptIcon, copyPromptLabel, () => buildAgentPromptForSandbox(ctx));
+
+  const copySchemaIcon = el('span', { class: 'btn-ico-wrap' }, [svgIcon('code')]);
+  const copySchemaLabel = el('span', {}, [pick('复制 JSON Schema', 'Copy JSON Schema')]);
+  const copySchemaBtn = el('button', {
+    type: 'button',
+    class: 'sandbox-tool-btn',
+    'data-testid': 'sandbox-copy-api-schema-btn',
+  }, [copySchemaIcon, copySchemaLabel]);
+  bindCopyAction(copySchemaBtn, copySchemaIcon, copySchemaLabel, () =>
+    JSON.stringify(buildSandboxApiSchema(ctx), null, 2)
+  );
+
+  const groups: Array<{ titleZh: string; titleEn: string; names: string[] }> = [
+    {
+      titleZh: '观测与视觉',
+      titleEn: 'Observe & Vision',
+      names: ['getState', 'detect', 'captureCamera'],
+    },
+    {
+      titleZh: '原子控制',
+      titleEn: 'Atomic Control',
+      names: ['moveTo', 'moveJoints', 'gripper', 'setIo', 'executeSteps'],
+    },
+    {
+      titleZh: '仿真评测',
+      titleEn: 'Run & Evaluate',
+      names: ['runTest', 'runBatch', 'reset'],
+    },
+    {
+      titleZh: '环境与资产',
+      titleEn: 'Scene & Deploy',
+      names: ['applyPatch', 'exportArtifact', 'importCustomAsset', 'listArmdSandboxPacks', 'loadArmdSandboxScene'],
+    },
+  ];
+
+  const byName = new Map(SANDBOX_BRIDGE_METHODS.map((m) => [m.name, m]));
+  const sections: HTMLElement[] = [];
+
+  for (const grp of groups) {
+    const items: HTMLElement[] = [];
+    for (const name of grp.names) {
+      const desc = byName.get(name);
+      if (!desc) continue;
+      const exStr =
+        desc.examples && desc.examples.length > 0 ? JSON.stringify(desc.examples[0]) : '{}';
+      items.push(
+        el('div', { class: 'wf-step-card sandbox-api-card', 'data-testid': `sandbox-api-${desc.name}` }, [
+          el('div', { class: 'wf-step-head' }, [
+            el('span', { class: 'wf-step-title mono' }, [desc.name]),
+            el('span', { class: 'wf-step-badge mono' }, [desc.kind.toUpperCase()]),
+          ]),
+          el('div', { class: 'sandbox-api-summary' }, [desc.summary]),
+          el('code', { class: 'sandbox-api-example mono' }, [`${desc.name}(${exStr})`]),
+        ])
+      );
+    }
+    if (items.length > 0) {
+      sections.push(
+        el('div', { class: 'sandbox-api-group' }, [
+          el('div', { class: 'sandbox-api-group-title' }, [pick(grp.titleZh, grp.titleEn)]),
+          ...items,
+        ])
+      );
+    }
+  }
+
+  return el('div', { class: 'sandbox-api-panel', 'data-testid': 'sandbox-api-panel' }, [
+    el('p', { class: 'sandbox-api-intro' }, [
+      pick(
+        '通过上方 Page Bridge 连接你的 Agent 后端，或点击下方一键复制接口清单交给 Agent 直接操控当前 3D 沙盒。',
+        'Connect your Agent backend via Page Bridge above, or copy the API manifest below so any Agent can drive this 3D sandbox directly.'
+      ),
+    ]),
+    el('div', { class: 'sandbox-toolbar sandbox-api-actions' }, [copyPromptBtn, copySchemaBtn]),
+    ...sections,
+  ]);
+}
+
+/** Build the Sandbox Workbench containing Agent API manifest, cell & chaos controls, and Python modal trigger. */
 export function buildSandboxWorkbench(opts: SandboxWorkbenchOptions): HTMLElement {
   const tid: SandboxTemplateId = isSandboxTemplateId(opts.templateId)
     ? opts.templateId
     : 'template_pcb';
   const caps = getTemplateSandboxCapabilities(tid);
 
-  const tabBlocksBtn = el('button', {
+  const tabApiBtn = el('button', {
     type: 'button',
     role: 'tab',
-    class: `sandbox-tab-btn ${opts.activeTab === 'blocks' ? 'is-active' : ''}`,
-    'data-testid': 'sandbox-tab-blocks',
-    'aria-selected': String(opts.activeTab === 'blocks'),
-  }, [t('sandbox.tab.blocks')]);
-  tabBlocksBtn.addEventListener('click', () => {
-    if (opts.activeTab !== 'blocks') opts.onTabChange('blocks');
+    class: `sandbox-tab-btn ${opts.activeTab === 'api' || opts.activeTab === 'blocks' ? 'is-active' : ''}`,
+    'data-testid': 'sandbox-tab-api',
+    'aria-selected': String(opts.activeTab === 'api'),
+  }, [pick('Agent API', 'Agent API')]);
+  tabApiBtn.addEventListener('click', () => {
+    if (opts.activeTab !== 'api') opts.onTabChange('api');
   });
 
   const tabCellBtn = el('button', {
@@ -1587,14 +1687,16 @@ export function buildSandboxWorkbench(opts: SandboxWorkbenchOptions): HTMLElemen
     buildBridgeControl(opts),
     ...(projectBar ? [projectBar] : []),
     ...(assetChip ? [assetChip] : []),
-    el('div', { class: 'sandbox-tabs', role: 'tablist' }, [tabBlocksBtn, tabCellBtn]),
+    el('div', { class: 'sandbox-tabs', role: 'tablist' }, [tabApiBtn, tabCellBtn]),
     el('div', { class: 'sandbox-toolbar' }, toolbarBtns),
   ]);
 
   const body =
-    opts.activeTab === 'blocks'
-      ? buildBlocksTab(opts, tid, caps)
-      : buildCellTab(opts, tid, caps);
+    opts.activeTab === 'api'
+      ? buildAgentApiTab(opts, tid)
+      : opts.activeTab === 'blocks'
+        ? buildBlocksTab(opts, tid, caps)
+        : buildCellTab(opts, tid, caps);
 
   return el('div', { class: 'sandbox-wb', 'data-testid': 'sandbox-workbench' }, [header, body]);
 }

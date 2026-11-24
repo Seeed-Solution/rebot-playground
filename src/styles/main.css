@@ -4995,3 +4995,67 @@ p {
     flex-direction: column;
   }
 }
+
+/* Agent-First Sandbox API Panel */
+.sandbox-api-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-bottom: 8px;
+}
+
+.sandbox-api-intro {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--text-muted, #94a3b8);
+}
+
+.sandbox-api-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.sandbox-api-actions .sandbox-tool-btn.is-primary {
+  background: rgba(146, 200, 28, 0.18);
+  border-color: rgba(146, 200, 28, 0.55);
+  color: #d9f99d;
+}
+
+.sandbox-api-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sandbox-api-group-title {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted, #94a3b8);
+  margin-top: 2px;
+}
+
+.sandbox-api-card {
+  padding: 7px 9px;
+  gap: 4px;
+}
+
+.sandbox-api-summary {
+  font-size: 11px;
+  line-height: 1.4;
+  color: rgba(226, 232, 240, 0.85);
+}
+
+.sandbox-api-example {
+  display: block;
+  font-size: 10.5px;
+  line-height: 1.35;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: rgba(15, 23, 42, 0.65);
+  color: #7dd3fc;
+  overflow-x: auto;
+  white-space: nowrap;
+}
