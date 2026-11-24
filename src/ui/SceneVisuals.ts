@@ -37,7 +37,7 @@ import {
 const SCAN_HOLD_S = 1.5;
 const SCAN_FADE_S = 0.4;
 
-export type SceneKind = 'coffee' | 'pcb' | 'screw' | 'so101' | 'none';
+export type SceneKind = 'coffee' | 'pcb' | 'screw' | 'so101' | 'assembly' | 'dual_cable' | 'none';
 
 const SCENE_ID_KIND: Record<string, SceneKind> = {
   coffee_kiosk: 'coffee',
@@ -45,6 +45,12 @@ const SCENE_ID_KIND: Record<string, SceneKind> = {
   pcb_inspection: 'pcb',
   screw_fastening: 'screw',
   lab_desktop: 'so101',
+  module_assembly: 'assembly',
+  level8_assembly: 'assembly',
+  template_module_assembly: 'assembly',
+  dual_cable_routing: 'dual_cable',
+  level9_dual_cable: 'dual_cable',
+  template_dual_cable: 'dual_cable',
 };
 
 export function detectSceneKind(sceneId: string, metas: GeomMeta[]): SceneKind {
@@ -53,6 +59,8 @@ export function detectSceneKind(sceneId: string, metas: GeomMeta[]): SceneKind {
   if (names.has('pcb')) return 'pcb';
   if (names.has('carrier_base') || names.has('screw1_head')) return 'screw';
   if (names.has('feeder_tray') || names.has('target_bin')) return 'so101';
+  if (names.has('seat_deck') || names.has('jb_dome') || names.has('cradle_base')) return 'assembly';
+  if (names.has('cable_plug_tip') || names.has('chassis_plate') || names.has('clip1_base')) return 'dual_cable';
   return SCENE_ID_KIND[sceneId] || 'none';
 }
 
@@ -70,6 +78,8 @@ interface Table {
 }
 
 const DEFAULT_TABLE: Table = { cx: 0.25, cy: 0, hx: 0.45, hy: 0.5 };
+/** Dual-arm base offset along Y (mirrors the B601 dual-arm frames in the dual_cable MJCF); fallback when no base geoms exist. */
+const DUAL_BASE_Y = 0.250;
 const FLOOR_Z = -0.75;
 const TOP_Z = 0;
 const SLAB_BOTTOM = -0.036;
@@ -109,6 +119,23 @@ function crushWeight(u: number): number {
   const k = Math.min(1, Math.max(0, (u - 0.08) / 0.55));
   const s = k * k * (3 - 2 * k);
   return s * (1 - 0.15 * Math.min(1, Math.max(0, (u - 0.75) / 0.25)));
+}
+
+/** Scratch vectors for the cable tube frame transport (no per-frame allocation). */
+const _cv = { t: new THREE.Vector3(), n: new THREE.Vector3(), b: new THREE.Vector3() };
+
+interface CableTube {
+  /** Geom ids in chain order (strain root first); their live centres are the spline control points. */
+  ids: number[];
+  /** Plug housing geom (the tube ends on its back face) or -1. */
+  plugId: number;
+  plugHalfY: number;
+  pts: THREE.Vector3[];
+  curve: THREE.CatmullRomCurve3;
+  geo: THREE.BufferGeometry;
+  samples: THREE.Vector3[];
+  radius: number;
+  radial: number;
 }
 
 interface Droplet {
@@ -178,6 +205,10 @@ export class SceneVisuals {
     active: boolean;
   }> = [];
   private lastSimT = -1;
+  /** IO-driven status LEDs (L8 latch_led, L9 clip1_led / clip2_led): lens + additive halo per LED. */
+  private ioLeds: Array<{ key: string; lens: THREE.MeshStandardMaterial; halo: THREE.MeshBasicMaterial }> = [];
+  /** L9 flexible cable: one preallocated tube rewritten in place from the live cable geoms each snapshot. */
+  private cable: CableTube | null = null;
   /** reCamera scan cone + detection reticle (under root, so hidden from policy_cam captures). */
   private readonly scanFx = new THREE.Group();
   private readonly scanCone = new THREE.Group();
@@ -762,8 +793,8 @@ export class SceneVisuals {
 
   // ---------------------------------------------------------------- workstation
 
-  private buildWorkstation(t: Table): void {
-    const key = `${t.cx},${t.cy},${t.hx},${t.hy}`;
+  private buildWorkstation(t: Table, mounts: Array<[number, number]> = [[0, 0]]): void {
+    const key = `${t.cx},${t.cy},${t.hx},${t.hy}|${mounts.map((m) => m.join(',')).join(';')}`;
     if (key === this.tableKey) return;
     this.tableKey = key;
     this.workstation.clear();
@@ -838,18 +869,24 @@ export class SceneVisuals {
       ws.add(mesh(b.geo(box(W - 0.08, 0.03, 0.03)), alu, t.cx, t.cy + sx * (t.hy - 0.04), stretchZ));
       ws.add(mesh(b.geo(box(0.03, H - 0.08, 0.03)), alu, t.cx + sx * (t.hx - 0.04), t.cy, stretchZ));
     }
-    // robot mounting flange under base_link (0,0,0) + pedestal column below the slab
-    ws.add(mesh(b.geo(cylZ(0.092, 0.095, 0.005, 64)), blackAnod, 0, 0, -0.0015));
+    // robot mounting flange under each base_link + pedestal column below the slab
+    const flangeGeo = b.geo(cylZ(0.092, 0.095, 0.005, 64));
     const boltGeo = b.geo(cylZ(0.0045, 0.0045, 0.003, 6));
     const boltMat = b.mat(std(0x9aa3ad, 0.9, 0.25));
-    for (let i = 0; i < 8; i++) {
-      const a = (i / 8) * Math.PI * 2 + Math.PI / 8;
-      ws.add(mesh(boltGeo, boltMat, Math.cos(a) * 0.082, Math.sin(a) * 0.082, 0.002, false));
-    }
     const colH = SLAB_BOTTOM - FLOOR_Z;
-    ws.add(mesh(b.geo(cylZ(0.055, 0.055, colH, 40)), blackAnod, 0, 0, SLAB_BOTTOM - colH / 2));
-    ws.add(mesh(b.geo(cylZ(0.1, 0.1, 0.02, 48)), blackAnod, 0, 0, FLOOR_Z + 0.01));
-    ws.add(mesh(b.geo(cylZ(0.075, 0.075, 0.012, 48)), alu, 0, 0, SLAB_BOTTOM - 0.006));
+    const colGeo = b.geo(cylZ(0.055, 0.055, colH, 40));
+    const footGeo = b.geo(cylZ(0.1, 0.1, 0.02, 48));
+    const capGeo = b.geo(cylZ(0.075, 0.075, 0.012, 48));
+    for (const [mx, my] of mounts) {
+      ws.add(mesh(flangeGeo, blackAnod, mx, my, -0.0015));
+      for (let i = 0; i < 8; i++) {
+        const a = (i / 8) * Math.PI * 2 + Math.PI / 8;
+        ws.add(mesh(boltGeo, boltMat, mx + Math.cos(a) * 0.082, my + Math.sin(a) * 0.082, 0.002, false));
+      }
+      ws.add(mesh(colGeo, blackAnod, mx, my, SLAB_BOTTOM - colH / 2));
+      ws.add(mesh(footGeo, blackAnod, mx, my, FLOOR_Z + 0.01));
+      ws.add(mesh(capGeo, alu, mx, my, SLAB_BOTTOM - 0.006));
+    }
   }
 
   // ---------------------------------------------------------------- rebuild
@@ -870,7 +907,7 @@ export class SceneVisuals {
       }
     };
     const table = byName.get('table');
-    const t: Table = table
+    let t: Table = table
       ? {
           cx: table.pos?.[0] ?? DEFAULT_TABLE.cx,
           cy: table.pos?.[1] ?? DEFAULT_TABLE.cy,
@@ -878,7 +915,13 @@ export class SceneVisuals {
           hy: table.size[1] || DEFAULT_TABLE.hy,
         }
       : DEFAULT_TABLE;
-    this.buildWorkstation(t);
+    let mounts: Array<[number, number]> = [[0, 0]];
+    if (this.kind === 'dual_cable') {
+      // dual_cable's table is a 1.5 m ground plane: keep the standard bench and seat both arm bases on it
+      if (!table || table.type === 0) t = DEFAULT_TABLE;
+      mounts = this.dualArmMounts(metas);
+    }
+    this.buildWorkstation(t, mounts);
     hide('table');
     for (const m of metas) if (m.type === 0 || m.name === 'floor') hidden.add(m.id);
 
@@ -887,6 +930,8 @@ export class SceneVisuals {
     else if (this.kind === 'pcb') this.buildPcb(ctx);
     else if (this.kind === 'screw') this.buildScrew(ctx);
     else if (this.kind === 'so101') this.buildSo101(ctx);
+    else if (this.kind === 'assembly') this.buildAssembly(ctx);
+    else if (this.kind === 'dual_cable') this.buildDualCable(ctx);
     if (this.paramPreview) {
       this.rebuildParamFx();
       this.updateParamFxVisibility();
@@ -924,6 +969,8 @@ export class SceneVisuals {
     this.fixtureLed = null;
     this.fixtureHalo = null;
     this.screws = [];
+    this.ioLeds = [];
+    this.cable = null;
     this.brewOn = false;
     this.lastSimT = -1;
     this.cupTiltPivot = null;
@@ -1666,6 +1713,1035 @@ export class SceneVisuals {
     cam.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(d, new THREE.Vector3().crossVectors(up, d), up));
     cam.position.set(0.014, -0.038, 0.056);
     g.add(cam);
+  }
+
+  // ---------------------------------------------------------------- L8 / L9 shared helpers
+
+  /** Dual-arm base XY from the arm base geoms when present, else the MJCF frame offsets (+-DUAL_BASE_Y). */
+  private dualArmMounts(metas: GeomMeta[]): Array<[number, number]> {
+    const find = (side: 'L' | 'R'): [number, number] => {
+      const m = metas.find((g) => (g.bodyName === `${side}_base_link` || g.bodyName === `${side}_link1`) && g.pos);
+      if (m && m.pos && Math.abs(m.pos[0]) < 0.05 && Math.abs(m.pos[1]) > 0.05) return [m.pos[0], m.pos[1]];
+      return [0, side === 'L' ? DUAL_BASE_Y : -DUAL_BASE_Y];
+    };
+    return [find('L'), find('R')];
+  }
+
+  /** World-XY offset of `m` from `ref` (static, axis-aligned fixtures only: used for silkscreen layout). */
+  private static relXY(ref: GeomMeta, m: GeomMeta | undefined): [number, number] | null {
+    if (!m || !m.pos || !ref.pos) return null;
+    return [m.pos[0] - ref.pos[0], m.pos[1] - ref.pos[1]];
+  }
+
+  /**
+   * Canvas print for a rectangle of half extents (hx, hy) in geom-local metres. `P` maps local XY to canvas px
+   * (+X -> canvas right, +Y -> canvas up), `s` is px per metre. Owned by the per-scene prop bag.
+   */
+  private silkTexture(
+    hx: number,
+    hy: number,
+    draw: (c: CanvasRenderingContext2D, P: (x: number, y: number) => [number, number], s: number, w: number, h: number) => void,
+    res = 1024
+  ): THREE.Texture {
+    const s = res / (2 * Math.max(hx, hy));
+    const w = Math.max(64, Math.round(2 * hx * s));
+    const h = Math.max(64, Math.round(2 * hy * s));
+    return this.propBag.tex(
+      canvasTexture(w, h, (c) => {
+        const P = (x: number, y: number): [number, number] => [w / 2 + x * s, h / 2 - y * s];
+        draw(c, P, s, w, h);
+      })
+    );
+  }
+
+  /** Text whose baseline runs along local +Y (reads left-to-right for an operator standing on the +X side). */
+  private static silkLabel(
+    c: CanvasRenderingContext2D,
+    P: (x: number, y: number) => [number, number],
+    x: number,
+    y: number,
+    text: string,
+    px: number,
+    color: string,
+    weight = 700
+  ): void {
+    const [u, v] = P(x, y);
+    c.save();
+    c.translate(u, v);
+    c.rotate(-Math.PI / 2);
+    c.fillStyle = color;
+    c.font = `${weight} ${Math.max(6, Math.round(px))}px ui-monospace, Menlo, monospace`;
+    c.textAlign = 'center';
+    c.textBaseline = 'middle';
+    c.fillText(text, 0, 0);
+    c.restore();
+  }
+
+  /** Corner-bracket outline around a local rectangle (silkscreen placement mark). */
+  private static silkBrackets(
+    c: CanvasRenderingContext2D,
+    P: (x: number, y: number) => [number, number],
+    x: number,
+    y: number,
+    hx: number,
+    hy: number,
+    arm: number
+  ): void {
+    for (const sx of [-1, 1]) {
+      for (const sy of [-1, 1]) {
+        const [u0, v0] = P(x + sx * hx, y + sy * hy - sy * arm);
+        const [u1, v1] = P(x + sx * hx, y + sy * hy);
+        const [u2, v2] = P(x + sx * hx - sx * arm, y + sy * hy);
+        c.beginPath();
+        c.moveTo(u0, v0);
+        c.lineTo(u1, v1);
+        c.lineTo(u2, v2);
+        c.stroke();
+      }
+    }
+  }
+
+  /** ESD mat base print: dissipative speckle, 10 mm grid, optional hazard band around the edge, corner fiducials. */
+  private static drawEsdBase(c: CanvasRenderingContext2D, w: number, h: number, s: number, hazardBand: boolean): void {
+    const g = c.createLinearGradient(0, 0, w, h);
+    g.addColorStop(0, '#1e2a36');
+    g.addColorStop(1, '#18222d');
+    c.fillStyle = g;
+    c.fillRect(0, 0, w, h);
+    for (let i = 0; i < (w * h) / 90; i++) {
+      c.fillStyle = `rgba(255,255,255,${Math.random() * 0.03})`;
+      c.fillRect(Math.random() * w, Math.random() * h, 1.4, 1.4);
+    }
+    const step = 0.01 * s;
+    for (let k = 0, x = 0; x <= w; k++, x += step) {
+      c.strokeStyle = k % 5 === 0 ? 'rgba(148,190,225,0.16)' : 'rgba(148,190,225,0.07)';
+      c.lineWidth = k % 5 === 0 ? 1.6 : 1;
+      c.beginPath();
+      c.moveTo(x, 0);
+      c.lineTo(x, h);
+      c.stroke();
+    }
+    for (let k = 0, y = h; y >= 0; k++, y -= step) {
+      c.strokeStyle = k % 5 === 0 ? 'rgba(148,190,225,0.16)' : 'rgba(148,190,225,0.07)';
+      c.lineWidth = k % 5 === 0 ? 1.6 : 1;
+      c.beginPath();
+      c.moveTo(0, y);
+      c.lineTo(w, y);
+      c.stroke();
+    }
+    if (hazardBand) {
+      const band = Math.round(0.008 * s);
+      c.save();
+      c.beginPath();
+      c.rect(0, 0, w, h);
+      c.rect(band, band, w - 2 * band, h - 2 * band);
+      c.clip('evenodd');
+      c.fillStyle = '#11151a';
+      c.fillRect(0, 0, w, h);
+      for (let k = -h; k < w + h; k += band * 2) {
+        c.fillStyle = 'rgba(250,204,21,0.82)';
+        c.beginPath();
+        c.moveTo(k, 0);
+        c.lineTo(k + band, 0);
+        c.lineTo(k + band - h, h);
+        c.lineTo(k - h, h);
+        c.closePath();
+        c.fill();
+      }
+      c.restore();
+    }
+    const inset = 0.016 * s;
+    c.strokeStyle = 'rgba(226,232,240,0.55)';
+    c.lineWidth = 2;
+    for (const [u, v] of [
+      [inset, inset],
+      [w - inset, inset],
+      [inset, h - inset],
+      [w - inset, h - inset],
+    ]) {
+      c.beginPath();
+      c.arc(u, v, 0.0035 * s, 0, Math.PI * 2);
+      c.stroke();
+      c.beginPath();
+      c.moveTo(u - 0.006 * s, v);
+      c.lineTo(u + 0.006 * s, v);
+      c.moveTo(u, v - 0.006 * s);
+      c.lineTo(u, v + 0.006 * s);
+      c.stroke();
+    }
+  }
+
+  /**
+   * Smooth primitive for a MuJoCo geom in its own frame (sphere / capsule / ellipsoid / cylinder / box), wrapped in a
+   * group: anchor() overwrites the anchored object's matrix, so per-mesh scale (ellipsoid radii) must live one level down.
+   */
+  private primMesh(meta: GeomMeta, mat: THREE.Material, shadow = true, seg = 40): THREE.Group | null {
+    const b = this.propBag;
+    const [a, c, d] = [meta.size[0] || 0.001, meta.size[1] || 0.001, meta.size[2] || 0.001];
+    let m: THREE.Mesh;
+    switch (meta.type) {
+      case 2:
+        m = mesh(b.geo(new THREE.SphereGeometry(a, seg, Math.round(seg / 2))), mat, 0, 0, 0, shadow);
+        break;
+      case 3:
+        m = mesh(b.geo(new THREE.CapsuleGeometry(a, 2 * c, 10, seg).rotateX(Math.PI / 2)), mat, 0, 0, 0, shadow);
+        break;
+      case 4:
+        m = mesh(b.geo(new THREE.SphereGeometry(1, seg, Math.round(seg * 0.6))), mat, 0, 0, 0, shadow);
+        m.scale.set(a, c, d);
+        break;
+      case 5:
+        m = mesh(b.geo(cylZ(a, a, 2 * c, seg)), mat, 0, 0, 0, shadow);
+        break;
+      case 6:
+        m = mesh(b.geo(rbox(2 * a, 2 * c, 2 * d, Math.min(a, c, d) * 0.35, 3)), mat, 0, 0, 0, shadow);
+        break;
+      default:
+        return null;
+    }
+    const g = new THREE.Group();
+    g.add(m);
+    return g;
+  }
+
+  /** Anodized splined servo horn: toothed spline crown + 4-arm disc with holes + hub screw (axis +Z, base at z = 0). */
+  private servoHorn(r: number, t: number, alu: THREE.Material, dark: THREE.Material, steel: THREE.Material): THREE.Group {
+    const b = this.propBag;
+    const g = new THREE.Group();
+    // cross horn outline: 4 rounded arms around a disc
+    const shape = new THREE.Shape();
+    const arms = 4;
+    const armW = r * 0.36;
+    const hub = r * 0.55;
+    for (let i = 0; i < arms; i++) {
+      const a = (i / arms) * Math.PI * 2;
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      const px = -sa;
+      const py = ca;
+      const p0: [number, number] = [ca * hub + px * armW, sa * hub + py * armW];
+      const tip: [number, number] = [ca * (r - armW), sa * (r - armW)];
+      if (i === 0) shape.moveTo(p0[0], p0[1]);
+      else shape.lineTo(p0[0], p0[1]);
+      shape.lineTo(tip[0] + px * armW, tip[1] + py * armW);
+      shape.absarc(tip[0], tip[1], armW, a + Math.PI / 2, a - Math.PI / 2, true);
+      const next = ((i + 1) / arms) * Math.PI * 2;
+      const nx = Math.cos(next);
+      const ny = Math.sin(next);
+      shape.lineTo(ca * hub - px * armW, sa * hub - py * armW);
+      shape.quadraticCurveTo(Math.cos(a + Math.PI / 4) * hub * 0.9, Math.sin(a + Math.PI / 4) * hub * 0.9, nx * hub - ny * armW, ny * hub + nx * armW);
+    }
+    shape.closePath();
+    for (let i = 0; i < arms; i++) {
+      for (const k of [0.55, 0.8]) {
+        const a = (i / arms) * Math.PI * 2;
+        const hole = new THREE.Path();
+        hole.absarc(Math.cos(a) * r * k, Math.sin(a) * r * k, r * 0.075, 0, Math.PI * 2, false);
+        shape.holes.push(hole);
+      }
+    }
+    const disc = b.geo(new THREE.ExtrudeGeometry(shape, { depth: t * 0.7, bevelEnabled: true, bevelThickness: t * 0.15, bevelSize: r * 0.03, bevelSegments: 2, curveSegments: 10 }));
+    g.add(mesh(disc, alu, 0, 0, t * 0.15));
+    // splined hub crown (24 teeth)
+    const spline = new THREE.Shape();
+    const teeth = 24;
+    const r0 = r * 0.3;
+    const r1 = r * 0.36;
+    for (let i = 0; i <= teeth * 2; i++) {
+      const a = (i / (teeth * 2)) * Math.PI * 2;
+      const rr = i % 2 === 0 ? r1 : r0;
+      if (i === 0) spline.moveTo(Math.cos(a) * rr, Math.sin(a) * rr);
+      else spline.lineTo(Math.cos(a) * rr, Math.sin(a) * rr);
+    }
+    const crown = b.geo(new THREE.ExtrudeGeometry(spline, { depth: t * 0.7, bevelEnabled: false }));
+    g.add(mesh(crown, alu, 0, 0, t, false));
+    g.add(mesh(b.geo(cylZ(r * 0.2, r * 0.2, t * 0.4, 20)), steel, 0, 0, t * 1.9, false));
+    g.add(mesh(b.geo(box(r * 0.26, r * 0.05, t * 0.1)), dark, 0, 0, t * 2.12, false));
+    g.add(mesh(b.geo(box(r * 0.05, r * 0.26, t * 0.1)), dark, 0, 0, t * 2.12, false));
+    return g;
+  }
+
+  /** Recessed status LED: anodized bezel collar from `floorZ` (local, mount surface) up + lens dome + halo; IO-driven. */
+  private statusLed(meta: GeomMeta, key: string, floorZ: number, bezelMat: THREE.Material, chrome: THREE.Material): THREE.Group {
+    const b = this.propBag;
+    const g = new THREE.Group();
+    const r = meta.size[0] || 0.004;
+    const top = Math.min(-r * 0.25, floorZ + r * 0.8);
+    const collarH = Math.max(0.0008, top - floorZ);
+    g.add(mesh(b.geo(cylZ(r * 1.38, r * 1.5, collarH, 32)), bezelMat, 0, 0, floorZ + collarH / 2, false));
+    g.add(mesh(b.geo(new THREE.TorusGeometry(r * 1.12, r * 0.13, 10, 40)), chrome, 0, 0, top, false));
+    const lens = b.mat(std(0x2a0a0a, 0.05, 0.18, { emissive: new THREE.Color(0xef4444), emissiveIntensity: 0.9 }));
+    const dome = mesh(b.geo(new THREE.SphereGeometry(r * 0.95, 28, 14, 0, Math.PI * 2, 0, Math.PI / 2).rotateX(Math.PI / 2)), lens, 0, 0, top - r * 0.15, false);
+    g.add(dome);
+    const halo = b.mat(new THREE.MeshBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.22, toneMapped: false, depthWrite: false, blending: THREE.AdditiveBlending }));
+    g.add(mesh(b.geo(new THREE.RingGeometry(r * 1.3, r * 2.8, 40)), halo, 0, 0, top + 0.0002, false));
+    this.ioLeds.push({ key, lens, halo });
+    return g;
+  }
+
+  // ---------------------------------------------------------------- Level 8: curved clamshell module assembly
+
+  private buildAssembly(ctx: { byName: Map<string, GeomMeta>; hide: (...n: string[]) => void }): void {
+    const { byName, hide } = ctx;
+    const b = this.propBag;
+    const brushed = this.brushedTexture();
+    const alu = b.mat(std(0xc9d0d8, 0.88, 0.22, { map: brushed, roughnessMap: brushed }));
+    const darkAnod = b.mat(std(0x2a3039, 0.72, 0.32));
+    const blackOx = b.mat(std(0x15171b, 0.75, 0.32));
+    const chrome = b.mat(std(0xe9edf2, 0.98, 0.08));
+    const add = (name: string, build: (m: GeomMeta) => THREE.Object3D | null): void => {
+      const m = byName.get(name);
+      if (!m) return;
+      const o = build(m);
+      if (!o) return;
+      hide(name);
+      this.anchor(o, m);
+    };
+
+    // ---- ESD mat with silkscreen placement marks for the tray and the cradle
+    add('esd_mat', (m) => {
+      const [hx, hy, hz] = [m.size[0], m.size[1], m.size[2]];
+      const tray = byName.get('tray_floor');
+      const cradle = byName.get('cradle_base');
+      const tex = this.silkTexture(hx, hy, (c, P, s, w, h) => {
+        SceneVisuals.drawEsdBase(c, w, h, s, false);
+        c.lineWidth = 2.4;
+        c.strokeStyle = 'rgba(226,232,240,0.7)';
+        const mark = (g: GeomMeta | undefined, label: string, color: string): void => {
+          const o = SceneVisuals.relXY(m, g);
+          if (!g || !o) return;
+          const [gx, gy] = [g.size[0] + 0.006, g.size[1] + 0.006];
+          c.strokeStyle = color;
+          SceneVisuals.silkBrackets(c, P, o[0], o[1], gx, gy, 0.012);
+          SceneVisuals.silkLabel(c, P, o[0] + gx + 0.007, o[1], label, 0.0065 * s, color);
+        };
+        mark(tray, 'PARTS TRAY · A/B', 'rgba(125,211,252,0.85)');
+        mark(cradle, 'ASSEMBLY CRADLE', 'rgba(163,230,53,0.85)');
+        // crown-press arrow above the cradle
+        const oc = SceneVisuals.relXY(m, cradle);
+        if (oc && cradle) {
+          c.fillStyle = 'rgba(163,230,53,0.65)';
+          const [u, v] = P(oc[0] - cradle.size[0] - 0.012, oc[1]);
+          c.beginPath();
+          c.moveTo(u - 0.004 * s, v - 0.005 * s);
+          c.lineTo(u + 0.004 * s, v);
+          c.lineTo(u - 0.004 * s, v + 0.005 * s);
+          c.closePath();
+          c.fill();
+        }
+        SceneVisuals.silkLabel(c, P, hx - 0.011, 0, 'ESD PROTECTED AREA  ·  ⏚ 1MΩ  ·  CLAMSHELL MATING STATION', 0.0058 * s, 'rgba(203,213,225,0.5)', 600);
+      });
+      const g = new THREE.Group();
+      g.add(mesh(b.geo(rbox(hx * 2, hy * 2, hz * 2, hz * 0.9, 1)), b.mat(std(0x1b2530, 0.04, 0.86)), 0, 0, 0, false));
+      g.add(mesh(b.geo(new THREE.PlaneGeometry(hx * 2 - 0.0006, hy * 2 - 0.0006)), b.mat(std(0xffffff, 0.04, 0.8, { map: tex })), 0, 0, hz + 0.00006, false));
+      // ground snap (corner) for the wrist strap
+      g.add(mesh(b.geo(cylZ(0.0035, 0.004, 0.0016, 24)), chrome, hx - 0.012, -hy + 0.012, hz + 0.0008, false));
+      return g;
+    });
+    // anodized edge trims replacing the cyan border strips
+    for (const n of ['esd_border_n', 'esd_border_s']) {
+      add(n, (m) => {
+        const g = new THREE.Group();
+        g.add(mesh(b.geo(rbox(m.size[0] * 2, m.size[1] * 2, m.size[2] * 2, m.size[2] * 0.9, 1)), b.mat(std(0x2b7bb0, 0.62, 0.3)), 0, 0, 0, false));
+        g.add(mesh(b.geo(box(m.size[0] * 0.5, m.size[1] * 2 - 0.004, 0.0002)), b.mat(new THREE.MeshBasicMaterial({ color: 0x7dd3fc, toneMapped: false })), 0, 0, m.size[2] + 0.0001, false));
+        return g;
+      });
+    }
+
+    // ---- CNC-anodized blue parts tray
+    const trayBlue = b.mat(std(0x1d6fa5, 0.58, 0.32));
+    const trayBlueDark = b.mat(std(0x175a86, 0.6, 0.3));
+    add('tray_floor', (m) => {
+      const [hx, hy, hz] = [m.size[0], m.size[1], m.size[2]];
+      const div = byName.get('tray_div_x');
+      const dx = div && div.pos && m.pos ? div.pos[0] - m.pos[0] : null;
+      const tex = this.silkTexture(hx, hy, (c, P, s, w, h) => {
+        c.fillStyle = '#1d6fa5';
+        c.fillRect(0, 0, w, h);
+        // fly-cut machining swirl
+        c.strokeStyle = 'rgba(255,255,255,0.05)';
+        c.lineWidth = 1;
+        for (let k = -w; k < w * 2; k += 0.012 * s) {
+          c.beginPath();
+          c.arc(k, h / 2, 0.05 * s, 0, Math.PI * 2);
+          c.stroke();
+        }
+        c.strokeStyle = 'rgba(224,242,254,0.55)';
+        c.lineWidth = 2;
+        c.setLineDash([6, 6]);
+        const bx = dx ?? hx;
+        if (dx !== null) {
+          c.strokeRect(...P(-hx + 0.006, hy - 0.006), (bx - 0.004 - (-hx + 0.006)) * s, (2 * hy - 0.012) * s);
+          c.strokeRect(...P(bx + 0.004, hy - 0.006), (hx - 0.006 - (bx + 0.004)) * s, (2 * hy - 0.012) * s);
+        }
+        c.setLineDash([]);
+        SceneVisuals.silkLabel(c, P, (dx ?? hx) - 0.008, hy * 0.55, 'A · SHELLS', 0.0055 * s, 'rgba(224,242,254,0.8)');
+        if (dx !== null) SceneVisuals.silkLabel(c, P, (dx + hx) / 2, hy * 0.55, 'B', 0.006 * s, 'rgba(224,242,254,0.8)');
+        SceneVisuals.silkLabel(c, P, -hx + 0.008, -hy * 0.2, 'SPARE SERVOS', 0.0048 * s, 'rgba(224,242,254,0.6)', 600);
+      });
+      const g = new THREE.Group();
+      g.add(mesh(b.geo(rbox(hx * 2, hy * 2, hz * 2, Math.min(0.0012, hz * 0.9), 2)), trayBlueDark, 0, 0, 0));
+      g.add(mesh(b.geo(new THREE.PlaneGeometry(hx * 2 - 0.001, hy * 2 - 0.001)), b.mat(std(0xffffff, 0.5, 0.36, { map: tex })), 0, 0, hz + 0.00006, false));
+      return g;
+    });
+    for (const n of ['tray_rim_n', 'tray_rim_s', 'tray_rim_e', 'tray_rim_w', 'tray_div_x']) {
+      add(n, (m) => {
+        const [hx, hy, hz] = [m.size[0], m.size[1], m.size[2]];
+        const g = new THREE.Group();
+        g.add(mesh(b.geo(rbox(hx * 2, hy * 2, hz * 2, Math.min(hx, hy, hz) * 0.7, 3)), n === 'tray_div_x' ? trayBlueDark : trayBlue, 0, 0, 0));
+        // diamond-cut chamfer highlight along the top edge
+        const thin = Math.min(hx, hy);
+        const along = hx > hy ? [hx * 2 - 0.002, thin * 0.5] : [thin * 0.5, hy * 2 - 0.002];
+        g.add(mesh(b.geo(box(along[0], along[1], 0.0003)), alu, 0, 0, hz + 0.00005, false));
+        return g;
+      });
+    }
+
+    // ---- spare micro servos with splined aluminium horns
+    const servoBody = b.mat(std(0x1a1c20, 0.15, 0.55, { bumpMap: this.ribTexture(), bumpScale: 0.35 }));
+    for (const i of [1, 2]) {
+      add(`dec_servo_${i}`, (m) => {
+        const [hx, hy, hz] = [m.size[0], m.size[1], m.size[2]];
+        const g = new THREE.Group();
+        g.add(mesh(b.geo(rbox(hx * 2, hy * 2, hz * 1.6, 0.0012, 2)), servoBody, 0, 0, -hz * 0.2));
+        g.add(mesh(b.geo(rbox(hx * 2 - 0.0008, hy * 2 - 0.0008, hz * 0.42, 0.001, 2)), blackOx, 0, 0, hz * 0.79));
+        // ribbed side panels
+        for (const sy of [-1, 1]) for (let k = 0; k < 4; k++) g.add(mesh(b.geo(box(hx * 1.7, 0.0005, 0.0009)), blackOx, 0, sy * (hy + 0.0002), -hz * 0.75 + k * hz * 0.38, false));
+        // mounting ears with screws
+        const earGeo = b.geo(rbox(0.0048, hy * 1.5, 0.0014, 0.0005, 1));
+        const screwGeo = b.geo(cylZ(0.0011, 0.0011, 0.0008, 12));
+        for (const sx of [-1, 1]) {
+          g.add(mesh(earGeo, servoBody, sx * (hx + 0.0022), 0, hz * 0.45, false));
+          for (const sy of [-1, 1]) g.add(mesh(screwGeo, chrome, sx * (hx + 0.0024), sy * hy * 0.45, hz * 0.45 + 0.001, false));
+        }
+        // label + lead exit
+        g.add(mesh(b.geo(box(hx * 1.2, 0.0003, hz * 0.6)), b.mat(std(0x2563eb, 0.1, 0.5)), 0, hy + 0.0003, -hz * 0.25, false));
+        const lead = b.geo(cylX(0.0007, 0.0007, 0.006, 8));
+        [0x7a3e12, 0xb91c1c, 0xf59e0b].forEach((hex, k) => g.add(mesh(lead, b.mat(std(hex, 0.1, 0.6)), -hx - 0.003, (k - 1) * 0.0015, -hz * 0.6, false)));
+        return g;
+      });
+      add(`dec_horn_${i}`, (m) => {
+        const r = m.size[0] || 0.0055;
+        const t = (m.size[1] || 0.001) * 2;
+        const g = this.servoHorn(r, t * 0.8, alu, blackOx, chrome);
+        g.position.z = -t / 2;
+        const wrap = new THREE.Group();
+        wrap.add(g);
+        return wrap;
+      });
+    }
+
+    // ---- assembly cradle: machined block, brushed guide rails, bolts, status LED bezel
+    const cradle = byName.get('cradle_base');
+    const led = byName.get('latch_led');
+    add('cradle_base', (m) => {
+      const [hx, hy, hz] = [m.size[0], m.size[1], m.size[2]];
+      const g = new THREE.Group();
+      g.add(mesh(b.geo(rbox(hx * 2, hy * 2, hz * 2, 0.0016, 3)), darkAnod, 0, 0, 0));
+      // brushed guide rails along X outside the pad, stopping short of the LED corner
+      const pad = byName.get('cradle_pad');
+      const ry = pad ? pad.size[1] + (hy - pad.size[1]) / 2 : hy * 0.8;
+      const lo = SceneVisuals.relXY(m, led);
+      const railX0 = -hx + 0.004;
+      const railX1 = lo ? Math.min(hx - 0.004, lo[0] - 0.0075) : hx - 0.004;
+      const railGeo = b.geo(rbox(railX1 - railX0, Math.max(0.003, (hy - (pad?.size[1] ?? hy * 0.7)) * 0.7), 0.0016, 0.0005, 2));
+      for (const sy of [-1, 1]) g.add(mesh(railGeo, alu, (railX0 + railX1) / 2, sy * ry, hz + 0.0008));
+      // M3 socket-head corner bolts (skip the LED corner)
+      const head = b.geo(cylZ(0.0025, 0.0025, 0.0014, 20));
+      const sock = b.geo(cylZ(0.0011, 0.0011, 0.0004, 6));
+      for (const sx of [-1, 1]) {
+        for (const sy of [-1, 1]) {
+          const bx = sx * (hx - 0.0045);
+          const by = sy * (hy - 0.0045);
+          if (lo && Math.hypot(bx - lo[0], by - lo[1]) < 0.012) continue;
+          g.add(mesh(head, chrome, bx, by, hz + 0.0007, false));
+          g.add(mesh(sock, blackOx, bx, by, hz + 0.0013, false));
+        }
+      }
+      // engraved part number on the +X face
+      const plate = this.silkTexture(hy, hz, (c, _P, _s, w, h) => {
+        c.clearRect(0, 0, w, h);
+        c.fillStyle = 'rgba(203,213,225,0.75)';
+        c.font = `700 ${Math.round(h * 0.6)}px ui-monospace, Menlo, monospace`;
+        c.textAlign = 'center';
+        c.textBaseline = 'middle';
+        c.fillText('CRADLE-08 · PRESS SEAT', w / 2, h / 2);
+      }, 512);
+      const face = mesh(b.geo(new THREE.PlaneGeometry(hy * 1.6, hz * 1.4)), b.mat(new THREE.MeshBasicMaterial({ map: plate, transparent: true, toneMapped: false, depthWrite: false })), hx + 0.0001, 0, 0, false);
+      face.rotation.set(Math.PI / 2, Math.PI / 2, 0);
+      g.add(face);
+      return g;
+    });
+    add('cradle_pad', (m) => {
+      const [hx, hy, hz] = [m.size[0], m.size[1], m.size[2]];
+      const g = new THREE.Group();
+      g.add(mesh(b.geo(rbox(hx * 2, hy * 2, hz * 2, Math.min(0.001, hz * 0.9), 2)), alu, 0, 0, 0));
+      g.add(mesh(b.geo(rbox(hx * 2 - 0.004, hy * 2 - 0.004, 0.0003, 0.0001, 1)), b.mat(std(0x8d96a1, 0.85, 0.3)), 0, 0, hz + 0.00005, false));
+      return g;
+    });
+    if (led && cradle && led.pos && cradle.pos) {
+      const floorZ = cradle.pos[2] + cradle.size[2] - led.pos[2];
+      add('latch_led', (m) => this.statusLed(m, 'latch_led', floorZ, blackOx, chrome));
+    }
+
+    // ---- lower half-shell (static, white satin polymer) on the cradle
+    const whiteShell = b.mat(new THREE.MeshPhysicalMaterial({ color: 0xeef0f3, roughness: 0.42, metalness: 0, clearcoat: 0.45, clearcoatRoughness: 0.35, sheen: 0.3, sheenColor: new THREE.Color(0xffffff) }));
+    const greyTrim = b.mat(std(0x56606c, 0.55, 0.3));
+    const visor = b.mat(new THREE.MeshPhysicalMaterial({ color: 0x0b1118, roughness: 0.08, metalness: 0.2, clearcoat: 1, emissive: new THREE.Color(0x0e7490), emissiveIntensity: 0.35 }));
+    for (const n of ['lower_shell_belly', 'lower_shell_chin_f', 'lower_shell_chin_b', 'lower_lip_l', 'lower_lip_r']) add(n, (m) => this.primMesh(m, whiteShell));
+    for (const n of ['lower_rim_f', 'lower_rim_b']) add(n, (m) => this.primMesh(m, greyTrim));
+    add('lower_visor_trim', (m) => this.primMesh(m, visor, false));
+    for (const n of ['align_pin_f', 'align_pin_b']) {
+      add(n, (m) => {
+        const r = m.size[0];
+        const hh = m.size[1];
+        return mesh(b.geo(latheZ([[0.00005, -hh], [r, -hh], [r, hh - r * 0.6], [r * 0.55, hh], [0.00005, hh]], 24)), chrome, 0, 0, 0, false);
+      });
+    }
+    add('slot_keyway', (m) => this.primMesh(m, b.mat(std(0x0f766e, 0.1, 0.3, { emissive: new THREE.Color(0x22d3ee), emissiveIntensity: 1.1 })), false));
+    // sliding press-seat deck (moves with press_seat_joint) + mating ring indicator
+    add('seat_deck', (m) => {
+      const [hx, hy, hz] = [m.size[0], m.size[1], m.size[2]];
+      const g = new THREE.Group();
+      g.add(mesh(b.geo(rbox(hx * 2, hy * 2, hz * 2, Math.min(0.0012, hz * 0.9), 3)), b.mat(std(0xdfe3e8, 0.15, 0.4)), 0, 0, 0));
+      for (const sx of [-1, 1]) g.add(mesh(b.geo(cylZ(0.0012, 0.0012, 0.0004, 12)), chrome, sx * (hx - 0.003), 0, hz + 0.0002, false));
+      return g;
+    });
+    add('seat_ring', (m) => {
+      const ring = mesh(b.geo(new THREE.TorusGeometry(1, 0.06, 10, 48)), b.mat(std(0x065f46, 0.1, 0.3, { emissive: new THREE.Color(0x22c55e), emissiveIntensity: 0.9 })), 0, 0, 0, false);
+      ring.scale.set(m.size[0], m.size[1], Math.max(0.0004, m.size[2]) * 2.5);
+      const g = new THREE.Group();
+      g.add(ring);
+      return g;
+    });
+
+    // ---- upper half-shell target (orange, cyan chirality tab) and its mirror distractor (crimson tab)
+    this.buildShellHalf(byName, hide, 'joint_bracket_col', 'jb', 'jb_key_fin', 0x22d3ee);
+    this.buildShellHalf(byName, hide, 'distractor_shell_col', 'ds', 'ds_wrong_fin', 0xe11d48);
+  }
+
+  /** Satin-molded curved upper half-shell: every sub-geom gets its own anchored prop (1:1 with MuJoCo). */
+  private buildShellHalf(
+    byName: Map<string, GeomMeta>,
+    hide: (...n: string[]) => void,
+    colName: string,
+    prefix: string,
+    finName: string,
+    tabHex: number
+  ): void {
+    const b = this.propBag;
+    const dome = byName.get(`${prefix}_dome`);
+    if (!dome) return;
+    const tint = new THREE.Color().setRGB(dome.rgba[0], dome.rgba[1], dome.rgba[2], THREE.SRGBColorSpace);
+    const shell = b.mat(new THREE.MeshPhysicalMaterial({ color: tint, roughness: 0.38, metalness: 0, clearcoat: 0.55, clearcoatRoughness: 0.32, sheen: 0.4, sheenColor: new THREE.Color(0xffe2c4) }));
+    const shellDeep = b.mat(new THREE.MeshPhysicalMaterial({ color: tint.clone().multiplyScalar(0.9), roughness: 0.45, metalness: 0, clearcoat: 0.4, clearcoatRoughness: 0.4 }));
+    const seam = b.mat(std(0x2a1a10, 0.1, 0.6));
+    const chrome = b.mat(std(0xe9edf2, 0.98, 0.1, { map: this.brushedTexture() }));
+    const add = (name: string, build: (m: GeomMeta) => THREE.Object3D | null): void => {
+      const m = byName.get(name);
+      if (!m) return;
+      const o = build(m);
+      if (!o) return;
+      hide(name);
+      this.anchor(o, m);
+    };
+    hide(colName);
+    add(`${prefix}_dome`, (m) => {
+      const g = new THREE.Group();
+      const d = this.primMesh(m, shell, true, 56);
+      if (d) g.add(d);
+      // alignment seam (parting line) just above the equator
+      const [a, c, e] = [m.size[0], m.size[1], m.size[2]];
+      const z = -e * 0.22;
+      const k = Math.sqrt(1 - 0.22 * 0.22) * 1.004;
+      const ring = mesh(b.geo(new THREE.TorusGeometry(1, 0.012, 8, 64)), seam, 0, 0, z, false);
+      ring.scale.set(a * k, c * k, e * 0.9);
+      g.add(ring);
+      return g;
+    });
+    for (const n of ['cheek_l', 'cheek_r', 'skirt_f', 'skirt_b']) add(`${prefix}_${n}`, (m) => this.primMesh(m, shellDeep));
+    add(`${prefix}_ridge`, (m) => {
+      const g = new THREE.Group();
+      const r = this.primMesh(m, shell, true, 32);
+      if (r) g.add(r);
+      // groove line along the ridge crest
+      const groove = mesh(b.geo(box(0.0004, 0.0004, (m.size[1] || 0.01) * 1.6)), seam, m.size[0] * 0.98, 0, 0, false);
+      g.add(groove);
+      return g;
+    });
+    add(finName, (m) => {
+      const tab = b.mat(new THREE.MeshPhysicalMaterial({ color: tabHex, roughness: 0.22, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.1, emissive: new THREE.Color(tabHex), emissiveIntensity: 0.85 }));
+      return this.primMesh(m, tab, false, 32);
+    });
+    add(`${prefix}_crown_pad`, (m) => {
+      const r = m.size[0];
+      const hh = m.size[1];
+      const g = new THREE.Group();
+      g.add(mesh(b.geo(cylZ(r, r, hh * 2, 32)), chrome, 0, 0, 0, false));
+      g.add(mesh(b.geo(new THREE.TorusGeometry(r * 0.98, hh * 0.35, 6, 32)), b.mat(std(0x8b939e, 0.9, 0.35)), 0, 0, hh * 0.6, false));
+      g.add(mesh(b.geo(cylZ(r * 0.35, r * 0.35, 0.0002, 20)), seam, 0, 0, hh + 0.0001, false));
+      return g;
+    });
+  }
+
+  // ---------------------------------------------------------------- Level 9: dual-arm flexible cable routing
+
+  private buildDualCable(ctx: { byName: Map<string, GeomMeta>; hide: (...n: string[]) => void }): void {
+    const { byName, hide } = ctx;
+    const b = this.propBag;
+    const brushed = this.brushedTexture();
+    const alu = b.mat(std(0xd0d6dd, 0.9, 0.2, { map: brushed, roughnessMap: brushed }));
+    const blackOx = b.mat(std(0x15171b, 0.75, 0.32));
+    const chrome = b.mat(std(0xe9edf2, 0.98, 0.08));
+    const add = (name: string, build: (m: GeomMeta) => THREE.Object3D | null): void => {
+      const m = byName.get(name);
+      if (!m) return;
+      const o = build(m);
+      if (!o) return;
+      hide(name);
+      this.anchor(o, m);
+    };
+    const plate = byName.get('chassis_plate');
+    const servoL = byName.get('servo_left');
+    const servoR = byName.get('servo_right');
+    const clip1 = byName.get('clip1_base');
+    const clip2 = byName.get('clip2_base');
+    const root = byName.get('cable_strain_root');
+
+    // ---- ESD mat
+    add('esd_mat', (m) => {
+      const [hx, hy, hz] = [m.size[0], m.size[1], m.size[2]];
+      const tex = this.silkTexture(hx, hy, (c, P, s, w, h) => {
+        SceneVisuals.drawEsdBase(c, w, h, s, true);
+        const op = SceneVisuals.relXY(m, plate);
+        if (plate && op) {
+          c.strokeStyle = 'rgba(125,211,252,0.7)';
+          c.lineWidth = 2.4;
+          SceneVisuals.silkBrackets(c, P, op[0], op[1], plate.size[0] + 0.007, plate.size[1] + 0.007, 0.014);
+        }
+        SceneVisuals.silkLabel(c, P, hx - 0.016, 0, 'DUAL-ARM CABLE ROUTING CELL  ·  ESD ⏚', 0.0062 * s, 'rgba(226,232,240,0.62)', 600);
+        SceneVisuals.silkLabel(c, P, -hx + 0.016, hy * 0.55, '◀ ARM L', 0.006 * s, 'rgba(163,230,53,0.7)');
+        SceneVisuals.silkLabel(c, P, -hx + 0.016, -hy * 0.55, 'ARM R ▶', 0.006 * s, 'rgba(163,230,53,0.7)');
+      });
+      const g = new THREE.Group();
+      g.add(mesh(b.geo(rbox(hx * 2, hy * 2, hz * 2, hz * 0.9, 1)), b.mat(std(0x1b2530, 0.04, 0.86)), 0, 0, 0, false));
+      g.add(mesh(b.geo(new THREE.PlaneGeometry(hx * 2 - 0.0006, hy * 2 - 0.0006)), b.mat(std(0xffffff, 0.04, 0.8, { map: tex })), 0, 0, hz + 0.00006, false));
+      return g;
+    });
+
+    // ---- CNC dark-anodized chassis plate with silkscreen, M3 bolts and the routing channel
+    add('chassis_plate', (m) => {
+      const [hx, hy, hz] = [m.size[0], m.size[1], m.size[2]];
+      const g = new THREE.Group();
+      g.add(mesh(b.geo(rbox(hx * 2, hy * 2, hz * 2, Math.min(0.002, hz * 0.9), 4)), b.mat(std(0x262c35, 0.72, 0.34)), 0, 0, 0));
+      // machined chamfer highlight around the top perimeter
+      for (const s of [-1, 1]) {
+        g.add(mesh(b.geo(box(hx * 2 - 0.004, 0.0006, 0.0003)), alu, 0, s * (hy - 0.0012), hz + 0.00008, false));
+        g.add(mesh(b.geo(box(0.0006, hy * 2 - 0.004, 0.0003)), alu, s * (hx - 0.0012), 0, hz + 0.00008, false));
+      }
+      const tex = this.silkTexture(hx, hy, (c, P, s, w, h) => {
+        c.clearRect(0, 0, w, h);
+        // cable routing guide channel: servo-L exit -> clip1 -> clip2
+        const path: Array<[number, number]> = [];
+        const rr = SceneVisuals.relXY(m, root) ?? SceneVisuals.relXY(m, servoL);
+        const c1 = SceneVisuals.relXY(m, clip1);
+        const c2 = SceneVisuals.relXY(m, clip2);
+        if (rr) path.push([rr[0], rr[1] - (root ? 0 : servoL?.size[1] ?? 0)]);
+        if (c1) path.push(c1);
+        if (c2) path.push(c2);
+        if (path.length >= 2) {
+          const stroke = (width: number, color: string, dash: number[] = []): void => {
+            c.setLineDash(dash);
+            c.lineWidth = width;
+            c.strokeStyle = color;
+            c.lineJoin = 'round';
+            c.lineCap = 'round';
+            c.beginPath();
+            const [u0, v0] = P(path[0][0], path[0][1]);
+            c.moveTo(u0, v0);
+            for (let i = 1; i < path.length; i++) {
+              const [ua, va] = P(path[i - 1][0], path[i - 1][1]);
+              const [ub, vb] = P(path[i][0], path[i][1]);
+              if (i === 1) c.bezierCurveTo(ua, (va + vb) / 2, ub, (va + vb) / 2, ub, vb);
+              else c.lineTo(ub, vb);
+            }
+            c.stroke();
+          };
+          stroke(0.014 * s, 'rgba(8,10,14,0.65)');
+          stroke(2, 'rgba(250,204,21,0.75)', [10, 8]);
+        }
+        const lab = (ref: GeomMeta | undefined, dx: number, text: string, color: string): void => {
+          const o = SceneVisuals.relXY(m, ref);
+          if (!ref || !o) return;
+          SceneVisuals.silkLabel(c, P, Math.min(hx - 0.006, o[0] + ref.size[0] + dx), o[1], text, 0.0052 * s, color);
+        };
+        lab(clip1, 0.012, 'CLIP-1', 'rgba(125,211,252,0.95)');
+        lab(clip2, 0.012, 'CLIP-2', 'rgba(110,231,183,0.95)');
+        lab(servoL, 0.014, 'STS3215-L', 'rgba(226,232,240,0.9)');
+        lab(servoR, 0.014, 'STS3215-R', 'rgba(226,232,240,0.9)');
+        SceneVisuals.silkLabel(c, P, -hx + 0.006, 0, 'REBOT DUAL-ARM CHASSIS · REV C', 0.0042 * s, 'rgba(148,163,184,0.75)', 600);
+      });
+      g.add(mesh(b.geo(new THREE.PlaneGeometry(hx * 2 - 0.002, hy * 2 - 0.002)), b.mat(std(0xffffff, 0.2, 0.6, { map: tex, transparent: true, depthWrite: false })), 0, 0, hz + 0.0001, false));
+      // M3 socket-head corner bolts
+      const head = b.geo(cylZ(0.0027, 0.0027, 0.0018, 24));
+      const sock = b.geo(cylZ(0.0012, 0.0012, 0.0004, 6));
+      for (const sx of [-1, 1]) {
+        for (const sy of [-1, 1]) {
+          const bx = sx * (hx - 0.0065);
+          const by = sy * (hy - 0.0065);
+          g.add(mesh(head, chrome, bx, by, hz + 0.0009, false));
+          g.add(mesh(sock, blackOx, bx, by, hz + 0.0017, false));
+        }
+      }
+      return g;
+    });
+
+    // ---- STS3215 serial-bus servos
+    const servoMat = b.mat(std(0x17191d, 0.12, 0.62, { bumpMap: this.ribTexture(), bumpScale: 0.25 }));
+    const nylon = b.mat(std(0xece7da, 0.02, 0.58));
+    const brass = b.mat(std(0xd4a548, 0.92, 0.22));
+    for (const [name, sv] of [
+      ['servo_left', servoL],
+      ['servo_right', servoR],
+    ] as const) {
+      if (!sv) continue;
+      const inward = plate?.pos && sv.pos ? -Math.sign(sv.pos[1] - plate.pos[1]) || -1 : -1;
+      const hasCable = !!root && !!root.pos && !!sv.pos && Math.abs(root.pos[1] - sv.pos[1]) < sv.size[1] + 0.01;
+      add(name, (m) => {
+        const [hx, hy, hz] = [m.size[0], m.size[1], m.size[2]];
+        const g = new THREE.Group();
+        g.add(mesh(b.geo(rbox(hx * 2, hy * 2, hz * 2, 0.0022, 3)), servoMat, 0, 0, 0));
+        // horizontal cooling ribs on the long faces
+        const rib = b.geo(rbox(hx * 1.8, 0.0008, 0.0012, 0.0003, 1));
+        for (const sy of [-1, 1]) for (let k = 0; k < 5; k++) g.add(mesh(rib, blackOx, 0, sy * (hy + 0.0003), -hz * 0.75 + k * hz * 0.3, false));
+        // top cap seam + label
+        g.add(mesh(b.geo(box(hx * 2 + 0.0002, hy * 2 + 0.0002, 0.0006)), b.mat(std(0x0b0c0e, 0.4, 0.5)), 0, 0, hz * 0.55, false));
+        const label = this.silkTexture(hx * 0.275, hy * 0.7, (c, _P, _s, w, h) => {
+          c.fillStyle = '#0f1114';
+          c.fillRect(0, 0, w, h);
+          c.save();
+          c.translate(w / 2, h / 2);
+          c.rotate(-Math.PI / 2);
+          c.fillStyle = '#e2e8f0';
+          c.textAlign = 'center';
+          c.textBaseline = 'middle';
+          c.font = `800 ${Math.round(w * 0.2)}px ui-monospace, Menlo, monospace`;
+          c.fillText('STS3215', 0, -w * 0.12);
+          c.fillStyle = '#38bdf8';
+          c.font = `600 ${Math.round(w * 0.13)}px ui-monospace, Menlo, monospace`;
+          c.fillText('12V · 30kg·cm', 0, w * 0.16);
+          c.restore();
+        }, 256);
+        g.add(mesh(b.geo(new THREE.PlaneGeometry(hx * 0.55, hy * 1.4)), b.mat(std(0xffffff, 0.1, 0.5, { map: label })), hx * 0.6, 0, hz + 0.0001, false));
+        // mounting flanges with M2.5 bolts at both X ends
+        const ear = b.geo(rbox(0.007, hy * 1.7, 0.0025, 0.0008, 2));
+        const boltHead = b.geo(cylZ(0.0019, 0.0019, 0.0014, 18));
+        const boltSock = b.geo(cylZ(0.0008, 0.0008, 0.0003, 6));
+        for (const sx of [-1, 1]) {
+          g.add(mesh(ear, servoMat, sx * (hx + 0.0035), 0, hz * 0.3, false));
+          for (const sy of [-1, 1]) {
+            g.add(mesh(boltHead, chrome, sx * (hx + 0.0038), sy * hy * 0.55, hz * 0.3 + 0.0019, false));
+            g.add(mesh(boltSock, blackOx, sx * (hx + 0.0038), sy * hy * 0.55, hz * 0.3 + 0.0027, false));
+          }
+        }
+        // 3-pin serial-bus receptacle on the inner face (cable exits the left one)
+        const ry = inward * (hy + 0.002);
+        g.add(mesh(b.geo(rbox(0.0125, 0.004, 0.0078, 0.0006, 1)), nylon, 0, ry, hz * 0.28, false));
+        if (!hasCable) {
+          const slot = b.geo(box(0.0028, 0.0006, 0.0042));
+          const pin = b.geo(box(0.0007, 0.001, 0.0007));
+          for (let k = -1; k <= 1; k++) {
+            g.add(mesh(slot, blackOx, k * 0.0036, ry + inward * 0.0018, hz * 0.28, false));
+            g.add(mesh(pin, brass, k * 0.0036, ry + inward * 0.0017, hz * 0.28, false));
+          }
+        }
+        return g;
+      });
+      add(`${name}_horn`, (m) => {
+        const r = m.size[0] || 0.007;
+        const t = (m.size[1] || 0.0015) * 2;
+        const wrap = new THREE.Group();
+        const horn = this.servoHorn(r, t * 0.8, alu, blackOx, chrome);
+        horn.position.z = -t / 2;
+        wrap.add(horn);
+        return wrap;
+      });
+    }
+
+    // ---- molded U-channel snap-fit clips with flared lead-in lips and recessed LED lenses
+    for (const k of [1, 2]) {
+      const base = byName.get(`clip${k}_base`);
+      const wall = byName.get(`clip${k}_wall_n`);
+      const hex = wall ? new THREE.Color().setRGB(wall.rgba[0], wall.rgba[1], wall.rgba[2], THREE.SRGBColorSpace).getHex() : k === 1 ? 0x2f86b8 : 0x2fae85;
+      const molded = b.mat(new THREE.MeshPhysicalMaterial({ color: hex, roughness: 0.4, metalness: 0.05, clearcoat: 0.5, clearcoatRoughness: 0.4 }));
+      const moldedDark = b.mat(new THREE.MeshPhysicalMaterial({ color: new THREE.Color(hex).multiplyScalar(0.62), roughness: 0.5, metalness: 0.05, clearcoat: 0.3 }));
+      add(`clip${k}_base`, (m) => {
+        const [hx, hy, hz] = [m.size[0], m.size[1], m.size[2]];
+        const g = new THREE.Group();
+        g.add(mesh(b.geo(rbox(hx * 2 + 0.002, hy * 2 + 0.002, hz * 2, Math.min(0.0012, hz * 0.9), 2)), moldedDark, 0, 0, 0));
+        // seat groove between the walls
+        g.add(mesh(b.geo(box(hx * 2 - 0.012, hy * 2 + 0.0015, 0.0004)), b.mat(std(0x0b0d10, 0.2, 0.7)), 0, 0, hz + 0.0001, false));
+        return g;
+      });
+      for (const side of ['n', 's'] as const) {
+        add(`clip${k}_wall_${side}`, (m) => {
+          const [hx, hy, hz] = [m.size[0], m.size[1], m.size[2]];
+          const out = base?.pos && m.pos ? Math.sign(m.pos[0] - base.pos[0]) || 1 : side === 'n' ? 1 : -1;
+          const lipH = Math.min(0.004, hz * 0.45);
+          const g = new THREE.Group();
+          g.add(mesh(b.geo(rbox(hx * 2, hy * 2, hz * 2 - lipH * 0.6, Math.min(0.001, hx * 0.6), 3)), molded, 0, 0, -lipH * 0.3));
+          // flared lead-in lip: tilted outward so it never intrudes into the cable channel
+          const lip = mesh(b.geo(rbox(hx * 1.5, hy * 2, lipH, Math.min(0.0008, hx * 0.5), 2)), molded, out * hx * 0.45, 0, hz - lipH * 0.55, false);
+          lip.rotation.y = out * 0.42;
+          g.add(lip);
+          // snap-fit flex slots on the outer face
+          for (const sy of [-1, 1]) g.add(mesh(b.geo(box(0.0003, 0.0007, hz * 1.2)), b.mat(std(0x0b0d10, 0.2, 0.7)), out * (hx + 0.00005), sy * hy * 0.55, -hz * 0.1, false));
+          return g;
+        });
+      }
+      const led = byName.get(`clip${k}_led`);
+      if (led && plate && led.pos && plate.pos) {
+        const floorZ = plate.pos[2] + plate.size[2] - led.pos[2];
+        add(`clip${k}_led`, (m) => this.statusLed(m, `clip${k}_led`, floorZ, blackOx, chrome));
+      }
+    }
+
+    // ---- flexible servo cable: braided tube spline through the live chain + collar + plug
+    this.buildCable(byName, hide);
+    add('cable_strain_root', (m) => {
+      const r = m.size[0] || 0.0045;
+      const hh = m.size[1] || 0.005;
+      const prof: Array<[number, number]> = [[0.0001, -hh], [r * 1.05, -hh]];
+      for (let i = 0; i <= 6; i++) {
+        const z = -hh + (i / 6) * hh * 2;
+        const rr = r * (1.05 - 0.3 * (i / 6));
+        prof.push([rr * (i % 2 ? 0.92 : 1), z]);
+      }
+      prof.push([0.0001, hh]);
+      return mesh(b.geo(latheZ(prof, 24)), b.mat(std(0x111317, 0.05, 0.75)), 0, 0, 0, false);
+    });
+    add('cable_collar_mid', (m) => {
+      const [hx, hy, hz] = [m.size[0], m.size[1], m.size[2]];
+      const r = Math.min(hx, hz);
+      const yellow = b.mat(std(0xf2b01e, 0.03, 0.55));
+      const g = new THREE.Group();
+      const core = hy * 2 * 0.72;
+      g.add(mesh(b.geo(new THREE.CylinderGeometry(r * 0.9, r * 0.9, core, 32)), yellow));
+      for (const s of [-1, 1]) g.add(mesh(b.geo(new THREE.CylinderGeometry(s > 0 ? r * 0.5 : r * 0.9, s > 0 ? r * 0.9 : r * 0.5, hy * 2 * 0.14, 32)), yellow, 0, s * (core / 2 + hy * 0.14), 0, false));
+      const ribGeo = b.geo(new THREE.TorusGeometry(r * 0.92, r * 0.08, 8, 36).rotateX(Math.PI / 2));
+      for (let i = 0; i < 5; i++) g.add(mesh(ribGeo, yellow, 0, -core / 2 + ((i + 0.5) / 5) * core, 0, false));
+      return g;
+    });
+    add('cable_plug_tip', (m) => {
+      const [hx, hy, hz] = [m.size[0], m.size[1], m.size[2]];
+      const stripe = byName.get('cable_plug_stripe');
+      if (stripe) hide('cable_plug_stripe');
+      const g = new THREE.Group();
+      const white = b.mat(std(0xf1eee6, 0.02, 0.5));
+      g.add(mesh(b.geo(rbox(hx * 2, hy * 2, hz * 2, 0.0012, 3)), white));
+      // front face (away from the cable, local -Y): 3 contact cavities with tin-plated pins
+      const cav = b.geo(box(hx * 0.42, 0.0008, hz * 0.6));
+      const pin = b.geo(box(0.0011, 0.0012, 0.0011));
+      const tin = b.mat(std(0xdfe4ea, 1, 0.18));
+      for (let k = -1; k <= 1; k++) {
+        g.add(mesh(cav, b.mat(std(0x0b0c0f, 0.1, 0.8)), k * hx * 0.6, -hy - 0.0002, -hz * 0.1, false));
+        g.add(mesh(pin, tin, k * hx * 0.6, -hy - 0.0001, -hz * 0.1, false));
+      }
+      // polarization ribs on the side walls
+      for (const sx of [-1, 1]) g.add(mesh(b.geo(box(0.0005, hy * 1.5, 0.0012)), white, sx * (hx + 0.00015), 0, hz * 0.45, false));
+      // cyan latch tab + ramp on top
+      const cyan = b.mat(std(0x16d6c7, 0.05, 0.35, { emissive: new THREE.Color(0x0e7490), emissiveIntensity: 0.6 }));
+      const tabW = stripe ? stripe.size[0] * 2 : hx * 1.6;
+      g.add(mesh(b.geo(rbox(tabW, hy * 0.9, 0.0012, 0.0004, 1)), cyan, 0, -hy * 0.2, hz + 0.0005, false));
+      const ramp = mesh(b.geo(rbox(tabW * 0.7, hy * 0.35, 0.0009, 0.0003, 1)), cyan, 0, -hy * 0.62, hz + 0.0012, false);
+      ramp.rotation.x = 0.35;
+      g.add(ramp);
+      // rear boot where the cable enters (+Y)
+      g.add(mesh(b.geo(new THREE.CylinderGeometry(0.0036, 0.0046, 0.004, 24)), b.mat(std(0x111317, 0.05, 0.75)), 0, hy + 0.002, 0, false));
+      return g;
+    });
+  }
+
+  /** Braided jacket texture (u along the cable, v around it): dark weave with an orange tracer. */
+  private braidTexture(): THREE.Texture {
+    return this.tex('braid', () =>
+      canvasTexture(
+        128,
+        64,
+        (c, w, h) => {
+          c.fillStyle = '#1d2026';
+          c.fillRect(0, 0, w, h);
+          c.lineWidth = 5;
+          for (let k = -h; k < w + h; k += 16) {
+            c.strokeStyle = 'rgba(120,128,140,0.55)';
+            c.beginPath();
+            c.moveTo(k, 0);
+            c.lineTo(k + h, h);
+            c.stroke();
+            c.strokeStyle = 'rgba(70,76,86,0.7)';
+            c.beginPath();
+            c.moveTo(k + h, 0);
+            c.lineTo(k, h);
+            c.stroke();
+          }
+          c.fillStyle = 'rgba(234,120,30,0.9)';
+          c.fillRect(0, h * 0.42, w, h * 0.12);
+        },
+        { repeat: [1, 1] }
+      )
+    );
+  }
+
+  /** Preallocates the cable tube; control points are the chain geoms ordered from the strain root (greedy nearest). */
+  private buildCable(byName: Map<string, GeomMeta>, hide: (...n: string[]) => void): void {
+    const root = byName.get('cable_strain_root');
+    const plug = byName.get('cable_plug_tip');
+    const segs: GeomMeta[] = [];
+    for (const [n, m] of byName) if (/^cable_g_\d+$/.test(n) || n === 'cable_collar_mid') segs.push(m);
+    if (!root || !root.pos || segs.length < 2) return;
+    // chain order from the root by nearest neighbour on the initial pose
+    const ordered: GeomMeta[] = [root];
+    const left = segs.filter((m) => m.pos);
+    while (left.length) {
+      const p = ordered[ordered.length - 1].pos!;
+      let bi = 0;
+      let bd = Infinity;
+      left.forEach((m, i) => {
+        const d = Math.hypot(m.pos![0] - p[0], m.pos![1] - p[1], m.pos![2] - p[2]);
+        if (d < bd) {
+          bd = d;
+          bi = i;
+        }
+      });
+      ordered.push(left.splice(bi, 1)[0]);
+    }
+    for (const m of segs) if (m.name.startsWith('cable_g_')) hide(m.name);
+    const radius = Math.max(0.0025, segs.find((m) => m.type === 3)?.size[0] ?? 0.0032) * 1.03;
+    const pts = ordered.map((m) => new THREE.Vector3(...m.pos!));
+    if (plug && plug.pos) pts.push(new THREE.Vector3(...plug.pos));
+    const curve = new THREE.CatmullRomCurve3(pts, false, 'centripetal', 0.5);
+    const S = 160;
+    const R = 12;
+    const geo = this.propBag.geo(new THREE.BufferGeometry());
+    const nv = (S + 1) * (R + 1);
+    geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(nv * 3), 3).setUsage(THREE.DynamicDrawUsage));
+    geo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(nv * 3), 3).setUsage(THREE.DynamicDrawUsage));
+    const uv = new Float32Array(nv * 2);
+    const uRepeat = 70;
+    for (let i = 0; i <= S; i++) for (let j = 0; j <= R; j++) {
+      const k = i * (R + 1) + j;
+      uv[k * 2] = (i / S) * uRepeat;
+      uv[k * 2 + 1] = j / R;
+    }
+    geo.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    const idx: number[] = [];
+    for (let i = 0; i < S; i++) for (let j = 0; j < R; j++) {
+      const a = i * (R + 1) + j;
+      const b2 = (i + 1) * (R + 1) + j;
+      idx.push(a, b2, a + 1, b2, b2 + 1, a + 1);
+    }
+    geo.setIndex(idx);
+    const braid = this.braidTexture();
+    const mat = this.propBag.mat(std(0xffffff, 0.15, 0.55, { map: braid, bumpMap: braid, bumpScale: 0.6 }));
+    const tube = new THREE.Mesh(geo, mat);
+    tube.name = 'cable_tube';
+    tube.castShadow = true;
+    tube.receiveShadow = true;
+    tube.frustumCulled = false;
+    this.props.add(tube);
+    this.cable = {
+      ids: ordered.map((m) => m.id),
+      plugId: plug ? plug.id : -1,
+      plugHalfY: plug ? plug.size[1] || 0.011 : 0,
+      pts,
+      curve,
+      geo,
+      samples: Array.from({ length: S + 1 }, () => new THREE.Vector3()),
+      radius,
+      radial: R,
+    };
+    this.fillCableTube();
+  }
+
+  /** Live control points from geomPos (+ plug back face from geomMat), then rewrites the tube in place. */
+  private updateCable(gp: ArrayLike<number>, gm: ArrayLike<number>): void {
+    const c = this.cable;
+    if (!c) return;
+    for (let k = 0; k < c.ids.length; k++) {
+      const i = c.ids[k];
+      if (i * 3 + 2 >= gp.length) return;
+      c.pts[k].set(gp[i * 3], gp[i * 3 + 1], gp[i * 3 + 2]);
+    }
+    if (c.plugId >= 0 && c.pts.length > c.ids.length) {
+      const i = c.plugId;
+      const o = i * 9;
+      if (i * 3 + 2 >= gp.length || o + 8 >= gm.length) return;
+      const prev = c.pts[c.ids.length - 1];
+      const px = gp[i * 3];
+      const py = gp[i * 3 + 1];
+      const pz = gp[i * 3 + 2];
+      // plug local Y axis in world = matrix column 1; the cable enters on the face nearer the previous segment
+      const ax = gm[o + 1] * c.plugHalfY;
+      const ay = gm[o + 4] * c.plugHalfY;
+      const az = gm[o + 7] * c.plugHalfY;
+      const dPlus = (px + ax - prev.x) ** 2 + (py + ay - prev.y) ** 2 + (pz + az - prev.z) ** 2;
+      const dMinus = (px - ax - prev.x) ** 2 + (py - ay - prev.y) ** 2 + (pz - az - prev.z) ** 2;
+      const s = dPlus <= dMinus ? 1 : -1;
+      c.pts[c.pts.length - 1].set(px + s * ax, py + s * ay, pz + s * az);
+    }
+    this.fillCableTube();
+  }
+
+  private fillCableTube(): void {
+    const c = this.cable;
+    if (!c) return;
+    const S = c.samples.length - 1;
+    const R = c.radial;
+    for (let i = 0; i <= S; i++) c.curve.getPoint(i / S, c.samples[i]);
+    const pos = c.geo.getAttribute('position') as THREE.BufferAttribute;
+    const nor = c.geo.getAttribute('normal') as THREE.BufferAttribute;
+    const P = pos.array as Float32Array;
+    const N = nor.array as Float32Array;
+    const t = _cv.t;
+    const n = _cv.n;
+    const bn = _cv.b;
+    for (let i = 0; i <= S; i++) {
+      const a = c.samples[Math.max(0, i - 1)];
+      const z = c.samples[Math.min(S, i + 1)];
+      t.subVectors(z, a);
+      if (t.lengthSq() < 1e-14) t.set(0, -1, 0);
+      t.normalize();
+      if (i === 0) {
+        // initial normal: world axis least aligned with the tangent
+        const ax = Math.abs(t.x);
+        const ay = Math.abs(t.y);
+        const az = Math.abs(t.z);
+        n.set(ax <= ay && ax <= az ? 1 : 0, ay < ax && ay <= az ? 1 : 0, az < ax && az < ay ? 1 : 0);
+      }
+      // parallel transport: remove the tangent component of the previous normal
+      n.addScaledVector(t, -n.dot(t));
+      if (n.lengthSq() < 1e-12) n.set(t.z, 0, -t.x);
+      n.normalize();
+      bn.crossVectors(t, n);
+      const p = c.samples[i];
+      for (let j = 0; j <= R; j++) {
+        const th = (j / R) * Math.PI * 2;
+        const cs = Math.cos(th);
+        const sn = Math.sin(th);
+        const nx = n.x * cs + bn.x * sn;
+        const ny = n.y * cs + bn.y * sn;
+        const nz = n.z * cs + bn.z * sn;
+        const k = (i * (R + 1) + j) * 3;
+        N[k] = nx;
+        N[k + 1] = ny;
+        N[k + 2] = nz;
+        P[k] = p.x + nx * c.radius;
+        P[k + 1] = p.y + ny * c.radius;
+        P[k + 2] = p.z + nz * c.radius;
+      }
+    }
+    pos.needsUpdate = true;
+    nor.needsUpdate = true;
   }
 
   // ---------------------------------------------------------------- failure visualization
@@ -2614,6 +3690,13 @@ export class SceneVisuals {
       }
     }
     const io = snap.io || {};
+    if (gp && gm) this.updateCable(gp, gm);
+    for (const led of this.ioLeds) {
+      const on = ioOn(io, led.key) === true;
+      setGlow(led.lens, on ? 0x22c55e : 0xef4444, on ? 3.2 : 0.9);
+      led.halo.color.setHex(on ? 0x22c55e : 0xef4444);
+      led.halo.opacity = on ? 0.8 : 0.22;
+    }
     this.updateScanFx(snap, io);
     this.updateFailureFx(snap, io);
     if (snap.simTimeS < this.lastSimT - 1e-6) this.screws.forEach((s) => (s.done = false));

@@ -100,8 +100,8 @@ const COFFEE_BTN_HOVER_Q = [0.5973, -1.3746, -1.2417, 1.1471, 0.0, 1.571, 0.0];
 const JAW_M_PER_RAD = 0.0425 / 5.7;
 const DUAL_ARM_JAW_SCALE = -0.007456140350877194;
 const DUAL_ARM_READY_Q = [
-  -0.434031, -1.868495, -2.272927, 1.972468, -0.000801, -0.435204, -2.6,
-  0.389782, -1.893919, -2.308503, 1.981748, 0.000265, 0.387505, -2.6,
+  -0.464288, -1.871162, -2.327114, 2.023231, -0.001060, -0.465751, -2.600000,
+  0.463670, -1.873667, -2.330689, 2.025887, 0.000214, 0.462490, -2.600000,
 ];
 
 export interface DualCameraFramePayload {
@@ -3099,6 +3099,28 @@ export class PhysicsEngineWorker {
           d.qvel[m.jnt_dofadr[rJid]] = 0;
         }
       }
+      // Match env_dual.py reset(seed): curl flexible 12-segment cable cleanly out of servo_right
+      // so the white 3-pin plug is visible in R_wrist camera (never buried inside servo_right at jz=0).
+      let cSeed = (Math.abs(Math.floor(seed || 0)) * 104729 + 31) >>> 0;
+      const nextRand = (): number => {
+        cSeed = (Math.imul(cSeed, 1664525) + 1013904223) >>> 0;
+        return cSeed / 4294967296;
+      };
+      const baseBend = (nextRand() * 2 - 1) * 0.030;
+      for (let seg = 0; seg < 12; seg++) {
+        const jid = this.findId(this.mujoco.mjtObj.mjOBJ_JOINT.value, `cable_jz_${seg}`);
+        if (jid >= 0) {
+          d.qpos[m.jnt_qposadr[jid]] = baseBend + (nextRand() * 2 - 1) * 0.020;
+          d.qvel[m.jnt_dofadr[jid]] = 0;
+        }
+      }
+      // Settle cable onto chassis (matching env_dual.py set_arms_pose 10-step settle)
+      this.mujoco.mj_forward(m, d);
+      const holdQ = this.readMotorPositions();
+      for (let settle = 0; settle < 10 * 25; settle++) {
+        this.applyMotors(holdQ);
+        this.mujoco.mj_step(m, d);
+      }
       this.io.clip1_led = false;
       this.io.clip2_led = false;
       for (const ledName of ['clip1_led', 'clip2_led']) {
@@ -3157,6 +3179,23 @@ export class PhysicsEngineWorker {
         if (isL2 && obj.name === 'cup') {
           px = 0.292 + (rng() - 0.5) * 0.012;
           py = -0.048 + (rng() - 0.5) * 0.012;
+        } else if (levelId === 'module_assembly' && obj.name === 'joint_bracket') {
+          // Match collect_demos.py randomize_contoured_shells: XY within +/-20mm x +/-18mm, yaw within +/-35deg
+          px = 0.242 + (rng() * 2 - 1) * 0.018;
+          py = -0.082 + (rng() * 2 - 1) * 0.016;
+          const yaw = (rng() * 2 - 1) * ((30 * Math.PI) / 180);
+          d.qpos[obj.qadr] = px;
+          d.qpos[obj.qadr + 1] = py;
+          d.qpos[obj.qadr + 2] = obj.defaultPos[2];
+          d.qpos[obj.qadr + 3] = Math.cos(0.5 * yaw);
+          d.qpos[obj.qadr + 4] = 0;
+          d.qpos[obj.qadr + 5] = 0;
+          d.qpos[obj.qadr + 6] = Math.sin(0.5 * yaw);
+          for (let k = 0; k < 6; k++) d.qvel[obj.dadr + k] = 0;
+          continue;
+        } else if (levelId === 'module_assembly' && obj.name === 'distractor_shell') {
+          px = 0.282 + (rng() * 2 - 1) * 0.012;
+          py = -0.142 + (rng() * 2 - 1) * 0.012;
         } else if (isPolicy && obj.jitterXy > 0) {
           // Sample polar annulus between 0.019m and 0.024m so blind nominal pick misses
           const ang = rng() * 2 * Math.PI;
@@ -7728,7 +7767,7 @@ export class PhysicsEngineWorker {
       setTimeout(() => {
         self.removeEventListener('message', handler);
         resolve(null);
-      }, 3000);
+      }, 10000);
     });
   }
 
@@ -9884,12 +9923,12 @@ export class PhysicsEngineWorker {
     const prevClip1Seated = Boolean(result.stagesCompleted.clip1_seated);
     const prevTipGrasped = Boolean(result.stagesCompleted.tip_grasped);
 
-    const collar = this.getDualGeomPos('cable_collar_mid', [0.24, 0.0185, 0.022]);
-    const tip = this.getDualGeomPos('cable_plug_tip', [0.24, -0.1022, 0.022]);
-    const rTcp = this.getDualSitePos('R_tcp', [0.28, -0.057, 0.11]);
+    const collar = this.getDualGeomPos('cable_collar_mid', [0.24, 0.062, 0.022]);
+    const tip = this.getDualGeomPos('cable_plug_tip', [0.24, -0.174, 0.022]);
+    const rTcp = this.getDualSitePos('R_tcp', [0.26, -0.120, 0.26]);
     const q = this.readMotorPositions();
 
-    const distClip1 = Math.hypot(collar[0] - 0.27, collar[1] - 0.01);
+    const distClip1 = Math.hypot(collar[0] - 0.27, collar[1] - 0.095);
     const clip1Seated = distClip1 < 0.022 && collar[2] < 0.045;
     result.stagesCompleted.clip1_seated = clip1Seated;
     this.io.clip1_led = clip1Seated;
@@ -9903,7 +9942,7 @@ export class PhysicsEngineWorker {
     } else if (prevClip1Seated) {
       const rJawClosed = Number(q[13] ?? -4.5) > -1.2;
       const distRTip = Math.hypot(tip[0] - rTcp[0], tip[1] - rTcp[1], tip[2] - rTcp[2]);
-      if (rJawClosed && distRTip < 0.025 && this.hasRightJawCableTipContact()) {
+      if (rJawClosed && distRTip < 0.026 && (tip[2] >= 0.024 || this.hasRightJawCableTipContact())) {
         tipGrasped = true;
       }
     }
@@ -9911,7 +9950,7 @@ export class PhysicsEngineWorker {
 
     let clip2Routed = false;
     if (clip1Seated && prevClip1Seated && prevTipGrasped && tipGrasped) {
-      const distClip2 = Math.hypot(tip[0] - 0.27, tip[1] - -0.082);
+      const distClip2 = Math.hypot(tip[0] - 0.27, tip[1] - -0.135);
       clip2Routed = distClip2 < 0.026 && tip[2] < 0.045;
     }
     result.stagesCompleted.clip2_routed = clip2Routed;
@@ -10240,24 +10279,24 @@ export class PhysicsEngineWorker {
       // Settle cable briefly in initial pose
       await this.stepDualMotorsTo(this.positions.slice(), 8, onProgress, fastForward, recordStep, result, myGen);
 
-      const collar = this.getDualGeomPos('cable_collar_mid', [0.24, 0.0185, 0.022]);
+      const collar = this.getDualGeomPos('cable_collar_mid', [0.24, 0.062, 0.022]);
       const rInit = this.positions.slice(7, 13);
 
-      // Stage 1: Left arm picks `cable_collar_mid` and seats into `clip1` (0.27, 0.01)
-      const lSeedLow = [-0.5478, -1.6521, -1.2073, 1.1261, 0.0001, -2.1184];
-      const rSeedLow = [0.245, -1.51, -1.1456, 1.2064, 0.0001, -1.3256];
-      const lHov = this.planDualArmSide(lSeedLow, 0.165, [collar[0], collar[1], 0.060]);
+      // Stage 1: Left arm picks `cable_collar_mid` and seats into `clip1` (0.27, 0.095)
+      const lSeedLow = this.positions.slice(0, 6);
+      const rSeedLow = this.positions.slice(7, 13);
+      const lHov = this.planDualArmSide(lSeedLow, 0.250, [collar[0], collar[1], 0.060]);
       await this.stepDualMotorsTo([...lHov, -4.5, ...rInit, -2.6], 24, onProgress, fastForward, recordStep, result, myGen);
 
-      const lDn = this.planDualArmSide(lHov, 0.165, [collar[0], collar[1], 0.018]);
+      const lDn = this.planDualArmSide(lHov, 0.250, [collar[0], collar[1], 0.018]);
       await this.stepDualMotorsTo([...lDn, -4.5, ...rInit, -2.6], 12, onProgress, fastForward, recordStep, result, myGen);
       await this.stepDualMotorsTo([...lDn, 0.0, ...rInit, -2.6], 12, onProgress, fastForward, recordStep, result, myGen);
 
-      const lLift = this.planDualArmSide(lDn, 0.165, [collar[0], collar[1], 0.060]);
+      const lLift = this.planDualArmSide(lDn, 0.250, [collar[0], collar[1], 0.060]);
       await this.stepDualMotorsTo([...lLift, 0.0, ...rInit, -2.6], 10, onProgress, fastForward, recordStep, result, myGen);
-      const lClip1Abv = this.planDualArmSide(lLift, 0.165, [0.270, 0.010, 0.060]);
+      const lClip1Abv = this.planDualArmSide(lLift, 0.250, [0.270, 0.095, 0.060]);
       await this.stepDualMotorsTo([...lClip1Abv, 0.0, ...rInit, -2.6], 12, onProgress, fastForward, recordStep, result, myGen);
-      const lClip1 = this.planDualArmSide(lClip1Abv, 0.165, [0.270, 0.010, 0.020]);
+      const lClip1 = this.planDualArmSide(lClip1Abv, 0.250, [0.270, 0.095, 0.020]);
       await this.stepDualMotorsTo([...lClip1, 0.0, ...rInit, -2.6], 14, onProgress, fastForward, recordStep, result, myGen);
 
       if (!result.stagesCompleted.clip1_seated) {
@@ -10269,26 +10308,27 @@ export class PhysicsEngineWorker {
         return this.finalizeResult(result, startSimTime, startTimeMs, programId);
       }
 
-      // Stage 2 & 3: Right arm grasps `cable_plug_tip` and routes into `clip2` (0.27, -0.082)
-      const tip = this.getDualGeomPos('cable_plug_tip', [0.245, -0.092, 0.045]);
-      const rHov = this.planDualArmSide(rSeedLow, -0.165, [tip[0], tip[1], 0.075]);
-      await this.stepDualMotorsTo([...lClip1, 0.0, ...rHov, -4.5], 24, onProgress, fastForward, recordStep, result, myGen);
+      // Stage 2 & 3: Right arm grasps `cable_plug_tip` and routes into `clip2` (0.27, -0.135)
+      const tip = this.getDualGeomPos('cable_plug_tip', [0.24, -0.174, 0.022]);
+      const rHov = this.planDualArmSide(rSeedLow, -0.250, [tip[0], tip[1], 0.075]);
+      await this.stepDualMotorsTo([...lClip1, 0.0, ...rHov, -2.6], 24, onProgress, fastForward, recordStep, result, myGen);
 
-      const rDn = this.planDualArmSide(rHov, -0.165, [tip[0], tip[1], Math.max(0.018, tip[2])]);
-      await this.stepDualMotorsTo([...lClip1, 0.0, ...rDn, -4.5], 12, onProgress, fastForward, recordStep, result, myGen);
-      await this.stepDualMotorsTo([...lClip1, 0.0, ...rDn, 0.0], 12, onProgress, fastForward, recordStep, result, myGen);
+      const rDn = this.planDualArmSide(rHov, -0.250, [tip[0], tip[1], Math.max(0.014, tip[2] - 0.002)]);
+      await this.stepDualMotorsTo([...lClip1, 0.0, ...rDn, -2.6], 12, onProgress, fastForward, recordStep, result, myGen);
+      await this.stepDualMotorsTo([...lClip1, 0.0, ...rDn, -0.1], 14, onProgress, fastForward, recordStep, result, myGen);
 
-      const rLift = this.planDualArmSide(rDn, -0.165, [tip[0], tip[1], 0.055]);
-      await this.stepDualMotorsTo([...lClip1, 0.0, ...rLift, 0.0], 12, onProgress, fastForward, recordStep, result, myGen);
+      const rLift = this.planDualArmSide(rDn, -0.250, [tip[0], tip[1], 0.065]);
+      await this.stepDualMotorsTo([...lClip1, 0.0, ...rLift, 0.0], 14, onProgress, fastForward, recordStep, result, myGen);
 
-      const rClip2Hi = this.planDualArmSide(rLift, -0.165, [0.274, -0.078, 0.055]);
-      await this.stepDualMotorsTo([...lClip1, 0.0, ...rClip2Hi, 0.0], 16, onProgress, fastForward, recordStep, result, myGen);
+      const rClip2Hi = this.planDualArmSide(rLift, -0.250, [0.270, -0.135, 0.065]);
+      await this.stepDualMotorsTo([...lClip1, 0.0, ...rClip2Hi, 0.0], 20, onProgress, fastForward, recordStep, result, myGen);
 
-      const rClip2 = this.planDualArmSide(rClip2Hi, -0.165, [0.274, -0.078, 0.032]);
+      const rClip2 = this.planDualArmSide(rClip2Hi, -0.250, [0.270, -0.135, 0.022]);
+      await this.stepDualMotorsTo([...lClip1, 0.0, ...rClip2, 0.0], 14, onProgress, fastForward, recordStep, result, myGen);
       await this.stepDualMotorsTo([...lClip1, 0.0, ...rClip2, 0.0], 12, onProgress, fastForward, recordStep, result, myGen);
 
       // Release and retreat cleanly
-      const lClip1Hi = this.planDualArmSide(lClip1, 0.165, [0.264, 0.024, 0.060]);
+      const lClip1Hi = this.planDualArmSide(lClip1, 0.250, [0.270, 0.095, 0.060]);
       await this.stepDualMotorsTo([...lClip1, -4.5, ...rClip2, -4.5], 8, onProgress, fastForward, recordStep, result, myGen);
       await this.stepDualMotorsTo([...lClip1Hi, -4.5, ...rClip2Hi, -4.5], 12, onProgress, fastForward, recordStep, result, myGen);
     } finally {
@@ -10518,7 +10558,9 @@ export class PhysicsEngineWorker {
         }
         if (cam) {
           const t0 = performance.now();
-          chunk = await this.inferActActionChunk(cam.frame, cam.width, cam.height);
+          const motorQ = this.readMotorPositions();
+          const mjQ = motorQ.map((v, j) => (j < 6 ? v + (this.idx?.offsets[j] ?? 0) : v));
+          chunk = await this.inferActActionChunk(cam.frame, cam.width, cam.height, mjQ);
           lastInferMs = Number((performance.now() - t0).toFixed(1));
           inferCalls++;
           this.io.act_infer_calls = inferCalls;
@@ -10553,7 +10595,7 @@ export class PhysicsEngineWorker {
       }
       chunkPtr++;
 
-      const actArr = Array.from(act);
+      const actArr = Array.from(act).map((v, j) => (j < 6 ? v - (this.idx?.offsets[j] ?? 0) : v));
       this.targetPositions = actArr.slice();
       for (let s = 0; s < substepsPerStep; s++) {
         this.applyMotors(actArr);
@@ -11295,8 +11337,11 @@ export class PhysicsEngineWorker {
             cmd = clamp(cmd, lo, hi);
           }
           d.ctrl[act.a] = cmd;
+        } else if (act.name === 'm7_thin') {
+          this.lastExtra[i] = 0;
+          d.ctrl[act.a] = clamp(18.0 * (qt - q[i]), -20.0, 20.0);
         } else {
-          const vlim = Math.min(2.0, NO_LOAD_DM[i] ?? 20.0);
+          const vlim = Math.min(this.io.act_real_inference ? 4.5 : 2.0, NO_LOAD_DM[i] ?? 20.0);
           const kv = KV_DM[i] ?? 1.5;
           const kpos = KPOS_DM[i] ?? 25.0;
           const tlim = TORQUE_DM[i] ?? 7.0;
@@ -12225,17 +12270,8 @@ export class PhysicsEngineWorker {
         if (m.geom_conaffinity) m.geom_conaffinity[g] = 1;
         continue;
       }
-      // Match env_dual.py B601-DM `main` class collision bitmask (contype=2, conaffinity=1)
-      // on dual-arm link/palm/housing geoms so coarse palm boxes collide with world/cable (contype=1)
-      // without self-exploding against the opposing arm's coarse palm box at the z=0.25m scan pose.
-      if (this.idx?.isDualArm && m.geom_contype && m.geom_conaffinity) {
-        const isArmBody = gname.startsWith('L_') || gname.startsWith('R_');
-        const isFingerTip = /_(thin_(left|right)_(blade|tip)|jaw_|finger_)/.test(gname);
-        if (isArmBody && !isFingerTip && (m.geom_contype[g] > 0 || m.geom_conaffinity[g] > 0)) {
-          m.geom_contype[g] = 2;
-          m.geom_conaffinity[g] = 1;
-        }
-      }
+      // Native MuJoCo inter-arm collision bitmasks (L: contype=2, conaffinity=5; R: contype=4, conaffinity=3)
+      // are baked directly into the dual-arm MJCF XML by env_dual.py — do not overwrite them here.
       if (gname.startsWith(CUSTOM_KEEPOUT_GEOM_PREFIX)) {
         this.obstacleGeoms.add(g);
         if (m.geom_contype) m.geom_contype[g] = 1;

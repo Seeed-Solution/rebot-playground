@@ -46,8 +46,24 @@ export class PolicyPip {
 
   paintFrame(frame: Uint8Array): void {
     if (!this.ctx) return;
-    this.lastFrame = new ImageData(new Uint8ClampedArray(frame), SIZE, SIZE);
-    this.redraw();
+    if (frame.length === SIZE * SIZE * 4) {
+      this.lastFrame = new ImageData(new Uint8ClampedArray(frame), SIZE, SIZE);
+      this.redraw();
+      return;
+    }
+    const side = Math.round(Math.sqrt(frame.length / 4));
+    if (side >= 1 && side * side * 4 === frame.length && typeof document !== 'undefined') {
+      const tmp = document.createElement('canvas');
+      tmp.width = side;
+      tmp.height = side;
+      const tctx = tmp.getContext('2d');
+      if (tctx) {
+        tctx.putImageData(new ImageData(new Uint8ClampedArray(frame), side, side), 0, 0);
+        this.ctx.drawImage(tmp, 0, 0, SIZE, SIZE);
+        this.lastFrame = this.ctx.getImageData(0, 0, SIZE, SIZE);
+        this.redraw();
+      }
+    }
   }
 
   setDebug(debug: SimSnapshot['policyDebug']): void {

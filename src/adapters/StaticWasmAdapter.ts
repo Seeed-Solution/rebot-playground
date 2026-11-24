@@ -101,7 +101,8 @@ export class StaticWasmAdapter implements SimAdapter {
                   frame ? [frame.buffer] : []
                 );
               })
-              .catch(() => {
+              .catch((err) => {
+                console.error('[StaticWasmAdapter] cameraFrameProvider error:', err);
                 this.worker?.postMessage({ type: 'cameraFrame', requestId, frame: null });
               });
           } else {

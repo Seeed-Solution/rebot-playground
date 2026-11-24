@@ -103,7 +103,7 @@ const DUAL_ARM_READY_POSE = [
   -0.434031, -1.868495, -2.272927, 1.972468, -0.000801, -0.435204, -2.6,
   0.389782, -1.893919, -2.308503, 1.981748, 0.000265, 0.387505, -2.6,
 ];
-const DUAL_ARM_BASE_Y_M = 0.165;
+const DUAL_ARM_BASE_Y_M = 0.250;
 
 interface RawGeom {
   meta: GeomMeta;
@@ -162,6 +162,7 @@ export class Viewport3D {
   private readonly sunLight: THREE.DirectionalLight;
   private readonly pcamAmbient = new THREE.AmbientLight(0xffffff, 0);
   private readonly pcamSun = new THREE.DirectionalLight(0xffffff, 0);
+  private readonly pcamHeadlight = new THREE.DirectionalLight(0xffffff, 0);
 
   private readonly pmrem: THREE.PMREMGenerator;
   private readonly envRT: THREE.WebGLRenderTarget;
@@ -178,7 +179,7 @@ export class Viewport3D {
 
   private meshes = new Map<number, THREE.Mesh>();
   private raw: RawGeom[] = [];
-  private indicators: Array<{ name: string; mat: THREE.MeshStandardMaterial }> = [];
+  private indicators: Array<{ name: string; mat: THREE.MeshStandardMaterial | THREE.MeshLambertMaterial | THREE.MeshPhongMaterial }> = [];
 
   private baseUrl = '';
   private ctx: ViewportContext = { robot: 'b601dm', sceneId: '', toolId: 'default' };
@@ -323,7 +324,7 @@ export class Viewport3D {
     // Neutral lights used only during policy_cam capture (intensity 0 otherwise -> no shader recompiles)
     this.pcamSun.position.set(0.23, 2.0, 0.14);
     this.pcamSun.target.position.set(0.23, 0, 0.14);
-    this.scene.add(this.pcamAmbient, this.pcamSun, this.pcamSun.target);
+    this.scene.add(this.pcamAmbient, this.pcamSun, this.pcamSun.target, this.pcamHeadlight, this.pcamHeadlight.target);
 
     this.grid = new THREE.GridHelper(2, 40, 0x334155, 0x1e293b);
     (this.grid.material as THREE.Material).transparent = true;
@@ -754,22 +755,44 @@ export class Viewport3D {
       const rgba = meta.rgba ?? [0.6, 0.6, 0.6, 1];
       const color = new THREE.Color();
       color.setRGB(rgba[0], rgba[1], rgba[2], THREE.SRGBColorSpace);
-      // policy_cam material: identical to the pre-overhaul renderer (keeps the 64x64 frame stable)
-      const material = new THREE.MeshStandardMaterial({
-        color,
-        transparent: rgba[3] < 1.0,
-        opacity: rgba[3],
-        roughness: 0.45,
-        metalness: 0.25,
-      });
-      if (meta.type === 0) {
+      const useMujocoPhong = this.isDualArm || this.ctx.sceneId.includes('assembly');
+      // policy_cam material: for MuJoCo-trained wrist ACT policies (L8/L9), match MuJoCo's classic
+      // OpenGL Blinn-Phong pipeline (linear sRGB albedo, NoColorSpace RT, headlight + overhead sun).
+      const pcamColor = useMujocoPhong
+        ? new THREE.Color(
+            this.isDualArm && meta.type === 0 && meta.name === 'table' ? 0.85 : rgba[0],
+            this.isDualArm && meta.type === 0 && meta.name === 'table' ? 0.87 : rgba[1],
+            this.isDualArm && meta.type === 0 && meta.name === 'table' ? 0.90 : rgba[2]
+          )
+        : color;
+      const material = useMujocoPhong
+        ? new THREE.MeshPhongMaterial({
+            color: pcamColor,
+            specular: this.isDualArm ? new THREE.Color(0.03, 0.03, 0.03) : new THREE.Color(0.0, 0.0, 0.0),
+            shininess: this.isDualArm ? 30 : 0,
+            transparent: rgba[3] < 1.0,
+            opacity: rgba[3],
+          })
+        : new THREE.MeshStandardMaterial({
+            color: pcamColor,
+            transparent: rgba[3] < 1.0,
+            opacity: rgba[3],
+            roughness: 0.45,
+            metalness: 0.25,
+          });
+      if (meta.type === 0 && material instanceof THREE.MeshStandardMaterial) {
         material.metalness = 0;
         material.roughness = 0.9;
-        if (this.isDualArm && meta.name === 'table') {
-          material.color.setRGB(0.85, 0.87, 0.90, THREE.SRGBColorSpace);
-        }
       }
-      let displayMat: THREE.Material = material;
+      let displayMat: THREE.Material = useMujocoPhong
+        ? new THREE.MeshStandardMaterial({
+            color,
+            transparent: rgba[3] < 1.0,
+            opacity: rgba[3],
+            roughness: meta.type === 0 ? 0.9 : 0.45,
+            metalness: meta.type === 0 ? 0 : 0.25,
+          })
+        : material;
       if (meta.type === 7) {
         const lum = 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
         displayMat = new THREE.MeshStandardMaterial({
@@ -797,6 +820,9 @@ export class Viewport3D {
       });
       if (meta.type === 2 && /led|indicator/.test(meta.name)) {
         this.indicators.push({ name: meta.name, mat: material });
+        if (displayMat !== material && (displayMat instanceof THREE.MeshStandardMaterial || displayMat instanceof THREE.MeshLambertMaterial)) {
+          this.indicators.push({ name: meta.name, mat: displayMat });
+        }
       }
     }
     this.grid.visible = false;
@@ -915,6 +941,8 @@ export class Viewport3D {
           mat.color.setHex(hex);
           mat.emissive.setHex(hex);
           mat.emissiveIntensity = lit ? 1.6 : 0.4;
+        } else if (mat instanceof THREE.MeshPhongMaterial || mat instanceof THREE.MeshLambertMaterial) {
+          mat.color.setRGB(lit ? 0.15 : 0.85, lit ? 0.90 : 0.20, lit ? 0.35 : 0.20);
         }
       }
     }
@@ -1281,7 +1309,7 @@ export class Viewport3D {
         format: THREE.RGBAFormat,
         type: THREE.UnsignedByteType,
       });
-      this.wristRenderTarget.texture.colorSpace = THREE.SRGBColorSpace;
+      this.wristRenderTarget.texture.colorSpace = THREE.NoColorSpace;
       this.wristPixels = new Uint8Array(size * size * 4);
     }
     return { target: this.wristRenderTarget, pixels: this.wristPixels! };
@@ -1357,8 +1385,11 @@ export class Viewport3D {
         g.mesh.material = g.pcamMat;
       }
       this.mainLights.forEach(({ light }) => (light.intensity = 0));
-      this.pcamAmbient.intensity = 1.2;
-      this.pcamSun.intensity = 1.4;
+      const useMujocoPhong = this.isDualArm || this.ctx.sceneId.includes('assembly');
+      const phongGain = 0.78;
+      this.pcamAmbient.intensity = useMujocoPhong ? 0.32 * Math.PI * phongGain : 1.2;
+      this.pcamSun.intensity = useMujocoPhong ? 0.70 * Math.PI * phongGain : 1.4;
+      this.pcamHeadlight.intensity = useMujocoPhong ? 0.65 * Math.PI * phongGain : 0;
       r.setClearColor(0x000000, 1);
       fn();
     } finally {
@@ -1377,6 +1408,7 @@ export class Viewport3D {
       this.mainLights.forEach(({ light, intensity }) => (light.intensity = intensity));
       this.pcamAmbient.intensity = 0;
       this.pcamSun.intensity = 0;
+      this.pcamHeadlight.intensity = 0;
     }
   }
 
@@ -1386,14 +1418,24 @@ export class Viewport3D {
    */
   public captureWristCamFrame(size = 224): Uint8Array {
     const { target, pixels } = this.ensureWristRenderTarget(size);
-    const endLinkObj =
-      this.robotVisual?.getLink('end_link') ??
-      this.raw.find((g) => g.meta.name.includes('end_link'))?.mesh ??
-      null;
-    this.positionWristCameraFromObject(endLinkObj);
+    const direct = this.raw.find((g) => g.meta.name.includes('end_link'));
+    const palm = this.raw.find((g) => g.meta.bodyName === 'end_link' && g.meta.name.includes('palm'));
+    const housing = this.raw.find((g) => g.meta.bodyName === 'end_link' && g.meta.name.includes('motor_housing'));
+    const mount = direct
+      ? { obj: direct.mesh, offsetX: 0 }
+      : palm
+        ? { obj: palm.mesh, offsetX: 0.08995 }
+        : housing
+          ? { obj: housing.mesh, offsetX: 0.13 }
+          : { obj: this.robotVisual?.getLink('end_link') ?? null, offsetX: 0 };
+    this.positionWristCameraFromObject(mount.obj, mount.offsetX);
 
     this.withRawPcamState(() => {
       const r = this.renderer;
+      const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(this.wristCamera.quaternion);
+      this.pcamHeadlight.position.copy(this.wristCamera.position);
+      this.pcamHeadlight.target.position.copy(this.wristCamera.position).add(fwd);
+      this.pcamHeadlight.target.updateMatrixWorld(true);
       r.setRenderTarget(target);
       r.clear();
       r.render(this.scene, this.wristCamera);
@@ -1482,6 +1524,10 @@ export class Viewport3D {
         const renderSide = (camWorld: THREE.Matrix4, outBuf: Uint8Array) => {
           camWorld.decompose(this.wristCamera.position, this.wristCamera.quaternion, this.wristCamera.scale);
           this.wristCamera.updateMatrixWorld(true);
+          const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(this.wristCamera.quaternion);
+          this.pcamHeadlight.position.copy(this.wristCamera.position);
+          this.pcamHeadlight.target.position.copy(this.wristCamera.position).add(fwd);
+          this.pcamHeadlight.target.updateMatrixWorld(true);
           r.clear();
           r.render(this.scene, this.wristCamera);
           r.readRenderTargetPixels(target, 0, 0, size, size, pixels);

@@ -863,6 +863,8 @@ export class B601RobotVisual {
   private buildThinCompliant(): THREE.Object3D[] {
     const b = this.bag;
     const mountMat = b.mat(std(0x232933, 0.35, 0.45));
+    const steel = b.mat(std(0xd0d5db, 0.9, 0.22));
+    const socket = b.mat(std(0x0b0d10, 0.4, 0.6));
     const bladeMat = b.mat(
       new THREE.MeshPhysicalMaterial({
         color: 0x1ea870,
@@ -878,8 +880,15 @@ export class B601RobotVisual {
       ['right_finger', 'tool_thin_compliant_right', -1],
     ] as const) {
       const g = new THREE.Group();
-      // Bolt thin compliant blade solidly onto the B601 rail carriage (x=-0.058 .. -0.020) with zero air gap
-      g.add(mesh(b.geo(rbox(0.040, 0.010, 0.014, 0.0015)), mountMat, -0.040, side * 0.004, 0));
+      // PA12 carriage flange bolted flush onto the B601 rail carriage (x=-0.064..-0.040, y=±0.005..±0.031)
+      g.add(mesh(b.geo(rbox(0.024, 0.026, 0.028, 0.0018)), mountMat, -0.052, side * 0.018, 0));
+      // 2x M3 socket caps seated on the carriage flange (x=-0.058, y=±0.0183, z=±0.009)
+      for (const z of [0.009, -0.009]) {
+        g.add(capScrew(b, steel, socket, new THREE.Vector3(-0.058, side * 0.0183, z), new THREE.Vector3(1, 0, 0), 0.0024, 0.0024));
+      }
+      // Step-in transition bridge from carriage flange (y=±0.018) to inner blade root (y=±0.004, x=-0.044..-0.020)
+      g.add(mesh(b.geo(rbox(0.024, 0.018, 0.016, 0.0015)), mountMat, -0.032, side * 0.010, 0));
+      // 3 mm thin compliant TPU blade extending forward from mount (x=-0.022..+0.034)
       g.add(mesh(b.geo(rbox(0.056, 0.0032, 0.013, 0.0008)), bladeMat, 0.006, side * 0.0022, 0));
       out.push(this.attach(link, g, name));
     }

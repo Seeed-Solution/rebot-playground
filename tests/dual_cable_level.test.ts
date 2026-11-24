@@ -289,23 +289,27 @@ describe('Level 9 & Sandbox template_dual_cable (Dual-Arm 14-DOF ACT-lite)', () 
     wAny.currentConfig = passCfg;
     const stageResult: any = { stagesCompleted: {} };
     await wAny.stepDualMotorsTo(worker.getSnapshot().positions.slice(), 8, undefined, true);
-    const collar = wAny.getDualGeomPos('cable_collar_mid', [0.24, 0.0185, 0.022]);
+    const collar = wAny.getDualGeomPos('cable_collar_mid', [0.24, 0.062, 0.022]);
     const lInit = worker.getSnapshot().positions.slice(0, 6);
     const rInit = worker.getSnapshot().positions.slice(7, 13);
     const lSeedLow = [-0.5478, -1.6521, -1.2073, 1.1261, 0.0001, -2.1184];
     const rSeedLow = [0.245, -1.51, -1.1456, 1.2064, 0.0001, -1.3256];
-    const lHov = wAny.planDualArmSide(lSeedLow, 0.165, [collar[0], collar[1], 0.06]);
+    const lHov = wAny.planDualArmSide(lSeedLow, 0.250, [collar[0], collar[1], 0.06]);
     await wAny.stepDualMotorsTo([...lHov, -4.5, ...rInit, -4.5], 24, undefined, true);
-    const lDn = wAny.planDualArmSide(lHov, 0.165, [collar[0], collar[1], 0.018]);
+    const lDn = wAny.planDualArmSide(lHov, 0.250, [collar[0], collar[1], 0.018]);
     await wAny.stepDualMotorsTo([...lDn, -4.5, ...rInit, -4.5], 12, undefined, true);
     await wAny.stepDualMotorsTo([...lDn, 0.0, ...rInit, -4.5], 12, undefined, true);
-    const lClip1 = wAny.planDualArmSide(lDn, 0.165, [0.268, 0.014, 0.024]);
-    await wAny.stepDualMotorsTo([...lClip1, 0.0, ...rInit, -4.5], 20, undefined, true);
+    const lLift = wAny.planDualArmSide(lDn, 0.250, [collar[0], collar[1], 0.060]);
+    await wAny.stepDualMotorsTo([...lLift, 0.0, ...rInit, -4.5], 10, undefined, true);
+    const lClip1Abv = wAny.planDualArmSide(lLift, 0.250, [0.270, 0.095, 0.060]);
+    await wAny.stepDualMotorsTo([...lClip1Abv, 0.0, ...rInit, -4.5], 12, undefined, true);
+    const lClip1 = wAny.planDualArmSide(lClip1Abv, 0.250, [0.270, 0.095, 0.020]);
+    await wAny.stepDualMotorsTo([...lClip1, 0.0, ...rInit, -4.5], 14, undefined, true);
 
-    const tip = wAny.getDualGeomPos('cable_plug_tip', [0.245, -0.092, 0.045]);
-    const rHov = wAny.planDualArmSide(rSeedLow, -0.165, [tip[0], tip[1], 0.075]);
+    const tip = wAny.getDualGeomPos('cable_plug_tip', [0.24, -0.174, 0.022]);
+    const rHov = wAny.planDualArmSide(rSeedLow, -0.250, [tip[0], tip[1], 0.075]);
     await wAny.stepDualMotorsTo([...lClip1, 0.0, ...rHov, -2.6], 24, undefined, true);
-    const rDn = wAny.planDualArmSide(rHov, -0.165, [tip[0], tip[1], Math.max(0.018, tip[2])]);
+    const rDn = wAny.planDualArmSide(rHov, -0.250, [tip[0], tip[1], Math.max(0.018, tip[2])]);
     await wAny.stepDualMotorsTo([...lClip1, 0.0, ...rDn, -2.6], 12, undefined, true);
 
     const openSnap = worker.getSnapshot();
@@ -361,7 +365,7 @@ describe('Level 9 & Sandbox template_dual_cable (Dual-Arm 14-DOF ACT-lite)', () 
     wAny.currentConfig = { ...passCfg, collisionGuard: true };
     const colResult: any = { stagesCompleted: {}, collisionOccurred: false, collisionCount: 0 };
     // Drive left arm directly into servo_left obstacle (contype=1) to verify collisionGuard fires COLLISION
-    const lCollide = wAny.planDualArmSide(lSeedLow, 0.165, [0.24, 0.105, 0.015]);
+    const lCollide = wAny.planDualArmSide(lSeedLow, 0.250, [0.24, 0.215, 0.015]);
     const rCollide = rInit.slice();
     await expect(
       wAny.stepDualMotorsTo([...lCollide, 0.0, ...rCollide, 0.0], 24, undefined, true, undefined, colResult)

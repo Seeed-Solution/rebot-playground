@@ -245,6 +245,7 @@ class App {
   private batchTotalRuns = BATCH_RUNS;
   private batchNgSampledCount = 0;
   private running = false;
+  private runSeedOffset = 0;
   private loading = true;
   private loadError: string | null = null;
   private loadToken = 0;
@@ -4033,7 +4034,7 @@ class App {
     const toolBlocked = this.hasInvalidToolSelection();
     this.dockBar.setAttribute('aria-label', t('dockAria'));
     this.dockBar.replaceChildren(
-      btn('run-cycle-btn', this.running ? '◌' : '▶', runLabel, nextOffered ? 'btn-run' : 'btn-primary btn-run', () => this.track(this.runCycle().then(() => {})), busy || !!this.loadError || liveBlocked || toolBlocked),
+      btn('run-cycle-btn', this.running ? '◌' : '▶', runLabel, nextOffered ? 'btn-run' : 'btn-primary btn-run', () => this.track(this.runCycle(42 + this.runSeedOffset++).then(() => {})), busy || !!this.loadError || liveBlocked || toolBlocked),
       btn('stop-btn', '■', t('stop'), 'btn-danger-ghost btn-icon-sm', () => void this.stop(), !this.running),
       btn('reset-btn', '↺', t('reset'), 'btn-icon-sm', () => void this.reset(), this.loading),
       btn('apply-recommended-btn', '⚡', t('applyRecommended'), 'btn-apply', () => this.applyRecommended(), busy),
