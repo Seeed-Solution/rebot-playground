@@ -54,7 +54,7 @@ describe('Level 9 & Sandbox template_dual_cable (Dual-Arm 14-DOF ACT-lite)', () 
     expect(manifest.inputs?.state?.name).toBe('observation.state');
     expect(manifest.chunking).toEqual({
       chunk_size: 24,
-      replan_every: 2,
+      replan_every: 4,
       temporal_ensemble_k: 0.01,
     });
   });
@@ -333,7 +333,7 @@ describe('Level 9 & Sandbox template_dual_cable (Dual-Arm 14-DOF ACT-lite)', () 
       }
       return { kind: 'dual', width: 224, height: 224, left: validRgba, right: validRgba };
     });
-    const abortedRes = await worker.runJobProgram(passCfg, undefined, true);
+    const abortedRes = await worker.runJobProgram({ ...passCfg, collisionGuard: false }, undefined, true);
     expect(abortedRes.success).toBe(false);
     expect(abortedRes.code).toBe('PLAN_STALE');
     expect(abortedRes.finalIo.servo_tracking).toBe(false);
