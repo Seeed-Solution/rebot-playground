@@ -3087,15 +3087,15 @@ export class SceneVisuals {
     const sock = byName.get('socket_housing');
     add('socket_housing', (m) => {
       const hy = m.size[1] || 0.017;
-      const front = -hy - 0.009; // MJCF funnel rim front (socket_mate)
+      const front = -hy - 0.015; // Extended +6 mm so plug pins & nose visibly seat deep inside the receptacle at mateDist <= 6 mm
       const g = new THREE.Group();
-      const boreR = 0.0074;
-      const mouthR = 0.0116;
-      const leadIn = (mouthR - boreR) / Math.tan(THREE.MathUtils.degToRad(25));
+      const boreR = 0.0068;
+      const mouthR = 0.0092;
+      const leadIn = (mouthR - boreR) / Math.tan(THREE.MathUtils.degToRad(24));
       const boreBottom = -hy + 0.0095;
       g.add(mesh(latheY([
-        [0.0001, hy], [0.0088, hy], [0.0094, hy - 0.0004], [0.0094, front + leadIn - 0.0005],
-        [0.0099, front + leadIn - 0.0015], [0.0126, front + 0.0015], [0.0128, front + 0.0005], [0.0123, front],
+        [0.0001, hy], [0.0086, hy], [0.0090, hy - 0.0004], [0.0090, front + leadIn - 0.0005],
+        [0.0094, front + leadIn - 0.0015], [0.0101, front + 0.0015], [0.0102, front + 0.0005], [0.0098, front],
         [mouthR, front], [boreR, front + leadIn], [boreR, boreBottom], [0.0001, boreBottom],
       ]), cobalt));
       // contact insert with 4 pin bores and gold entry lips
@@ -3124,7 +3124,7 @@ export class SceneVisuals {
         g.add(s);
       }
       // red key-index dot + hex rear flange + ribbed rear boot
-      const dot = mesh(b.geo(new THREE.SphereGeometry(0.0008, 14, 8)), b.mat(std(0xff3b30, 0, 0.4)), 0, front + 0.0042, 0.0113, false);
+      const dot = mesh(b.geo(new THREE.SphereGeometry(0.00075, 14, 8)), b.mat(std(0xff3b30, 0, 0.4)), 0, front + 0.0042, 0.0094, false);
       g.add(dot);
       g.add(mesh(b.geo(new THREE.CylinderGeometry(0.0106, 0.0106, 0.003, 6)), cobaltDeep, 0, hy - 0.0025, 0));
       g.add(mesh(bootY(hy, hy + 0.014, 0.0078, 0.0042, 6), rubber, 0, 0, 0));
@@ -3143,13 +3143,13 @@ export class SceneVisuals {
       knurl(g, 0.0106, 0.005, -hy + 0.0225, 40, silver);
       g.add(mesh(cylY(0.0101, 0.0058, 64), orange, 0, hy - 0.0050, 0));
       g.add(mesh(cylY(0.0102, 0.0012, 64), yellow, 0, hy - 0.0015, 0));
-      // insulator nose with the alignment key rib at +Z
+      // insulator nose with the alignment key rib at +Z (extended +3.5 mm for deep visual engagement)
       const noseY0 = hy - 0.0015 + 0.0006;
-      const noseY1 = hy + 0.0065;
-      g.add(mesh(latheY([[0.0001, noseY0], [0.0062, noseY0], [0.0062, noseY1 - 0.0005], [0.0058, noseY1], [0.0001, noseY1]], 64), insulator));
-      g.add(mesh(b.geo(rbox(0.0018, noseY1 - noseY0 - 0.0006, 0.0012, 0.0004, 2)), silver, 0, (noseY0 + noseY1) / 2, 0.0066));
+      const noseY1 = hy + 0.010;
+      g.add(mesh(latheY([[0.0001, noseY0], [0.0060, noseY0], [0.0060, noseY1 - 0.0005], [0.0056, noseY1], [0.0001, noseY1]], 64), insulator));
+      g.add(mesh(b.geo(rbox(0.0018, noseY1 - noseY0 - 0.0006, 0.0012, 0.0004, 2)), silver, 0, (noseY0 + noseY1) / 2, 0.0063));
       // 4 gold-plated contact pins
-      const pinLen = 0.008;
+      const pinLen = 0.0095;
       const pin = b.geo(new THREE.CapsuleGeometry(0.0007, pinLen - 0.0014, 6, 18));
       const coll = cylY(0.0011, 0.0008, 20);
       for (let k = 0; k < 4; k++) {
@@ -3181,7 +3181,7 @@ export class SceneVisuals {
       const radius = Math.max(0.0025, segs[0]?.size[0] ?? 0.0034) * 1.03;
       const braid = this.harnessBraidTexture(accent, accent2);
       const mat = phys({ map: braid, bumpMap: braid, bumpScale: 0.8, roughness: 0.55, metalness: 0.35, sheen: 0.3, sheenColor: new THREE.Color(0xffffff) });
-      const c = this.createCableTube(`${side}_harness_tube`, chain.map((m) => m.id), pts, end ? end.id : -1, end ? end.size[1] || 0.017 : 0, radius, mat, Math.max(8, Math.round(len / 0.009)), 180, 16);
+      const c = this.createCableTube(`${side}_harness_tube`, chain.map((m) => m.id), pts, end ? end.id : -1, end ? (end.size[1] || 0.017) + 0.013 : 0, radius, mat, Math.max(8, Math.round(len / 0.009)), 180, 16);
       // crimp ferrules + coloured heat-shrink ID sleeve riding the tube
       const ferrule = (): THREE.Group => {
         const f = new THREE.Group();
@@ -3395,8 +3395,8 @@ export class SceneVisuals {
   private fillCableTube(c: CableTube): void {
     const S = c.samples.length - 1;
     const R = c.radial;
-    // Prevent Catmull-Rom spline overshoot from dipping the braided jacket below the ESD bench / catch mat.
-    const minCenterZ = 0.0042 + c.radius;
+    // Prevent Catmull-Rom spline overshoot from dipping the braided jacket or ferrules below the catch mat (z=0.0026 m).
+    const minCenterZ = 0.0048 + c.radius;
     for (let i = 0; i <= S; i++) {
       c.curve.getPoint(i / S, c.samples[i]);
       if (c.samples[i].z < minCenterZ) c.samples[i].z = minCenterZ;
