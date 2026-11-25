@@ -356,10 +356,17 @@ export function openPythonScriptModal(opts: PythonScriptModalOptions): void {
   existing?.remove();
 
   const lastFocus = document.activeElement as HTMLElement | null;
-  const scriptText = generateSandboxPythonScript(
-    opts.templateId,
-    buildEffectiveConfig(opts)
-  );
+  const isActTemplate =
+    opts.templateId === 'template_module_assembly' || opts.templateId === 'template_dual_cable';
+  const scriptText = isActTemplate
+    ? [
+        `# ${opts.templateId === 'template_dual_cable' ? 'Dual-Arm B601-DM (14-DOF)' : 'reBot B601-DM (7-DOF)'} ACT-lite ONNX Policy`,
+        '# ACT 端到端策略不走传统点位 Python 脚本（rebot.Arm），而是由 rebot-policy 加载训练好的 model.onnx 闭环推理。',
+        '# 请点击「部署到真机」导出 ONNX 部署包后，在 PC 或 reCamera 终端运行：',
+        '',
+        `rebot-policy --policy onnx:./${opts.templateId} --armd http://192.168.42.1:8765 --i-am-at-the-arm`,
+      ].join('\n')
+    : generateSandboxPythonScript(opts.templateId, buildEffectiveConfig(opts));
 
   const copyLabel = el('span', {}, [t('sandbox.btn.copyScript')]);
   const copyIconWrap = el('span', { class: 'btn-ico-wrap' }, [svgIcon('copy')]);
@@ -1544,6 +1551,8 @@ export function buildSandboxWorkbench(opts: SandboxWorkbenchOptions): HTMLElemen
     if (opts.activeTab !== 'cell') opts.onTabChange('cell');
   });
 
+  const isActTemplate = tid === 'template_module_assembly' || tid === 'template_dual_cable';
+
   const viewBtn = el('button', {
     type: 'button',
     class: 'sandbox-tool-btn',
@@ -1580,7 +1589,7 @@ export function buildSandboxWorkbench(opts: SandboxWorkbenchOptions): HTMLElemen
     opts.onResetDefaults();
   });
 
-  const toolbarBtns: HTMLElement[] = [viewBtn, copyBtn, resetBtn];
+  const toolbarBtns: HTMLElement[] = isActTemplate ? [resetBtn] : [viewBtn, copyBtn, resetBtn];
 
   if (opts.onImportAsset) {
     const importBtn = el('button', {

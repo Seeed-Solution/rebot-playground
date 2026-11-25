@@ -3472,13 +3472,16 @@ class App {
     const isHold =
       this.running &&
       (Boolean(s?.guardStatus?.collision_hold) || Boolean(s?.io?.collision_hold_active));
+    const isPolicyLoading = this.running && Boolean(s?.io?.policy_loading);
     const stage = isHold
       ? pick('防撞驻留 · 等滑台缩回', 'COLLISION_HOLD · Wait')
-      : (s?.task?.current_stage ?? (this.running ? done[done.length - 1] : null) ?? t('hudIdle'));
+      : isPolicyLoading
+        ? pick('加载 ACT 策略模型…', 'Loading ACT model…')
+        : (s?.task?.current_stage ?? (this.running ? done[done.length - 1] : null) ?? t('hudIdle'));
     const pill = (label: string, value: string, cls = '') =>
       el('div', { class: `glass-pill tele ${cls}` }, [el('span', { class: 'tele-label' }, [label]), el('span', { class: 'tele-value mono' }, [value])]);
-    const stagePill = pill(t('hudStage'), stage, isHold ? 'tele-stage tele-warn' : 'tele-stage');
-    if (isHold) {
+    const stagePill = pill(t('hudStage'), stage, isHold || isPolicyLoading ? 'tele-stage tele-warn' : 'tele-stage');
+    if (isHold || isPolicyLoading) {
       const valEl = stagePill.querySelector<HTMLElement>('.tele-value');
       if (valEl) valEl.style.color = '#fbbf24';
     }

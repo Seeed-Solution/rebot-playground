@@ -506,13 +506,37 @@ export function buildAgentPromptForSandbox(context: {
   robot?: string;
   toolId?: string;
   bridgeEndpoint?: string | null;
+  pageUrl?: string | null;
 }): string {
+  const defaultUrl = `https://sensecraft-statics.seeed.cc/solution-app/rebot-cyclops/index.html?mode=sandbox&template=${encodeURIComponent(context.templateId)}`;
+  const liveUrl =
+    context.pageUrl ||
+    (typeof window !== 'undefined' && window.location?.href ? window.location.href.split('#')[0] : defaultUrl);
   const lines: string[] = [
     '# reBot Cyclops Sandbox Agent API (`rebot-sandbox/v1`)',
     '',
     `- Active scene: \`${context.templateId}\``,
     `- Robot: \`${context.robot ?? 'b601dm'}\` | Tool: \`${context.toolId ?? 'default'}\``,
     `- Call via Page Bridge WebSocket (\`sensecraft-page/v1\`)${context.bridgeEndpoint ? ` at \`${context.bridgeEndpoint}\`` : ''} or \`window.__REBOT_SANDBOX__.<method>(params)\`.`,
+    '',
+    '## Quick Connect via SenseCraft CLI (`solution-cli`, works with any local Agent)',
+    '',
+    '1. Install once (if `solution-cli` is not in PATH):',
+    '   ```bash',
+    '   npx @seeed-studio/solution-cli install',
+    '   ```',
+    '2. Check for an active browser session; if `sessions` is empty, open & auto-pair the sandbox (no manual token needed):',
+    '   ```bash',
+    '   solution-cli page list --json',
+    `   solution-cli page open "${liveUrl}" --wait`,
+    '   ```',
+    '3. Inspect and call sandbox RPCs directly from the shell:',
+    '   ```bash',
+    '   solution-cli page describe --json',
+    '   solution-cli page call getState --json',
+    '   solution-cli page call detect --json',
+    '   solution-cli page call runTest --params \'{"seed":42}\' --json',
+    '   ```',
     '',
     '## Available Methods',
     '',
@@ -524,9 +548,10 @@ export function buildAgentPromptForSandbox(context: {
   lines.push(
     '',
     '## Recommended Workflow',
-    '1. Call `getState()` and `detect()` (or `captureCamera({ camera: "wrist", size: 224 })`) to inspect current poses.',
-    '2. Drive the arm with `moveTo`, `moveJoints`, `gripper`, `setIo`, or batch `executeSteps`.',
-    '3. Verify with `runTest({ seed: 42 })` / `runBatch({ count: 10 })`, then export with `exportArtifact()`.'
+    '1. Inspect scene & objects: `getState()`, `detect()`, or `captureCamera({ camera: "wrist", size: 224 })`.',
+    '2. Import custom 3D assets or device scenes (optional): `importCustomAsset({ ... })` or `listArmdSandboxPacks()` -> `loadArmdSandboxScene(...)`.',
+    '3. Control the arm: `moveTo`, `moveJoints`, `gripper`, `setIo`, or batch `executeSteps`.',
+    '4. Verify & export: `runTest({ seed: 42 })` / `runBatch({ count: 10 })`, then `exportArtifact()`.'
   );
   return lines.join('\n');
 }

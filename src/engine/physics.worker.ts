@@ -3019,6 +3019,26 @@ export class PhysicsEngineWorker {
     this.extractGeomMetas();
 
     this.resetScene(seed);
+
+    // Pre-warm ACT ONNX runtime & model in the background (browser worker only)
+    // so clicking "Run" does not stall 3-8 s loading ORT WASM + model.onnx.
+    if (
+      typeof self !== 'undefined' &&
+      typeof (globalThis as any).process === 'undefined' &&
+      bundle.model_onnx_rel &&
+      (bundle.bundle_id === 'template_module_assembly' ||
+        bundle.bundle_id === 'level8_assembly' ||
+        bundle.bundle_id === 'template_dual_cable' ||
+        bundle.bundle_id === 'level9_dual_cable')
+    ) {
+      const fallbackDir =
+        bundle.bundle_id === 'template_dual_cable' || bundle.bundle_id === 'level9_dual_cable'
+          ? 'template_dual_cable'
+          : 'template_module_assembly';
+      void this.ensureOrt()
+        .then((ort) => this.ensureActPolicySession(ort, fallbackDir))
+        .catch(() => {});
+    }
   }
 
   public async hotSwapTool(toolId: string, preserveRunGen?: number): Promise<void> {
@@ -9620,9 +9640,11 @@ export class PhysicsEngineWorker {
 
     this.policySessionPromise = myPromise;
     this.policySessionPromiseKey = expectedKey;
+    this.io.policy_loading = true;
     try {
       return await myPromise;
     } finally {
+      this.io.policy_loading = false;
       if (this.policySessionPromise === myPromise) {
         this.policySessionPromise = null;
         this.policySessionPromiseKey = null;
@@ -10565,7 +10587,10 @@ export class PhysicsEngineWorker {
     };
 
     try {
+      const paceRealtime = typeof (globalThis as any).process === 'undefined';
+      const targetStepMs = Math.max(16, Math.round(substepsPerStep * (this.model?.opt?.timestep ?? 0.002) * 1000));
       for (let step = 0; step < maxSteps; step++) {
+        const stepStartMs = paceRealtime ? performance.now() : 0;
         if (isAborted()) {
           result.code = 'PLAN_STALE';
           return finalizeWithServoCleared();
@@ -10644,8 +10669,14 @@ export class PhysicsEngineWorker {
 
         const stages = this.evaluateDualCableStages(result, isSandbox);
 
-        if (step % 2 === 0) {
+        if (paceRealtime || step % 2 === 0) {
           onProgress?.(this.getSnapshot());
+        }
+        if (paceRealtime) {
+          const remainingMs = targetStepMs - (performance.now() - stepStartMs);
+          if (remainingMs > 2) {
+            await new Promise((r) => setTimeout(r, Math.min(remainingMs, targetStepMs)));
+          }
         }
         if (stages.clip1_seated && stages.tip_grasped && stages.clip2_routed) {
           routedHoldSteps++;
@@ -10714,7 +10745,10 @@ export class PhysicsEngineWorker {
     let latchedHoldSteps = 0;
     const mjObj = this.mujoco?.mjtObj;
 
+    const paceRealtime = typeof (globalThis as any).process === 'undefined';
+    const targetStepMs = Math.max(16, Math.round(substepsPerStep * (this.model?.opt?.timestep ?? 0.002) * 1000));
     for (let step = 0; step < maxSteps; step++) {
+      const stepStartMs = paceRealtime ? performance.now() : 0;
       if (this.activeRunAborted) {
         result.code = 'PLAN_STALE';
         this.io.servo_tracking = false;
@@ -10828,8 +10862,14 @@ export class PhysicsEngineWorker {
         }
       }
 
-      if (step % 2 === 0) {
+      if (paceRealtime || step % 2 === 0) {
         onProgress?.(this.getSnapshot());
+      }
+      if (paceRealtime) {
+        const remainingMs = targetStepMs - (performance.now() - stepStartMs);
+        if (remainingMs > 2) {
+          await new Promise((r) => setTimeout(r, Math.min(remainingMs, targetStepMs)));
+        }
       }
       if (result.stagesCompleted.latch_closed) {
         latchedHoldSteps++;
