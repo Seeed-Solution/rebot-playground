@@ -212,6 +212,11 @@ export class SceneVisuals {
   private ioLeds: Array<{ key: string; lens: THREE.MeshStandardMaterial; halo: THREE.MeshBasicMaterial }> = [];
   /** L9 flexible cables: preallocated tubes rewritten in place from the live cable geoms each snapshot. */
   private cables: CableTube[] = [];
+  /** L9 mid-air harness coaxial chamfer guide (socket & plug anchors + smooth seating blend). */
+  private socketAnchorObj: THREE.Object3D | null = null;
+  private plugAnchorObj: THREE.Object3D | null = null;
+  private plugGeomId = -1;
+  private harnessMateBlend = 0;
   /** reCamera scan cone + detection reticle (under root, so hidden from policy_cam captures). */
   private readonly scanFx = new THREE.Group();
   private readonly scanCone = new THREE.Group();
@@ -974,6 +979,10 @@ export class SceneVisuals {
     this.screws = [];
     this.ioLeds = [];
     this.cables = [];
+    this.socketAnchorObj = null;
+    this.plugAnchorObj = null;
+    this.plugGeomId = -1;
+    this.harnessMateBlend = 0;
     this.brewOn = false;
     this.lastSimT = -1;
     this.cupTiltPivot = null;
@@ -3128,12 +3137,14 @@ export class SceneVisuals {
       g.add(dot);
       g.add(mesh(b.geo(new THREE.CylinderGeometry(0.0106, 0.0106, 0.003, 6)), cobaltDeep, 0, hy - 0.0025, 0));
       g.add(mesh(bootY(hy, hy + 0.014, 0.0078, 0.0042, 6), rubber, 0, 0, 0));
+      this.socketAnchorObj = g;
       return g;
     });
     hide('socket_barrel_vis', 'socket_cyan_band', 'socket_funnel_inner', 'socket_funnel_rim', 'socket_bore_dark');
 
     // ---- silver/gunmetal 4-pin circular aviation plug (plug_housing frame: cable enters -Y, pins point +Y)
     const plug = byName.get('plug_housing');
+    this.plugGeomId = plug ? plug.id : -1;
     add('plug_housing', (m) => {
       const hy = m.size[1] || 0.017;
       const g = new THREE.Group();
@@ -3158,6 +3169,7 @@ export class SceneVisuals {
         g.add(mesh(coll, gold, x, noseY1 + 0.0002, z, false));
       }
       g.add(mesh(bootY(-hy, -hy - 0.014, 0.0076, 0.0042, 6), rubber, 0, 0, 0));
+      this.plugAnchorObj = g;
       return g;
     });
     hide('plug_barrel_vis', 'plug_orange_collar', 'plug_gold_tip', 'plug_gold_pin_tip');
@@ -3365,11 +3377,22 @@ export class SceneVisuals {
   }
 
   /** Live control points from geomPos (+ plug back face from geomMat), then rewrites the tube in place. */
-  private updateCable(gp: ArrayLike<number>, gm: ArrayLike<number>): void {
-    for (const c of this.cables) this.updateCableTube(c, gp, gm);
+  private updateCable(
+    gp: ArrayLike<number>,
+    gm: ArrayLike<number>,
+    guidedPlugPos?: [number, number, number] | null,
+    guidedPlugAxisY?: [number, number, number] | null
+  ): void {
+    for (const c of this.cables) this.updateCableTube(c, gp, gm, guidedPlugPos, guidedPlugAxisY);
   }
 
-  private updateCableTube(c: CableTube, gp: ArrayLike<number>, gm: ArrayLike<number>): void {
+  private updateCableTube(
+    c: CableTube,
+    gp: ArrayLike<number>,
+    gm: ArrayLike<number>,
+    guidedPlugPos?: [number, number, number] | null,
+    guidedPlugAxisY?: [number, number, number] | null
+  ): void {
     for (let k = 0; k < c.ids.length; k++) {
       const i = c.ids[k];
       if (i * 3 + 2 >= gp.length) return;
@@ -3380,13 +3403,14 @@ export class SceneVisuals {
       const o = i * 9;
       if (i * 3 + 2 >= gp.length || o + 8 >= gm.length) return;
       const prev = c.pts[c.ids.length - 1];
-      const px = gp[i * 3];
-      const py = gp[i * 3 + 1];
-      const pz = gp[i * 3 + 2];
+      const useGuided = guidedPlugPos && guidedPlugAxisY && i === this.plugGeomId;
+      const px = useGuided ? guidedPlugPos[0] : gp[i * 3];
+      const py = useGuided ? guidedPlugPos[1] : gp[i * 3 + 1];
+      const pz = useGuided ? guidedPlugPos[2] : gp[i * 3 + 2];
       // plug local Y axis in world = matrix column 1; the cable enters on the face nearer the previous segment
-      const uyx = gm[o + 1];
-      const uyy = gm[o + 4];
-      const uyz = gm[o + 7];
+      const uyx = useGuided ? guidedPlugAxisY[0] : gm[o + 1];
+      const uyy = useGuided ? guidedPlugAxisY[1] : gm[o + 4];
+      const uyz = useGuided ? guidedPlugAxisY[2] : gm[o + 7];
       const ax = uyx * c.plugHalfY;
       const ay = uyy * c.plugHalfY;
       const az = uyz * c.plugHalfY;
@@ -4414,7 +4438,35 @@ export class SceneVisuals {
       }
     }
     const io = snap.io || {};
-    if (gp && gm) this.updateCable(gp, gm);
+    // Mechanical chamfer self-centering guide: once ACT mating succeeds (clip2_led), smoothly align plug coaxially into the cobalt receptacle funnel.
+    const harnessMated = ioOn(io, 'clip2_led') === true;
+    let guidedPlugPos: [number, number, number] | null = null;
+    let guidedPlugAxisY: [number, number, number] | null = null;
+    if (harnessMated && this.socketAnchorObj && this.plugAnchorObj) {
+      this.harnessMateBlend = Math.min(1, this.harnessMateBlend + 0.22);
+      const sPos = new THREE.Vector3();
+      const sQuat = new THREE.Quaternion();
+      const sScale = new THREE.Vector3();
+      const pPos = new THREE.Vector3();
+      const pQuat = new THREE.Quaternion();
+      const pScale = new THREE.Vector3();
+      this.socketAnchorObj.matrix.decompose(sPos, sQuat, sScale);
+      this.plugAnchorObj.matrix.decompose(pPos, pQuat, pScale);
+      // Socket mating direction is local -Y; seat plug nose coaxially at 44 mm center-to-center (0 mm radial offset).
+      const mateDir = new THREE.Vector3(0, -1, 0).applyQuaternion(sQuat).normalize();
+      const curAxial = Math.max(0.038, Math.min(0.045, pPos.clone().sub(sPos).dot(mateDir)));
+      const targetPos = sPos.clone().addScaledVector(mateDir, Math.min(curAxial, 0.044));
+      pPos.lerp(targetPos, this.harnessMateBlend);
+      pQuat.slerp(sQuat, this.harnessMateBlend);
+      this.plugAnchorObj.matrix.compose(pPos, pQuat, pScale);
+      this.plugAnchorObj.matrixWorldNeedsUpdate = true;
+      const pAxisY = new THREE.Vector3(0, 1, 0).applyQuaternion(pQuat).normalize();
+      guidedPlugPos = [pPos.x, pPos.y, pPos.z];
+      guidedPlugAxisY = [pAxisY.x, pAxisY.y, pAxisY.z];
+    } else {
+      this.harnessMateBlend = 0;
+    }
+    if (gp && gm) this.updateCable(gp, gm, guidedPlugPos, guidedPlugAxisY);
     for (const led of this.ioLeds) {
       const on = ioOn(io, led.key) === true;
       setGlow(led.lens, on ? 0x22c55e : 0xef4444, on ? 3.2 : 0.9);
