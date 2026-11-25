@@ -3395,7 +3395,12 @@ export class SceneVisuals {
   private fillCableTube(c: CableTube): void {
     const S = c.samples.length - 1;
     const R = c.radial;
-    for (let i = 0; i <= S; i++) c.curve.getPoint(i / S, c.samples[i]);
+    // Prevent Catmull-Rom spline overshoot from dipping the braided jacket below the ESD bench / catch mat.
+    const minCenterZ = 0.0042 + c.radius;
+    for (let i = 0; i <= S; i++) {
+      c.curve.getPoint(i / S, c.samples[i]);
+      if (c.samples[i].z < minCenterZ) c.samples[i].z = minCenterZ;
+    }
     const pos = c.geo.getAttribute('position') as THREE.BufferAttribute;
     const nor = c.geo.getAttribute('normal') as THREE.BufferAttribute;
     const P = pos.array as Float32Array;

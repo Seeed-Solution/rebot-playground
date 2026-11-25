@@ -10680,7 +10680,15 @@ export class PhysicsEngineWorker {
         }
         if (stages.clip1_seated && stages.tip_grasped && stages.clip2_routed) {
           routedHoldSteps++;
-          if (routedHoldSteps >= 5) break;
+          // Let the ACT policy finish its full insertion stroke instead of stopping at the 14 mm threshold.
+          const sockMate = this.getDualSitePos('socket_mate', [0.25, 0.1, 0.1]);
+          const plugMate = this.getDualSitePos('plug_mate', [0.25, -0.1, 0.1]);
+          const liveMateDist = Math.hypot(
+            sockMate[0] - plugMate[0],
+            sockMate[1] - plugMate[1],
+            sockMate[2] - plugMate[2]
+          );
+          if ((liveMateDist <= 0.006 && routedHoldSteps >= 6) || routedHoldSteps >= 20) break;
         } else {
           routedHoldSteps = 0;
         }
