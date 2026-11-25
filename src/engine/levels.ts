@@ -803,45 +803,45 @@ export const EXTENDED_LEVELS: ExtendedLevelSpec[] = [
   {
     id: 'level8_assembly',
     index: 8,
-    titleZh: '第八关：双曲面半壳对扣拼合与压紧（ACT 策略）',
-    titleEn: 'Level 8: Two-Half Curved Clamshell Mating & Crown Press (ACT Policy)',
-    subtitleZh: '端到端模仿学习 (ACT) · 3mm 薄壁柔性指 + 24 步动作块',
-    subtitleEn: 'End-to-End Imitation Learning (ACT) · 3mm Thin Compliant Tips + 24-Step Chunking',
+    titleZh: '第八关：分体式传感器机身连续对扣精配（ACT 策略）',
+    titleEn: 'Level 8: Split Sensor-Pod Continuous Two-Half Assembly (ACT Policy)',
+    subtitleZh: '端到端模仿学习 (ACT) · 双半壳连续入座、对扣拼合与压紧',
+    subtitleEn: 'End-to-End Imitation Learning (ACT) · Continuous Seat, Mate & Crown Press',
     industrialScenarioZh:
-      '双曲面半壳精密拼合工位：从蓝色分区料盘中视觉辨别并抓起带有青色对位键的橙色上半壳（避开同色镜像干扰件，适应随机 XY 与偏航角），旋转对扣进白色下半壳底座，再下压顶部完成压紧装配（红灯变绿灯）。',
+      '分体式传感器（reCamera）机身精密装配工位：两片互补半壳（哑光银白下半壳 + 橙色上半壳，带阶梯止口、黄铜定位销与半圆对拼镜头框）均以随机 XY 与偏航角置于料盘内。机械臂一次连续完成「① 下半壳对准定位治具入座 → ② 上半壳旋转对齐止口与镜头环垂直扣合 → ③ 对称压紧顶部合模缝点亮绿灯」。',
     industrialScenarioEn:
-      'Two-half curved clamshell mating cell: visually discriminate and grasp the orange upper half-shell (cyan alignment tab) from a same-color mirror distractor in the tray at random XY + yaw, rotate and mate flush onto the white lower half-shell cradle, then crown press-seat the enclosure shut (LED red -> green).',
+      'Split sensor-pod precision assembly cell: both complementary halves (matte pearl-white lower half with brass locating pins + orange upper half with stepped rabbet lip & split circular lens bezel) start at random XY + yaw on the tray. The arm executes one continuous 3-step sequence: seat lower half into CNC V-block -> align & mate upper half to form the complete lens ring -> crown press-seat until the QC LED turns green.',
     siGuide: {
       phase: 'cell',
       problemZh:
-        '盲抓固定点位与普通宽爪无法应对「同色手性辨别 + 料盘随机 XY/偏航角抓取 + 双曲面半壳对扣与顶部压紧」三段连续接触作业。',
+        '盲抓固定点位与普通宽爪无法连续完成「双半壳随机 XY/偏航角拾取 + 定位销与阶梯止口对准 + 半圆镜头环合模压紧」三段高精度接触装配。',
       problemEn:
-        'Blind fixed waypoints and stock jaws fail across chirality discrimination, randomized XY/yaw tray grasping, flush clamshell mating, and crown press-seating.',
+        'Blind fixed waypoints and stock jaws fail across randomized XY/yaw two-half picking, brass pin & stepped-rabbet alignment, and flush crown press-seating.',
       focusZh:
-        '01 末端换装「薄壁柔性精密指」（3mm TPU 避让半壳限位边沿），02 视觉切至「ONNX 闭环视觉伺服 (ACT)」启用 24 步 Action Chunking。',
+        '01 末端换装「薄壁柔性精密指」（3mm TPU 避让治具限位墙），02 视觉切至「ONNX 闭环视觉伺服 (ACT)」启用 24 步 Action Chunking。',
       focusEn:
-        'Switch Slot 01 to Thin Compliant Tips (3mm TPU rim clearance) and Slot 02 to ONNX Visual Servo (ACT) with 24-step Action Chunking.',
+        'Switch Slot 01 to Thin Compliant Tips (3mm TPU jig clearance) and Slot 02 to ONNX Visual Servo (ACT) with 24-step Action Chunking.',
       goalZh:
-        '依次完成手性识别抓取 (module_grasped) → 半壳对扣拼合 (module_mated) → 顶部压紧点亮绿灯 (latch_closed)。',
+        '连续完成：① 下半壳入座 (module_grasped) → ② 上半壳对扣拼合 (module_mated) → ③ 合模压紧点亮绿灯 (latch_closed)。',
       goalEn:
-        'Complete all 3 stages: chirality-aware grasp (module_grasped) -> flush clamshell mating (module_mated) -> crown press-seat until green LED (latch_closed).',
+        'Complete continuously: seat lower half (module_grasped) -> align & mate upper half (module_mated) -> crown press-seat until green LED (latch_closed).',
       takeawayZh:
-        '规则程序难以兼顾手性视觉辨别、偏航对齐与半壳压紧的连续接触力度；轻量化 ACT-lite (MobileNetV3-Small + 24 步动作块) 可直接从单目腕部画面输出平滑关节轨迹，且适配 1 TOPS SG2002 端侧部署。',
+        '多步连续对扣装配涉及两次偏航角视觉纠偏与合模接触力控制；轻量化 ACT-lite (MobileNetV3-Small + 24 步动作块) 可直接从单目腕部画面连续输出平滑轨迹，且适配 1 TOPS SG2002 端侧部署。',
       takeawayEn:
-        'Rule scripts struggle to combine chirality visual discrimination, yaw alignment, and tactile crown press-seating; ACT-lite (MobileNetV3-Small + 24-step action chunking) predicts smooth joint trajectories from a single wrist camera and fits on a 1 TOPS SG2002.',
-      realScenesZh: '机器人头部/传感器双半壳扣合装配、曲面外壳手性件分拣拼装、可穿戴设备外壳压合工位。',
-      realScenesEn: 'Robot head/sensor two-half clamshell mating, curved housing chirality sorting & assembly, and wearable enclosure press-seating.',
+        'Multi-step continuous mating combines two yaw-aligned grasps with flush contact press-seating; ACT-lite (MobileNetV3-Small + 24-step action chunking) runs end-to-end from a single wrist camera on a 1 TOPS SG2002.',
+      realScenesZh: '分体式相机/传感器外壳对扣装配、机器人关节壳体精配、精密注塑件多步合模压紧工位。',
+      realScenesEn: 'Split camera/sensor enclosure mating, robotic joint housing assembly, and multi-step precision shell press-seating.',
       sandboxTemplateId: 'template_module_assembly',
     },
     objectivesZh: [
-      '选配 3mm 薄壁柔性精密指，避免宽指干涉半壳限位边沿并稳定夹持曲面半壳',
-      '启用 ACT-lite 端到端闭环视觉策略（Action Chunking = 24）辨别正确手性件并适应随机偏移',
-      '依次完成抓取、双曲面半壳对扣拼合与顶部压紧三阶段，触发底座绿灯',
+      '选配 3mm 薄壁柔性精密指，避让开放式 CNC 治具挡墙并稳定夹持双半壳',
+      '启用 ACT-lite 端到端闭环视觉策略（Action Chunking = 24）适应两片半壳的随机 XY 与偏航角',
+      '一次连续完成「下半壳入座 → 上半壳对扣拼合镜头环 → 压紧点亮绿灯」三阶段',
     ],
     objectivesEn: [
-      'Equip 3mm Thin Compliant Tips for cradle rim clearance and compliant curved-shell grip',
-      'Enable ACT-lite closed-loop policy (Action Chunking = 24) to discriminate chirality and handle random tray poses',
-      'Complete grasp, curved clamshell mating, and crown press-seat until the cradle LED turns green',
+      'Equip 3mm Thin Compliant Tips for CNC fixture clearance and compliant two-half shell grip',
+      'Enable ACT-lite closed-loop policy (Action Chunking = 24) for randomized XY + yaw on both halves',
+      'Continuously seat lower half, mate upper half to complete the lens bezel, and press-seat until green LED',
     ],
     hintsZh: [
       '当前默认使用盲抓 + 原厂标准二指爪，会在随机偏移或窄缝导轨处失败。',
@@ -1086,14 +1086,14 @@ export const SANDBOX_TEMPLATES: SandboxTemplateSpec[] = [
   },
   {
     id: 'template_module_assembly',
-    nameZh: '双曲面半壳对扣拼合与压紧工作站 (ACT)',
-    nameEn: 'Two-Half Curved Clamshell Mating & Crown Press Cell (ACT)',
-    shortNameZh: 'ACT 半壳对扣',
-    shortNameEn: 'Clamshell ACT',
+    nameZh: '传感器对开外壳连续三步拼装工作站 (ACT)',
+    nameEn: 'Split Sensor-Pod Continuous 3-Step Assembly Cell (ACT)',
+    shortNameZh: 'ACT 双半壳拼装',
+    shortNameEn: 'Split Pod ACT',
     descriptionZh:
-      '三阶段端到端模仿学习拼合场景：手性辨别抓取随机位姿橙色上半壳 → 对扣拼合至白色下半壳底座 → 顶部压紧点亮绿灯，支持 3mm 薄壁柔性精密指与 ACT-lite 动作块策略。',
+      '连续三步端到端模仿学习拼装场景：从料盘抓起白色下半壳入座 V 型治具 → 抓起橙色上半壳对准铜销与阶梯企口扣合拼成完整圆环镜头 → 顶部压紧点亮绿灯，支持 3mm 薄壁柔性精密指与 ACT-lite 动作块策略。',
     descriptionEn:
-      '3-stage ACT imitation-learning clamshell mating cell: chirality-aware randomized tray grasp -> flush two-half curved clamshell mating -> tactile crown press-seat with LED feedback.',
+      'Continuous 3-step ACT imitation-learning assembly cell: pick white lower sensor-pod half into CNC V-block -> align & mate orange upper half onto dowel pins and stepped rabbet seam to complete the lens bezel -> crown press-seat until green LED.',
     bundlePath: './bundles/template_module_assembly/bundle.json',
     robot: 'b601dm',
     defaultTool: 'thin_compliant_gripper',

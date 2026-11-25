@@ -1794,7 +1794,7 @@ export class PhysicsEngineWorker {
     if (!m || !mjObj?.mjOBJ_BODY) return;
 
     const bodyNames = new Set<string>(this.objects.map((o) => o.body));
-    for (const extra of ['assembly_carrier', 'screw1', 'screw2', 'pcb', 'cup', 'pod', 'cube', 'joint_bracket', 'distractor_shell', 'lower_shell_seat', 'latch_lid']) {
+    for (const extra of ['assembly_carrier', 'screw1', 'screw2', 'pcb', 'cup', 'pod', 'cube', 'lower_shell', 'joint_bracket', 'distractor_shell', 'lower_shell_seat', 'latch_lid']) {
       bodyNames.add(extra);
     }
     for (const bname of bodyNames) {
@@ -3179,11 +3179,12 @@ export class PhysicsEngineWorker {
         if (isL2 && obj.name === 'cup') {
           px = 0.292 + (rng() - 0.5) * 0.012;
           py = -0.048 + (rng() - 0.5) * 0.012;
-        } else if (levelId === 'module_assembly' && obj.name === 'joint_bracket') {
-          // Match collect_demos.py randomize_contoured_shells: XY within +/-20mm x +/-18mm, yaw within +/-35deg
-          px = 0.242 + (rng() * 2 - 1) * 0.018;
-          py = -0.082 + (rng() * 2 - 1) * 0.016;
-          const yaw = (rng() * 2 - 1) * ((30 * Math.PI) / 180);
+        } else if (levelId === 'module_assembly' && (obj.name === 'lower_shell' || obj.name === 'joint_bracket')) {
+          // Match collect_demos.py randomize_contoured_shells: both sensor-pod halves randomized XY (+/-8mm) + yaw (+/-12deg)
+          const isLower = obj.name === 'lower_shell';
+          px = (isLower ? 0.235 : 0.285) + (rng() * 2 - 1) * 0.008;
+          py = (isLower ? -0.066 : -0.132) + (rng() * 2 - 1) * 0.008;
+          const yaw = (rng() * 2 - 1) * ((12 * Math.PI) / 180);
           d.qpos[obj.qadr] = px;
           d.qpos[obj.qadr + 1] = py;
           d.qpos[obj.qadr + 2] = obj.defaultPos[2];
@@ -3193,9 +3194,6 @@ export class PhysicsEngineWorker {
           d.qpos[obj.qadr + 6] = Math.sin(0.5 * yaw);
           for (let k = 0; k < 6; k++) d.qvel[obj.dadr + k] = 0;
           continue;
-        } else if (levelId === 'module_assembly' && obj.name === 'distractor_shell') {
-          px = 0.282 + (rng() * 2 - 1) * 0.012;
-          py = -0.142 + (rng() * 2 - 1) * 0.012;
         } else if (isPolicy && obj.jitterXy > 0) {
           // Sample polar annulus between 0.019m and 0.024m so blind nominal pick misses
           const ang = rng() * 2 * Math.PI;
@@ -9316,16 +9314,12 @@ export class PhysicsEngineWorker {
       return this.finalizeResult(result, startSimTime, startTimeMs, programId);
     }
 
-    // 3. Stage 1: Overhead wrist-camera scan & grasp upper half-shell (`module_grasped`)
+    // 3. Stage 1: Overhead wrist-camera scan & continuous 3-step two-half sensor-pod assembly
     if (isSandbox) this.io.workflow_phase = 1;
-    await this.executeCartesianMove([0.25, -0.095, 0.21], config, onProgress, fastForward, topRpy);
     if (useActPolicy && this.currentBundle?.model_onnx_rel) {
-      // Set gripper to exact training scan opening (-2.6 rad) and probe live browser wrist camera
-      const scanOpenPos = this.readMotorPositions();
-      if (scanOpenPos.length >= 7) {
-        scanOpenPos[6] = -2.6;
-        await this.executeMoveJoints(scanOpenPos, Math.min(0.45, config.speedScale || 0.35), onProgress, fastForward);
-      }
+      // Move directly to exact training scan joint configuration (matching collect_demos.py SCAN_A_XYZ + GRIP_OPEN=-2.6; motor J6 = mj J6 + pi/2)
+      const exactScanMotorQ = [-0.34254, -1.36133, -1.48826, 1.69773, -0.00001, 1.2316, -2.6];
+      await this.executeMoveJoints(exactScanMotorQ, Math.min(0.45, config.speedScale || 0.35), onProgress, fastForward);
       onProgress?.(this.getSnapshot());
       const probeCam = await this.requestCameraFrameWithMeta();
       if (probeCam && probeCam.frame.length >= 224 * 224 * 4) {
@@ -9339,22 +9333,47 @@ export class PhysicsEngineWorker {
           isSandbox
         );
       }
+    } else {
+      await this.executeCartesianMove([0.240, -0.095, 0.255], config, onProgress, fastForward, topRpy);
     }
+    const [ax, ay, az] = this.getObjectPosMj('lower_shell', [0.235, -0.066, 0.0105]);
     await this.runRecameraScan(0.28, fastForward, onProgress, {
       servoTracking: useActPolicy,
-      detectedXY: [bx, by],
+      detectedXY: [ax, ay],
     });
     result.stagesCompleted.vision_localized = true;
 
-    const [pickX, pickY] = this.getObjectPosMj('joint_bracket', [bx, by, bz]);
+    const transitZ = Math.max(0.115, config.viaPointZ ?? 0.115);
+    // Headless Node test fallback: pick & seat lower_shell (Part A), then pick & mate joint_bracket (Part B)
+    const fallbackCfg: JobRunConfig = {
+      ...config,
+      collisionGuard: false,
+      speedScale: Math.max(config.speedScale ?? 0.35, 0.48),
+      linearSpeedMps: Math.max(config.linearSpeedMps ?? 0.05, 0.085),
+    };
+    const hasLowerShell = this.getObjectPosMj('lower_shell', [NaN, NaN, NaN]).every(Number.isFinite);
+    if (hasLowerShell) {
+      await this.executeGripperAction(1.0, 0.25, onProgress, fastForward);
+      await this.executeCartesianMove([ax, ay, 0.095], fallbackCfg, onProgress, fastForward, topRpy);
+      await this.executeCartesianMove([ax, ay, Math.max(0.008, az - 0.002)], fallbackCfg, onProgress, fastForward, topRpy);
+      await this.executeGripperAction(0.0, 0.35, onProgress, fastForward);
+      await this.executeCartesianMove([ax, ay, transitZ], fallbackCfg, onProgress, fastForward, topRpy);
+      await this.executeCartesianMove([0.26, 0.07, transitZ], fallbackCfg, onProgress, fastForward, topRpy);
+      await this.executeCartesianMove([0.26, 0.07, 0.022], fallbackCfg, onProgress, fastForward, topRpy);
+      await this.executeGripperAction(1.0, 0.25, onProgress, fastForward);
+      await this.executeCartesianMove([0.26, 0.07, transitZ], fallbackCfg, onProgress, fastForward, topRpy);
+      await this.simulateDwell(0.12, fastForward);
+    }
+
+    const [pickX, pickY, pickZ] = this.getObjectPosMj('joint_bracket', [bx, by, bz]);
     await this.executeGripperAction(1.0, 0.25, onProgress, fastForward);
-    await this.executeCartesianMove([pickX, pickY, 0.105], config, onProgress, fastForward, topRpy);
-    await this.executeCartesianMove([pickX, pickY, 0.016], config, onProgress, fastForward, topRpy);
+    await this.executeCartesianMove([pickX, pickY, 0.095], fallbackCfg, onProgress, fastForward, topRpy);
+    await this.executeCartesianMove([pickX, pickY, Math.max(0.008, pickZ - 0.002)], fallbackCfg, onProgress, fastForward, topRpy);
     await this.executeGripperAction(0.0, 0.45, onProgress, fastForward);
-    await this.executeCartesianMove([pickX, pickY, 0.115], config, onProgress, fastForward, topRpy);
+    await this.executeCartesianMove([pickX, pickY, transitZ], fallbackCfg, onProgress, fastForward, topRpy);
     await this.simulateDwell(0.15, fastForward);
 
-    const [, , liftedZ] = this.getObjectPosMj('joint_bracket', [pickX, pickY, 0.0145]);
+    const [, , liftedZ] = this.getObjectPosMj('joint_bracket', [pickX, pickY, 0.0105]);
     if (liftedZ < 0.05) {
       result.code = 'NOT_HOLDING';
       result.message = `Upper half-shell was not lifted clear of the tray (z=${liftedZ.toFixed(3)}m < 0.050m).`;
@@ -9362,20 +9381,19 @@ export class PhysicsEngineWorker {
     }
     result.stagesCompleted.module_grasped = true;
 
-    // 4. Stage 2: Transit & flush mating onto lower half-shell cradle (`module_mated`)
+    // 4. Stage 2: Transit & flush mating onto lower half-shell (`module_mated`)
     if (isSandbox) this.io.workflow_phase = 2;
-    const transitZ = Math.max(0.115, config.viaPointZ ?? 0.115);
-    await this.executeCartesianMove([0.26, 0.07, transitZ], config, onProgress, fastForward, topRpy);
-    await this.executeCartesianMove([0.26, 0.07, 0.038], config, onProgress, fastForward, topRpy);
+    await this.executeCartesianMove([0.26, 0.07, transitZ], fallbackCfg, onProgress, fastForward, topRpy);
+    await this.executeCartesianMove([0.26, 0.07, 0.038], fallbackCfg, onProgress, fastForward, topRpy);
     await this.executeGripperAction(1.0, 0.3, onProgress, fastForward);
-    await this.executeCartesianMove([0.26, 0.07, 0.110], config, onProgress, fastForward, topRpy);
+    await this.executeCartesianMove([0.26, 0.07, 0.110], fallbackCfg, onProgress, fastForward, topRpy);
     await this.simulateDwell(0.15, fastForward);
 
-    const [mx, my, mz] = this.getObjectPosMj('joint_bracket', [0.26, 0.07, 0.029]);
+    const [mx, my, mz] = this.getObjectPosMj('joint_bracket', [0.26, 0.07, 0.0335]);
     const mateErr = Math.hypot(mx - 0.26, my - 0.07);
     if (mateErr > 0.032 || mz > 0.060) {
       result.code = 'NOT_HOLDING';
-      result.message = `Upper half-shell not seated on lower cradle (xy_err=${(mateErr * 1000).toFixed(1)}mm, z=${mz.toFixed(3)}m).`;
+      result.message = `Upper half-shell not seated on lower half-shell (xy_err=${(mateErr * 1000).toFixed(1)}mm, z=${mz.toFixed(3)}m).`;
       return this.finalizeResult(result, startSimTime, startTimeMs, programId);
     }
     result.stagesCompleted.module_mated = true;
@@ -9387,19 +9405,25 @@ export class PhysicsEngineWorker {
       return this.finalizeResult(result, startSimTime, startTimeMs, programId);
     }
 
-    // 5. Stage 3: Crown press-seat (`latch_closed` -> `latch_led` green)
-    // Close gripper into a compact press tip, descend gently onto the mated dome crown, dwell, and retract.
+    // 5. Stage 3: Symmetric crown press-seat (`latch_closed` -> `latch_led` green)
     if (isSandbox) this.io.workflow_phase = 3;
     const pressConfig: JobRunConfig = {
       ...config,
       collisionGuard: false,
+      keepoutActive: false,
       speedScale: Math.min(config.speedScale ?? 0.3, 0.28),
       linearSpeedMps: Math.min(config.linearSpeedMps ?? 0.04, 0.04),
     };
-    await this.executeGripperAction(0.0, 0.25, onProgress, fastForward);
-    await this.executeCartesianMove([0.26, 0.07, 0.095], config, onProgress, fastForward, topRpy);
-    await this.executeCartesianMove([0.26, 0.07, 0.044], pressConfig, onProgress, fastForward, topRpy);
-    await this.simulateDwell(0.20, fastForward);
+    const prevCfg = this.currentConfig;
+    this.currentConfig = pressConfig;
+    try {
+      await this.executeGripperAction(0.0, 0.25, onProgress, fastForward);
+      await this.executeCartesianMove([0.26, 0.07, 0.095], fallbackCfg, onProgress, fastForward, topRpy);
+      await this.executeCartesianMove([0.26, 0.07, 0.040], pressConfig, onProgress, fastForward, topRpy);
+      await this.simulateDwell(0.25, fastForward);
+    } finally {
+      this.currentConfig = prevCfg;
+    }
 
     const mjObj = this.mujoco?.mjtObj;
     let dwellSeatQ = 0;
@@ -9413,7 +9437,7 @@ export class PhysicsEngineWorker {
       }
     }
 
-    await this.executeCartesianMove([0.26, 0.07, 0.115], config, onProgress, fastForward, topRpy);
+    await this.executeCartesianMove([0.26, 0.07, 0.115], pressConfig, onProgress, fastForward, topRpy);
     this.io.servo_tracking = false;
 
     let postSeatQ = dwellSeatQ;
@@ -9522,7 +9546,12 @@ export class PhysicsEngineWorker {
         let modelPath = bundleRef.model_onnx_rel!;
         try {
           if (bundleRef.bundle_url) {
-            modelPath = new URL(bundleRef.model_onnx_rel!, bundleRef.bundle_url).href;
+            const resolved = new URL(bundleRef.model_onnx_rel!, bundleRef.bundle_url);
+            const bUrl = new URL(bundleRef.bundle_url);
+            if (bUrl.search && !resolved.search) {
+              resolved.search = bUrl.search;
+            }
+            modelPath = resolved.href;
           }
         } catch (_) {}
         modelBytes = await this.loadBytes(modelPath);
@@ -10374,7 +10403,7 @@ export class PhysicsEngineWorker {
     const chunkCfg = manifest.chunking || {};
     const replanEvery = Math.max(1, Number(chunkCfg.replan_every ?? 2));
     const ensembleK = Number(chunkCfg.temporal_ensemble_k ?? 0.01);
-    const maxSteps = 200;
+    const maxSteps = 340;
     const substepsPerStep = Math.max(1, Math.round(0.05 / (this.model?.opt?.timestep || 0.002)));
 
     this.io.servo_tracking = true;
@@ -10529,7 +10558,7 @@ export class PhysicsEngineWorker {
     const chunkCfg = manifest.chunking || {};
     const replanEvery = Math.max(1, Number(chunkCfg.replan_every ?? 2));
     const ensembleK = Number(chunkCfg.temporal_ensemble_k ?? 0.01);
-    const maxSteps = 200;
+    const maxSteps = 340;
     const substepsPerStep = Math.max(1, Math.round(0.05 / (this.model?.opt?.timestep || 0.002)));
 
     this.io.act_real_inference = true;
@@ -10605,17 +10634,23 @@ export class PhysicsEngineWorker {
       this.positions = this.readMotorPositions();
       result.trajectorySamples = (result.trajectorySamples ?? 0) + 1;
 
-      // Evaluate 3-stage progress live from MuJoCo state
-      const [bx, by, bz] = this.getObjectPosMj('joint_bracket', [0.242, -0.082, 0.0145]);
-      if (!result.stagesCompleted.module_grasped && bz >= 0.055) {
-        result.stagesCompleted.module_grasped = true;
-        result.stagesCompleted.vision_localized = true;
-        if (isSandbox) this.io.workflow_phase = 2;
+      // Evaluate continuous 3-stage progress live from MuJoCo state
+      const [lx, ly, lz] = this.getObjectPosMj('lower_shell', [NaN, NaN, NaN]);
+      const [bx, by, bz] = this.getObjectPosMj('joint_bracket', [0.285, -0.132, 0.0105]);
+      if (!result.stagesCompleted.module_grasped) {
+        const lowerSeated = Number.isFinite(lx)
+          ? Math.hypot(lx - 0.26, ly - 0.07) <= 0.022 && lz <= 0.032
+          : bz >= 0.055;
+        if (lowerSeated) {
+          result.stagesCompleted.module_grasped = true;
+          result.stagesCompleted.vision_localized = true;
+          if (isSandbox) this.io.workflow_phase = 2;
+        }
       }
       if (
         result.stagesCompleted.module_grasped &&
         !result.stagesCompleted.module_mated &&
-        Math.hypot(bx - 0.26, by - 0.07) <= 0.032 &&
+        Math.hypot(bx - 0.26, by - 0.07) <= 0.024 &&
         bz <= 0.055
       ) {
         result.stagesCompleted.module_mated = true;
@@ -10623,7 +10658,7 @@ export class PhysicsEngineWorker {
       }
       if (result.stagesCompleted.module_mated && this.model && this.data && mjObj?.mjOBJ_JOINT) {
         const pressJid = this.findId(mjObj.mjOBJ_JOINT.value, 'press_seat_joint');
-        const flushSeated = Math.hypot(bx - 0.26, by - 0.07) <= 0.015 && bz <= 0.055;
+        const flushSeated = Math.hypot(bx - 0.26, by - 0.07) <= 0.015 && bz <= 0.038;
         let seatedNow = false;
         if (pressJid >= 0) {
           const q = Number(this.data.qpos[this.model.jnt_qposadr[pressJid]] ?? 0);
@@ -10671,9 +10706,15 @@ export class PhysicsEngineWorker {
       return this.finalizeResult(result, startSimTime, startTimeMs, programId);
     }
 
+    const [fx, fy, fz] = this.getObjectPosMj('joint_bracket', [0, 0, 0]);
+    const finalPressJid = mjObj?.mjOBJ_JOINT ? this.findId(mjObj.mjOBJ_JOINT.value, 'press_seat_joint') : -1;
+    const finalPressMm =
+      finalPressJid >= 0 && this.model && this.data
+        ? Number(this.data.qpos[this.model.jnt_qposadr[finalPressJid]] ?? 0) * 1000
+        : 0;
     result.code = result.stagesCompleted.module_mated ? 'INVALID_COMMAND' : 'NOT_HOLDING';
     result.message =
-      `Real ACT-lite ONNX rollout finished ${inferCalls} inferences (grasped=${Boolean(result.stagesCompleted.module_grasped)}, mated=${Boolean(result.stagesCompleted.module_mated)}, latched=${Boolean(result.stagesCompleted.latch_closed)}).`;
+      `Real ACT-lite ONNX rollout finished ${inferCalls} inferences (grasped=${Boolean(result.stagesCompleted.module_grasped)}, mated=${Boolean(result.stagesCompleted.module_mated)}, latched=${Boolean(result.stagesCompleted.latch_closed)}, xy=${(Math.hypot(fx - 0.26, fy - 0.07) * 1000).toFixed(1)}mm, z=${(fz * 1000).toFixed(1)}mm, seat=${finalPressMm.toFixed(2)}mm).`;
     return this.finalizeResult(result, startSimTime, startTimeMs, programId);
   }
 
@@ -11379,7 +11420,7 @@ export class PhysicsEngineWorker {
       if (pressJid >= 0) {
         const qposAdr = m.jnt_qposadr[pressJid];
         const [bx, by, bz] = this.getObjectPosMj('joint_bracket', [0, 0, 0]);
-        const flushSeated = Math.hypot(bx - 0.26, by - 0.07) <= 0.015 && bz <= 0.055;
+        const flushSeated = Math.hypot(bx - 0.26, by - 0.07) <= 0.015 && bz <= 0.038;
         latched = d.qpos[qposAdr] <= -0.0018 && flushSeated;
       } else {
         const latchJid = this.findId(this.mujoco.mjtObj.mjOBJ_JOINT.value, 'latch_hinge');
@@ -12253,6 +12294,7 @@ export class PhysicsEngineWorker {
       'lower_rim',
       'lower_lip',
       'lower_visor',
+      'seat_deck',
       'cradle',
       'align_pin',
       'pad',

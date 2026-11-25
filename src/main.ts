@@ -126,7 +126,7 @@ const GHOST_KEYS: Array<keyof JobRunConfig> = [
 ];
 const PROGRESS_KEY = 'cyclops_progress';
 const BATCH_RUNS = 10;
-const BUNDLE_ASSET_VERSION = '6';
+const BUNDLE_ASSET_VERSION = '7';
 
 function isLevel(s: Spec): s is LevelSpec {
   return 'index' in s;
@@ -1701,7 +1701,9 @@ class App {
         if (!r.ok) throw new Error(`Failed to load bundle: ${r.statusText}`);
         return r.json();
       });
-      bundle.bundle_url = new URL('./', absBundleUrl).href;
+      const bundleBase = new URL('./', absBundleUrl);
+      bundleBase.search = new URL(absBundleUrl).search;
+      bundle.bundle_url = bundleBase.href;
       if (token !== this.loadToken) return;
 
       await this.recycleStaticAdapter();
@@ -1835,7 +1837,9 @@ class App {
     try {
       const [bundle] = await Promise.all([bundleFetch, this.ensureAdapterInit()]);
       if (stale()) return;
-      bundle.bundle_url = new URL('./', absBundleUrl).href;
+      const bundleBase = new URL('./', absBundleUrl);
+      bundleBase.search = new URL(absBundleUrl).search;
+      bundle.bundle_url = bundleBase.href;
       await this.recycleStaticAdapter();
       if (stale()) return;
       await this.adapter.loadBundle(bundle, 42);

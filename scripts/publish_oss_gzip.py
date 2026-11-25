@@ -43,7 +43,12 @@ def should_skip(rel_posix: str) -> bool:
 
 
 def cache_control_for(rel_posix: str) -> str:
-    if rel_posix == "index.html" or rel_posix.endswith(".json") or rel_posix.endswith(".urdf"):
+    if (
+        rel_posix == "index.html"
+        or rel_posix.endswith(".json")
+        or rel_posix.endswith(".urdf")
+        or rel_posix.endswith(".onnx")
+    ):
         return "no-cache"
     if rel_posix.startswith("assets/"):
         return "public, max-age=31536000, immutable"
