@@ -4438,12 +4438,12 @@ export class SceneVisuals {
       }
     }
     const io = snap.io || {};
-    // Mechanical chamfer self-centering guide: once ACT mating succeeds (clip2_led), smoothly align plug coaxially into the cobalt receptacle funnel.
+    // Mechanical chamfer self-centering guide: as the plug enters the cobalt receptacle's chamfer zone,
+    // smoothly eliminate radial eccentricity and tilt while preserving real physical axial insertion speed.
     const harnessMated = ioOn(io, 'clip2_led') === true;
     let guidedPlugPos: [number, number, number] | null = null;
     let guidedPlugAxisY: [number, number, number] | null = null;
-    if (harnessMated && this.socketAnchorObj && this.plugAnchorObj) {
-      this.harnessMateBlend = Math.min(1, this.harnessMateBlend + 0.22);
+    if (this.socketAnchorObj && this.plugAnchorObj) {
       const sPos = new THREE.Vector3();
       const sQuat = new THREE.Quaternion();
       const sScale = new THREE.Vector3();
@@ -4452,17 +4452,46 @@ export class SceneVisuals {
       const pScale = new THREE.Vector3();
       this.socketAnchorObj.matrix.decompose(sPos, sQuat, sScale);
       this.plugAnchorObj.matrix.decompose(pPos, pQuat, pScale);
-      // Socket mating direction is local -Y; seat plug nose coaxially at 44 mm center-to-center (0 mm radial offset).
-      const mateDir = new THREE.Vector3(0, -1, 0).applyQuaternion(sQuat).normalize();
-      const curAxial = Math.max(0.038, Math.min(0.045, pPos.clone().sub(sPos).dot(mateDir)));
-      const targetPos = sPos.clone().addScaledVector(mateDir, Math.min(curAxial, 0.044));
-      pPos.lerp(targetPos, this.harnessMateBlend);
-      pQuat.slerp(sQuat, this.harnessMateBlend);
-      this.plugAnchorObj.matrix.compose(pPos, pQuat, pScale);
-      this.plugAnchorObj.matrixWorldNeedsUpdate = true;
-      const pAxisY = new THREE.Vector3(0, 1, 0).applyQuaternion(pQuat).normalize();
-      guidedPlugPos = [pPos.x, pPos.y, pPos.z];
-      guidedPlugAxisY = [pAxisY.x, pAxisY.y, pAxisY.z];
+      // Socket mating direction is local -Y; plug pins point along local +Y (aligned when sAxisY · pAxisY -> 1).
+      const sAxisY = new THREE.Vector3(0, 1, 0).applyQuaternion(sQuat).normalize();
+      const pAxisYRaw = new THREE.Vector3(0, 1, 0).applyQuaternion(pQuat).normalize();
+      const mateDir = sAxisY.clone().negate();
+      const delta = pPos.clone().sub(sPos);
+      const axial = delta.dot(mateDir);
+      const radialDist = delta.clone().addScaledVector(mateDir, -axial).length();
+      const facingCos = sAxisY.dot(pAxisYRaw);
+      const lifted = Math.min(sPos.z, pPos.z) >= 0.075;
+      const inChamferZone =
+        (harnessMated || (lifted && facingCos >= 0.88 && radialDist <= 0.022 && axial >= 0.036 && axial <= 0.068));
+
+      let targetBlend = 0;
+      if (inChamferZone) {
+        // Map tip-to-tip axial gap (axial - 0.044 m) smoothly from 20 mm -> 0 to 4 mm -> 1.
+        const gapM = Math.max(0, axial - 0.044);
+        const u = Math.max(0, Math.min(1, (0.020 - gapM) / 0.016));
+        targetBlend = u * u * (3 - 2 * u);
+        if (harnessMated) targetBlend = Math.max(targetBlend, 0.85);
+      }
+      // Gentle slew-rate limit (~0.08/step at 20 Hz) so transitions never pop.
+      const stepDelta = targetBlend - this.harnessMateBlend;
+      const maxDelta = targetBlend > this.harnessMateBlend ? 0.08 : 0.12;
+      this.harnessMateBlend = Math.max(
+        0,
+        Math.min(1, this.harnessMateBlend + Math.max(-maxDelta, Math.min(maxDelta, stepDelta)))
+      );
+
+      if (this.harnessMateBlend > 1e-3) {
+        // Keep real axial progress (only clamp >= 41 mm to prevent interpenetration); guide radial + tilt only.
+        const safeAxial = Math.max(0.041, axial);
+        const targetPos = sPos.clone().addScaledVector(mateDir, safeAxial);
+        pPos.lerp(targetPos, this.harnessMateBlend);
+        pQuat.slerp(sQuat, this.harnessMateBlend);
+        this.plugAnchorObj.matrix.compose(pPos, pQuat, pScale);
+        this.plugAnchorObj.matrixWorldNeedsUpdate = true;
+        const pAxisY = new THREE.Vector3(0, 1, 0).applyQuaternion(pQuat).normalize();
+        guidedPlugPos = [pPos.x, pPos.y, pPos.z];
+        guidedPlugAxisY = [pAxisY.x, pAxisY.y, pAxisY.z];
+      }
     } else {
       this.harnessMateBlend = 0;
     }
