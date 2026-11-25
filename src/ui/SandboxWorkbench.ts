@@ -1292,11 +1292,48 @@ function buildBridgeControl(opts: SandboxWorkbenchOptions): HTMLElement {
       bridge.onConnect(inputEl.value);
     });
 
+    const currentUrl =
+      typeof window !== 'undefined' && window.location?.href
+        ? window.location.href.split('#')[0]
+        : 'https://sensecraft-statics.seeed.cc/solution-app/rebot-cyclops/index.html?mode=sandbox';
+
     bodyNodes.push(
       el('label', { class: 'sandbox-bridge-field-label', for: 'sandbox-bridge-code-input' }, [
         t('sandbox.bridge.codeLabel'),
       ]),
-      el('div', { class: 'sandbox-bridge-form-row' }, [inputEl, connectBtn])
+      el('div', { class: 'sandbox-bridge-form-row' }, [inputEl, connectBtn]),
+      el('details', { class: 'sandbox-bridge-guide', open: 'open', 'data-testid': 'bridge-setup-guide' }, [
+        el('summary', { class: 'sandbox-bridge-guide-summary' }, [
+          pick('用 SenseCraft CLI 一键启动后端（推荐）', 'Start backend with SenseCraft CLI (Recommended)'),
+        ]),
+        el('div', { class: 'sandbox-bridge-guide-body' }, [
+          el('p', {}, [
+            el('strong', {}, [pick('1. 安装 SenseCraft CLI（本机 PC，仅需一次）：', '1. Install SenseCraft CLI (local PC, once): ')]),
+          ]),
+          el('code', { class: 'sandbox-bridge-guide-cmd mono' }, [
+            'npx @seeed-studio/solution-cli install',
+          ]),
+          el('p', {}, [
+            el('strong', {}, [pick('2. 一键打开当前沙盒并自动配对 Page Bridge：', '2. Open & auto-pair Page Bridge: ')]),
+          ]),
+          el('code', { class: 'sandbox-bridge-guide-cmd mono' }, [
+            `solution-cli page open "${currentUrl}" --wait`,
+          ]),
+          el('p', {}, [
+            pick(
+              '自动通过本地跳板绕过 Chrome HTTPS 本地网络拦截；配对后 Agent 可直接运行 solution-cli page call getState / detect / runTest。仅网页仿真无需安装。',
+              'Routes via the local launcher to bypass Chrome HTTPS local-network blocks. Then Agents can run solution-cli page call getState / detect / runTest. Browser-only sim needs no backend.'
+            ),
+          ]),
+          el('p', {}, [
+            el('strong', {}, [pick('3. 部署到 reCamera 真机：', '3. Deploy to real reCamera arm: ')]),
+            pick(
+              '可用 solution-cli deploy rebot_agent_arm 部署 armd 到 reCamera（192.168.42.1:8765），或点「部署到真机」导出离线脚本 / ACT 策略包。',
+              'Use solution-cli deploy rebot_agent_arm to deploy armd to reCamera (192.168.42.1:8765), or click "Deploy to Arm" to export offline scripts / ACT bundles.'
+            ),
+          ]),
+        ]),
+      ])
     );
   }
 
@@ -1469,8 +1506,8 @@ function buildAgentApiTab(opts: SandboxWorkbenchOptions, tid: SandboxTemplateId)
   return el('div', { class: 'sandbox-api-panel', 'data-testid': 'sandbox-api-panel' }, [
     el('p', { class: 'sandbox-api-intro' }, [
       pick(
-        '通过上方 Page Bridge 连接你的 Agent 后端，或点击下方一键复制接口清单交给 Agent 直接操控当前 3D 沙盒。',
-        'Connect your Agent backend via Page Bridge above, or copy the API manifest below so any Agent can drive this 3D sandbox directly.'
+        '网页仿真无需后端即可直接运行；点击上方「Page Bridge」查看本机 PC Agent 网关启动说明（连 reCamera 真机请点「部署到真机」），或复制下方接口清单交给 Agent。',
+        'Browser simulation needs no backend. Click "Page Bridge" above for local PC Agent gateway setup (use "Deploy to Arm" for reCamera armd), or copy the API manifest below.'
       ),
     ]),
     el('div', { class: 'sandbox-toolbar sandbox-api-actions' }, [copyPromptBtn, copySchemaBtn]),

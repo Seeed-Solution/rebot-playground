@@ -5075,6 +5075,54 @@ p {
   display: none;
 }
 
+.sandbox-bridge-guide {
+  margin-top: 2px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+}
+
+.sandbox-bridge-guide-summary {
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 600;
+  color: #a5f3fc;
+  user-select: none;
+}
+
+.sandbox-bridge-guide-body {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 6px;
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: rgba(226, 232, 240, 0.86);
+}
+
+.sandbox-bridge-guide-body p {
+  margin: 0;
+}
+
+.sandbox-bridge-guide-body strong {
+  color: #e2e8f0;
+}
+
+.sandbox-bridge-guide-cmd {
+  display: block;
+  padding: 5px 7px;
+  border-radius: 6px;
+  background: rgba(2, 6, 23, 0.82);
+  border: 1px solid rgba(56, 189, 248, 0.24);
+  color: #7dd3fc;
+  font-size: 10px;
+  line-height: 1.35;
+  overflow-x: auto;
+  white-space: nowrap;
+  user-select: all;
+}
+
 .hud-mid:has(.pip:not([hidden])) .sandbox-guide-slot {
   top: 232px;
 }
