@@ -499,6 +499,7 @@ class App {
     this.viewport = new Viewport3D(this.stage);
     this.viewport.setBaseUrl(this.baseUrl);
     this.viewport.onPolicyFrame((f) => this.pip.paintFrame(f));
+    this.viewport.onDualPolicyFrame((l, r, sz) => this.pip.paintDualFrames(l, r, sz));
     this.renderHud();
     this.renderDock();
     recordFunnelEvent(this.isArmd ? 'armd_mode_connect' : 'landing_view');
@@ -1941,11 +1942,70 @@ class App {
     });
   }
 
+  private lastVisionPipMs = 0;
   private updatePipVisibility(): void {
-    const visionActive =
-      Boolean(this.config.policyEnabled) ||
-      resolveVisionPipeline(this.config).detector !== 'none';
-    this.pip.setVisible(this.spec.id === 'level5_policy' && visionActive);
+    const id = this.spec.id;
+    const pipe = resolveVisionPipeline(this.config);
+    const visionActive = Boolean(this.config.policyEnabled) || pipe.detector !== 'none';
+    const isL5 = id === 'level5_policy';
+    const isActSingle = id === 'level8_assembly' || id === 'template_module_assembly';
+    const isActDual = id === 'level9_dual_cable' || id === 'template_dual_cable';
+    if (isActDual) {
+      this.pip.setMode('act_dual');
+      this.pip.setVisible(visionActive);
+    } else if (isActSingle) {
+      this.pip.setMode('act_single');
+      this.pip.setVisible(visionActive);
+    } else if (isL5) {
+      this.pip.setMode('policy_l5');
+      this.pip.setVisible(visionActive);
+    } else {
+      const tag =
+        pipe.detector === 'aruco'
+          ? 'AprilTag'
+          : pipe.onnxServo
+            ? 'YOLO · 追踪'
+            : 'YOLO';
+      this.pip.setMode('vision_detect', tag);
+      this.pip.setVisible(visionActive);
+      if (visionActive) this.refreshVisionPip(true);
+    }
+  }
+
+  private refreshVisionPip(force = false): void {
+    const id = this.spec.id;
+    if (
+      id === 'level5_policy' ||
+      id === 'level8_assembly' ||
+      id === 'template_module_assembly' ||
+      id === 'level9_dual_cable' ||
+      id === 'template_dual_cable'
+    ) {
+      return;
+    }
+    if (this.pip.root.hidden || !this.viewport) return;
+    const now = performance.now();
+    if (!force && now - this.lastVisionPipMs < 160) return;
+    this.lastVisionPipMs = now;
+
+    const pipe = resolveVisionPipeline(this.config);
+    const isTag = pipe.detector === 'aruco';
+    const targets: Array<{ geomHints: string[]; label: string; score?: number; color?: string }> =
+      id.includes('coffee') || id === 'level1_coffee' || id === 'level2_speed'
+        ? [
+            { geomHints: ['cup'], label: isTag ? 'Tag #0' : 'cup', score: isTag ? undefined : 0.96, color: '#84cc16' },
+            { geomHints: ['pod'], label: isTag ? 'Tag #1' : 'pod', score: isTag ? undefined : 0.92, color: '#38bdf8' },
+          ]
+        : id.includes('pcb') || id === 'level3_pcb' || id === 'level4_inspection'
+          ? [{ geomHints: ['pcb'], label: isTag ? 'AprilTag #0' : 'pcb', score: isTag ? undefined : 0.97, color: '#84cc16' }]
+          : id.includes('screw')
+            ? [{ geomHints: ['screw'], label: isTag ? 'Tag #0' : 'screw', score: isTag ? undefined : 0.94, color: '#facc15' }]
+            : [{ geomHints: ['cube', 'block', 'target', 'object'], label: isTag ? 'Tag #0' : 'cube', score: isTag ? undefined : 0.95, color: '#84cc16' }];
+
+    const preview = this.viewport.captureWristVisionPreview(160, targets);
+    if (preview) {
+      this.pip.paintVisionFrame(preview.frame, preview.boxes);
+    }
   }
 
   private pushParamPreview(): void {
@@ -2314,6 +2374,7 @@ class App {
     this.lastSnap = snap;
     this.viewport.updateSnapshot(snap);
     if (snap.policyDebug) this.pip.setDebug(snap.policyDebug);
+    this.refreshVisionPip(false);
     if (!isLevel(this.spec) && this.running) {
       const snapWithBlock = snap as SimSnapshot & {
         blockProgress?: { blockIndex?: number };

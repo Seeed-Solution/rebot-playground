@@ -176,6 +176,7 @@ export class Viewport3D {
   private wristRenderTarget: THREE.WebGLRenderTarget | null = null;
   private wristPixels: Uint8Array | null = null;
   private policyFrameListener: ((frame: Uint8Array) => void) | null = null;
+  private dualPolicyFrameListener: ((left: Uint8Array, right: Uint8Array, size: number) => void) | null = null;
 
   private meshes = new Map<number, THREE.Mesh>();
   private raw: RawGeom[] = [];
@@ -1291,6 +1292,10 @@ export class Viewport3D {
     this.policyFrameListener = cb;
   }
 
+  public onDualPolicyFrame(cb: ((left: Uint8Array, right: Uint8Array, size: number) => void) | null): void {
+    this.dualPolicyFrameListener = cb;
+  }
+
   /** Renders policy_cam synchronously and returns a top-row-first 64×64 RGBA frame. */
   public capturePolicyCamFrame(): Uint8Array {
     const flipped = this.renderPolicyFrame();
@@ -1455,6 +1460,123 @@ export class Viewport3D {
   }
 
   /**
+   * Renders a visually-styled wrist reCamera preview (160×160, fovy=44°) and projects matching scene
+   * target geoms into normalized [0..1] detection bounding boxes for the PiP overlay.
+   */
+  public captureWristVisionPreview(
+    size = 160,
+    targets: ReadonlyArray<{ geomHints: string[]; label: string; score?: number; color?: string }> = []
+  ): {
+    frame: Uint8Array;
+    boxes: Array<{ x: number; y: number; w: number; h: number; label: string; score?: number; color?: string }>;
+  } | null {
+    const direct = this.raw.find((g) => g.meta.name.includes('end_link') || g.meta.name.includes('wrist_cam'));
+    const palm = this.raw.find((g) => g.meta.bodyName === 'end_link' && g.meta.name.includes('palm'));
+    const housing = this.raw.find((g) => g.meta.bodyName === 'end_link' && g.meta.name.includes('motor_housing'));
+    const mount = direct
+      ? { obj: direct.mesh, offsetX: 0 }
+      : palm
+        ? { obj: palm.mesh, offsetX: 0.08995 }
+        : housing
+          ? { obj: housing.mesh, offsetX: 0.13 }
+          : { obj: this.robotVisual?.getLink('end_link') ?? this.robotVisual?.getLink('Moving_Jaw') ?? null, offsetX: 0 };
+    if (!this.positionWristCameraFromObject(mount.obj, mount.offsetX)) {
+      return null;
+    }
+
+    const { target, pixels } = this.ensureWristRenderTarget(size);
+    const prevFov = this.wristCamera.fov;
+    const hideList: THREE.Object3D[] = [this.keepoutGroup, this.triad, this.actualTrailLine];
+    if (this.ghostLine) hideList.push(this.ghostLine);
+    if (this.idealRefLine) hideList.push(this.idealRefLine);
+    const prevVis = hideList.map((o) => o.visible);
+
+    try {
+      this.wristCamera.fov = 44;
+      this.wristCamera.aspect = 1;
+      this.wristCamera.updateProjectionMatrix();
+      this.wristCamera.updateMatrixWorld(true);
+      hideList.forEach((o) => (o.visible = false));
+
+      const r = this.renderer;
+      r.setRenderTarget(target);
+      r.clear();
+      r.render(this.scene, this.wristCamera);
+      r.readRenderTargetPixels(target, 0, 0, size, size, pixels);
+      r.setRenderTarget(null);
+    } finally {
+      hideList.forEach((o, i) => (o.visible = prevVis[i]));
+      this.wristCamera.fov = prevFov;
+      this.wristCamera.updateProjectionMatrix();
+    }
+
+    const rowBytes = size * 4;
+    const flipped = new Uint8Array(size * size * 4);
+    for (let row = 0; row < size; row++) {
+      flipped.set(pixels.subarray(row * rowBytes, (row + 1) * rowBytes), (size - 1 - row) * rowBytes);
+    }
+
+    // Project target geoms' 3D bounding boxes through wristCamera into normalized [0..1] image coords
+    const boxes: Array<{ x: number; y: number; w: number; h: number; label: string; score?: number; color?: string }> = [];
+    this.wristCamera.fov = 44;
+    this.wristCamera.updateProjectionMatrix();
+    this.wristCamera.updateMatrixWorld(true);
+    const v = new THREE.Vector3();
+    for (const spec of targets) {
+      const g = this.raw.find((item) => {
+        const nm = (item.meta.name || '').toLowerCase();
+        const bn = (item.meta.bodyName || '').toLowerCase();
+        return spec.geomHints.some((h) => nm.includes(h) || bn.includes(h));
+      });
+      if (!g) continue;
+      g.mesh.updateWorldMatrix(true, false);
+      const sx = Math.max(0.014, g.meta.size?.[0] ?? 0.025);
+      const sy = Math.max(0.014, g.meta.size?.[1] ?? sx);
+      const sz = Math.max(0.014, g.meta.size?.[2] ?? sx);
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      let inFront = 0;
+      for (const dx of [-sx, sx]) {
+        for (const dy of [-sy, sy]) {
+          for (const dz of [-sz, sz]) {
+            v.set(dx, dy, dz).applyMatrix4(g.mesh.matrixWorld);
+            const camLocal = v.clone().applyMatrix4(this.wristCamera.matrixWorldInverse);
+            if (camLocal.z < -0.02) inFront++;
+            v.project(this.wristCamera);
+            const nx = (v.x + 1) * 0.5;
+            const ny = (1 - v.y) * 0.5;
+            if (nx < minX) minX = nx;
+            if (nx > maxX) maxX = nx;
+            if (ny < minY) minY = ny;
+            if (ny > maxY) maxY = ny;
+          }
+        }
+      }
+      if (inFront >= 4 && maxX > 0.02 && minX < 0.98 && maxY > 0.02 && minY < 0.98) {
+        const pad = 0.025;
+        const x0 = Math.max(0.01, minX - pad);
+        const y0 = Math.max(0.01, minY - pad);
+        const x1 = Math.min(0.99, maxX + pad);
+        const y1 = Math.min(0.99, maxY + pad);
+        if (x1 - x0 >= 0.06 && y1 - y0 >= 0.06) {
+          boxes.push({
+            x: x0,
+            y: y0,
+            w: x1 - x0,
+            h: y1 - y0,
+            label: spec.label,
+            score: spec.score,
+            color: spec.color,
+          });
+        }
+      }
+    }
+    this.wristCamera.fov = prevFov;
+    this.wristCamera.updateProjectionMatrix();
+
+    return { frame: flipped, boxes };
+  }
+
+  /**
    * Renders both `L_wrist` (`L_end_link`) and `R_wrist` (`R_end_link`) at `fovy=48.0°` using `this.raw`
    * flat-shaded geoms, returning a typed `DualCameraFramePayload` with separate `left` and `right`
    * top-row-first RGBA frames, or `null` if either wrist mount is missing or degenerate.
@@ -1547,6 +1669,7 @@ export class Viewport3D {
       this.wristCamera.updateProjectionMatrix();
     }
 
+    this.dualPolicyFrameListener?.(left, right, size);
     return { kind: 'dual', width: size, height: size, left, right };
   }
 

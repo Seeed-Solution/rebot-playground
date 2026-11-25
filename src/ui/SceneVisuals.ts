@@ -3087,7 +3087,7 @@ export class SceneVisuals {
     const sock = byName.get('socket_housing');
     add('socket_housing', (m) => {
       const hy = m.size[1] || 0.017;
-      const front = -hy - 0.015; // Extended +6 mm so plug pins & nose visibly seat deep inside the receptacle at mateDist <= 6 mm
+      const front = -hy - 0.021; // Extended so the receptacle completely swallows all 4 gold pins & overlaps the insulator nose when mated
       const g = new THREE.Group();
       const boreR = 0.0068;
       const mouthR = 0.0092;
@@ -3143,13 +3143,13 @@ export class SceneVisuals {
       knurl(g, 0.0106, 0.005, -hy + 0.0225, 40, silver);
       g.add(mesh(cylY(0.0101, 0.0058, 64), orange, 0, hy - 0.0050, 0));
       g.add(mesh(cylY(0.0102, 0.0012, 64), yellow, 0, hy - 0.0015, 0));
-      // insulator nose with the alignment key rib at +Z (extended +3.5 mm for deep visual engagement)
+      // insulator nose with the alignment key rib at +Z
       const noseY0 = hy - 0.0015 + 0.0006;
-      const noseY1 = hy + 0.010;
+      const noseY1 = hy + 0.011;
       g.add(mesh(latheY([[0.0001, noseY0], [0.0060, noseY0], [0.0060, noseY1 - 0.0005], [0.0056, noseY1], [0.0001, noseY1]], 64), insulator));
       g.add(mesh(b.geo(rbox(0.0018, noseY1 - noseY0 - 0.0006, 0.0012, 0.0004, 2)), silver, 0, (noseY0 + noseY1) / 2, 0.0063));
       // 4 gold-plated contact pins
-      const pinLen = 0.0095;
+      const pinLen = 0.007;
       const pin = b.geo(new THREE.CapsuleGeometry(0.0007, pinLen - 0.0014, 6, 18));
       const coll = cylY(0.0011, 0.0008, 20);
       for (let k = 0; k < 4; k++) {
@@ -3175,13 +3175,16 @@ export class SceneVisuals {
       if (chain.length < 2) return;
       for (const s of segs) hide(s.name);
       const pts = chain.map((m) => new THREE.Vector3(...m.pos!));
-      if (end?.pos) pts.push(new THREE.Vector3(...end.pos));
+      if (end?.pos) {
+        // Two coaxial end points: boot tip exit + buried deep inside the rubber boot core so the tube never looks cut off.
+        pts.push(new THREE.Vector3(...end.pos), new THREE.Vector3(...end.pos));
+      }
       let len = 0;
       for (let i = 1; i < pts.length; i++) len += pts[i].distanceTo(pts[i - 1]);
       const radius = Math.max(0.0025, segs[0]?.size[0] ?? 0.0034) * 1.03;
       const braid = this.harnessBraidTexture(accent, accent2);
       const mat = phys({ map: braid, bumpMap: braid, bumpScale: 0.8, roughness: 0.55, metalness: 0.35, sheen: 0.3, sheenColor: new THREE.Color(0xffffff) });
-      const c = this.createCableTube(`${side}_harness_tube`, chain.map((m) => m.id), pts, end ? end.id : -1, end ? (end.size[1] || 0.017) + 0.013 : 0, radius, mat, Math.max(8, Math.round(len / 0.009)), 180, 16);
+      const c = this.createCableTube(`${side}_harness_tube`, chain.map((m) => m.id), pts, end ? end.id : -1, end ? end.size[1] || 0.017 : 0, radius, mat, Math.max(8, Math.round(len / 0.009)), 180, 16);
       // crimp ferrules + coloured heat-shrink ID sleeve riding the tube
       const ferrule = (): THREE.Group => {
         const f = new THREE.Group();
@@ -3381,13 +3384,24 @@ export class SceneVisuals {
       const py = gp[i * 3 + 1];
       const pz = gp[i * 3 + 2];
       // plug local Y axis in world = matrix column 1; the cable enters on the face nearer the previous segment
-      const ax = gm[o + 1] * c.plugHalfY;
-      const ay = gm[o + 4] * c.plugHalfY;
-      const az = gm[o + 7] * c.plugHalfY;
+      const uyx = gm[o + 1];
+      const uyy = gm[o + 4];
+      const uyz = gm[o + 7];
+      const ax = uyx * c.plugHalfY;
+      const ay = uyy * c.plugHalfY;
+      const az = uyz * c.plugHalfY;
       const dPlus = (px + ax - prev.x) ** 2 + (py + ay - prev.y) ** 2 + (pz + az - prev.z) ** 2;
       const dMinus = (px - ax - prev.x) ** 2 + (py - ay - prev.y) ** 2 + (pz - az - prev.z) ** 2;
       const s = dPlus <= dMinus ? 1 : -1;
-      c.pts[c.pts.length - 1].set(px + s * ax, py + s * ay, pz + s * az);
+      if (c.pts.length >= c.ids.length + 2) {
+        // Coaxial 2-point boot entry: pass straight through the rubber boot tip (+14 mm) and terminate buried inside (+2 mm).
+        const tipDist = c.plugHalfY + 0.014;
+        const coreDist = c.plugHalfY + 0.002;
+        c.pts[c.pts.length - 2].set(px + s * uyx * tipDist, py + s * uyy * tipDist, pz + s * uyz * tipDist);
+        c.pts[c.pts.length - 1].set(px + s * uyx * coreDist, py + s * uyy * coreDist, pz + s * uyz * coreDist);
+      } else {
+        c.pts[c.pts.length - 1].set(px + s * ax, py + s * ay, pz + s * az);
+      }
     }
     this.fillCableTube(c);
   }

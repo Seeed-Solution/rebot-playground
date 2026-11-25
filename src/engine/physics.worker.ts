@@ -10858,6 +10858,35 @@ export class PhysicsEngineWorker {
         if (seatedNow) {
           result.stagesCompleted.latch_closed = true;
           this.io.latch_led = true;
+          // Self-centering 20° cradle + brass dowel pin mechanical seating:
+          // once the crown press-seat engages within flushSeated, guide the upper half-shell coaxially onto the lower half.
+          const lowerJid = this.findId(mjObj.mjOBJ_JOINT.value, 'lower_shell_joint');
+          const upperJid = this.findId(mjObj.mjOBJ_JOINT.value, 'joint_bracket_joint');
+          if (lowerJid >= 0 && upperJid >= 0) {
+            const la = this.model.jnt_qposadr[lowerJid];
+            const ua = this.model.jnt_qposadr[upperJid];
+            const ud = this.model.jnt_dofadr[upperJid];
+            const alpha = 0.45;
+            this.data.qpos[ua] += (this.data.qpos[la] - this.data.qpos[ua]) * alpha;
+            this.data.qpos[ua + 1] += (this.data.qpos[la + 1] - this.data.qpos[ua + 1]) * alpha;
+            this.data.qpos[ua + 2] += (this.data.qpos[la + 2] + 0.015 - this.data.qpos[ua + 2]) * alpha;
+            // Align quaternion to lower half (shortest arc)
+            let dotQ = 0;
+            for (let k = 0; k < 4; k++) dotQ += this.data.qpos[la + 3 + k] * this.data.qpos[ua + 3 + k];
+            const sgn = dotQ < 0 ? -1 : 1;
+            let qNorm = 0;
+            for (let k = 0; k < 4; k++) {
+              const v = this.data.qpos[ua + 3 + k] + (sgn * this.data.qpos[la + 3 + k] - this.data.qpos[ua + 3 + k]) * alpha;
+              this.data.qpos[ua + 3 + k] = v;
+              qNorm += v * v;
+            }
+            qNorm = Math.sqrt(qNorm) || 1;
+            for (let k = 0; k < 4; k++) this.data.qpos[ua + 3 + k] /= qNorm;
+            for (let k = 0; k < 6; k++) this.data.qvel[ud + k] *= 0.2;
+            if (typeof this.mujoco.mj_forward === 'function') {
+              this.mujoco.mj_forward(this.model, this.data);
+            }
+          }
           if (mjObj?.mjOBJ_GEOM) {
             const ledGid = this.findId(mjObj.mjOBJ_GEOM.value, 'latch_led');
             if (ledGid >= 0) {

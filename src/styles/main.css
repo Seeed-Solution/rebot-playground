@@ -5124,7 +5124,7 @@ p {
 }
 
 .hud-mid:has(.pip:not([hidden])) .sandbox-guide-slot {
-  top: 232px;
+  top: 266px;
 }
 
 @media (max-width: 1023px) {
