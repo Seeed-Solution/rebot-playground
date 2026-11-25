@@ -721,7 +721,7 @@ export const EXTENDED_LEVELS: ExtendedLevelSpec[] = [
       'Select Thin Compliant Tips and ONNX Visual Servo to run the trained ACT-lite policy.',
     ],
     bundlePath: './bundles/template_module_assembly/bundle.json',
-    unlockedSlots: ['tool', 'vision', 'motion'],
+    unlockedSlots: ['tool', 'vision', 'motion', 'safety'],
     autoOpenSlot: 'tool',
     initialConfig: {
       programId: 'level8_assembly',
@@ -813,7 +813,7 @@ export const EXTENDED_LEVELS: ExtendedLevelSpec[] = [
       'Select Thin Compliant Tips and ONNX Visual Servo to run the 14-DOF dual-arm ACT-lite policy.',
     ],
     bundlePath: './bundles/template_dual_cable/bundle.json',
-    unlockedSlots: ['tool', 'vision'],
+    unlockedSlots: ['tool', 'vision', 'motion', 'safety'],
     autoOpenSlot: 'tool',
     initialConfig: {
       programId: 'level9_dual_cable',

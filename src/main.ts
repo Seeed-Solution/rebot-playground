@@ -91,7 +91,7 @@ import { getLang, onLangChange, pick, t } from './i18n/index.ts';
 import { Viewport3D, type KeepoutBox } from './ui/Viewport3D.ts';
 import { Header, type AppMode } from './ui/Header.ts';
 import { ALL_CONTROLS, buildSlotControls, resolveCompatibleBundleTools, resolveToolDisplayLabel } from './ui/Controls.ts';
-import { LoadoutDeck, SLOT_IDS, slotTitle } from './ui/LoadoutDeck.ts';
+import { LoadoutDeck, SLOT_IDS, isActPolicyScene, slotTitle } from './ui/LoadoutDeck.ts';
 import { visionBadge } from './ui/VisionPanel.ts';
 import { buildSandboxWorkbench, type SandboxWorkbenchTab } from './ui/SandboxWorkbench.ts';
 import { buildSandboxSceneBar } from './ui/SandboxSceneBar.ts';
@@ -123,6 +123,8 @@ const GHOST_KEYS: Array<keyof JobRunConfig> = [
   'sandboxScene',
   'sandboxBlocks',
   'pathMode',
+  'actReplanEvery',
+  'actEnsembleK',
 ];
 const PROGRESS_KEY = 'cyclops_progress';
 const BATCH_RUNS = 10;
@@ -3142,6 +3144,23 @@ class App {
     if (ctl.collisionGuard) safety.push(`${t('badgeGuard')}${mark(c.collisionGuard)}`);
     if (!isLevel4Focus && ctl.ngSorting) safety.push(`${t('badgeNg')}${mark(c.ngSorting)}`);
     if (ctl.policyToggle) safety.push(`${t('badgePolicy')}${mark(c.policyEnabled)}`);
+    if (isActPolicyScene(this.spec.id)) {
+      const actOn = c.policyEnabled !== false && c.visionPreset === 'closed_loop';
+      const replan = Math.max(1, Math.round(c.actReplanEvery ?? 4));
+      const ensK = c.actEnsembleK ?? 0.01;
+      const isDual = this.spec.id === 'level9_dual_cable' || this.spec.id === 'template_dual_cable';
+      return {
+        tool: toolBadge,
+        vision: actOn
+          ? pick(isDual ? 'ACT-lite · 双臂 14-DOF' : 'ACT-lite · 24步块', isDual ? 'ACT-lite · 14-DOF' : 'ACT-lite · 24-step')
+          : pick('传统规则盲抓', 'Blind Waypoints'),
+        motion: pick(`重规划 ${replan}步 · k=${ensK}`, `Replan ${replan} · k=${ensK}`),
+        safety: pick(
+          `armd 防撞${mark(c.collisionGuard)} · 限位${mark(c.keepoutActive)}`,
+          `armd Guard${mark(c.collisionGuard)} · Limits${mark(c.keepoutActive)}`
+        ),
+      };
+    }
     return {
       tool: toolBadge,
       vision: visionBadge(c),
@@ -3151,7 +3170,13 @@ class App {
   }
 
   private renderDeck(): void {
-    this.deck.render({ unlocked: this.unlockedSlots(), open: this.openSlot, faults: this.faultSlots(), badges: this.slotBadges() });
+    this.deck.render({
+      unlocked: this.unlockedSlots(),
+      open: this.openSlot,
+      faults: this.faultSlots(),
+      badges: this.slotBadges(),
+      actMode: isActPolicyScene(this.spec.id),
+    });
   }
 
   private setSlotOpen(slot: LoadoutSlotId | null, returnFocus: boolean, focusInside = false): void {
@@ -3213,7 +3238,7 @@ class App {
       }
     }
     this.slotPopover.dataset.slot = slot;
-    this.slotTitleEl.textContent = slotTitle(slot);
+    this.slotTitleEl.textContent = slotTitle(slot, isActPolicyScene(this.spec.id));
     this.slotCloseBtn.setAttribute('aria-label', t('slotClose'));
     this.slotCloseBtn.title = t('slotClose');
     this.slotBody.replaceChildren(

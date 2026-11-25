@@ -548,6 +548,8 @@ export interface JobRunConfig {
   requiredHardwareIo?: string[];
   pathMode?: 'bypass' | 'direct_high';
   onNg?: 'sort_ng' | 'drop_stop' | 'hold_only';
+  actReplanEvery?: number;
+  actEnsembleK?: number;
 }
 
 export interface LevelControls {

@@ -10534,8 +10534,13 @@ export class PhysicsEngineWorker {
     const myGen = this.runGeneration;
     const manifest: any = this.currentBundle?.policy_manifest || {};
     const chunkCfg = manifest.chunking || {};
-    const replanEvery = Math.max(1, Number(chunkCfg.replan_every ?? 2));
-    const ensembleK = Number(chunkCfg.temporal_ensemble_k ?? 0.01);
+    const cfgReplan = Number(this.currentConfig?.actReplanEvery);
+    const replanEvery = Math.max(
+      1,
+      Math.min(16, Number.isFinite(cfgReplan) && cfgReplan >= 1 ? Math.round(cfgReplan) : Number(chunkCfg.replan_every ?? 4))
+    );
+    const cfgK = Number(this.currentConfig?.actEnsembleK);
+    const ensembleK = Number.isFinite(cfgK) && cfgK > 0 ? Math.min(1.0, Math.max(0.001, cfgK)) : Number(chunkCfg.temporal_ensemble_k ?? 0.01);
     const maxSteps = 340;
     const substepsPerStep = Math.max(1, Math.round(0.05 / (this.model?.opt?.timestep || 0.002)));
 
@@ -10689,8 +10694,13 @@ export class PhysicsEngineWorker {
   ): Promise<EpisodeRunResult> {
     const manifest: any = this.currentBundle?.policy_manifest || {};
     const chunkCfg = manifest.chunking || {};
-    const replanEvery = Math.max(1, Number(chunkCfg.replan_every ?? 2));
-    const ensembleK = Number(chunkCfg.temporal_ensemble_k ?? 0.01);
+    const cfgReplan = Number(this.currentConfig?.actReplanEvery);
+    const replanEvery = Math.max(
+      1,
+      Math.min(16, Number.isFinite(cfgReplan) && cfgReplan >= 1 ? Math.round(cfgReplan) : Number(chunkCfg.replan_every ?? 4))
+    );
+    const cfgK = Number(this.currentConfig?.actEnsembleK);
+    const ensembleK = Number.isFinite(cfgK) && cfgK > 0 ? Math.min(1.0, Math.max(0.001, cfgK)) : Number(chunkCfg.temporal_ensemble_k ?? 0.01);
     const maxSteps = 340;
     const substepsPerStep = Math.max(1, Math.round(0.05 / (this.model?.opt?.timestep || 0.002)));
 

@@ -21,7 +21,8 @@ import {
 import { validatePackId } from '../engine/sandboxSpec.ts';
 import { pick, t, type StringKey } from '../i18n/index.ts';
 import { el, fmt } from './dom.ts';
-import { computeDynamicClearance, computeEffectiveLinearSpeedMps } from '../engine/levels.ts';
+import { computeDynamicClearance, computeEffectiveLinearSpeedMps, presetToPipeline } from '../engine/levels.ts';
+import { isActPolicyScene } from './LoadoutDeck.ts';
 import { buildVisionPanel, servoPatch } from './VisionPanel.ts';
 
 export const ALL_CONTROLS: Required<LevelControls> = {
@@ -981,6 +982,332 @@ function toolPanel(o: ControlsOptions): HTMLElement[] {
   ];
 }
 
+/* ------------------------------------------------------------- ACT Policy Panels (L7/L8) */
+
+function buildActParadigmPanel(o: ControlsOptions): HTMLElement[] {
+  const isDual = o.sceneId === 'level9_dual_cable' || o.sceneId === 'template_dual_cable';
+  const actOn = o.config.policyEnabled !== false && o.config.visionPreset === 'closed_loop';
+
+  const makeCard = (
+    testid: string,
+    active: boolean,
+    title: string,
+    desc: string,
+    memLabel: string,
+    onClick: () => void
+  ) => {
+    const b = el(
+      'button',
+      {
+        type: 'button',
+        class: `logic-card ${active ? 'is-on' : ''}`,
+        'data-testid': testid,
+        'aria-pressed': String(active),
+        style:
+          `display:flex; flex-direction:column; gap:5px; text-align:left; padding:10px 11px; border-radius:10px; cursor:pointer; ` +
+          (active
+            ? 'background:rgba(36, 174, 134, 0.14); border:1px solid rgba(56, 211, 159, 0.65); color:#eaf6f0;'
+            : 'background:rgba(255, 255, 255, 0.03); border:1px solid rgba(255, 255, 255, 0.10); color:rgba(226, 232, 240, 0.85);'),
+      },
+      [
+        el('div', { style: 'font-size:12.5px; font-weight:600; line-height:1.3;' }, [title]),
+        el('div', { style: 'font-size:11px; line-height:1.45; opacity:0.82;' }, [desc]),
+        el('div', { class: 'mono', style: `font-size:11px; margin-top:auto; padding-top:4px; color:${active ? '#5be8b5' : 'rgba(148,163,184,0.85)'};` }, [memLabel]),
+      ]
+    );
+    b.disabled = o.disabled;
+    b.addEventListener('click', onClick);
+    return b;
+  };
+
+  const blindCard = makeCard(
+    'act-mode-blind',
+    !actOn,
+    pick('传统规则点位（盲抓对照）', 'Rigid Waypoints (Baseline)'),
+    pick(
+      isDual
+        ? '固定点位无法感知自由下垂的柔性线束形变与空中重力偏摆，对插必然偏移。'
+        : '固定点位无法感知随机偏航的双曲面波浪企口，直接下压会错位卡滞。',
+      isDual
+        ? 'Fixed waypoints cannot track dangling flexible harness sag or mid-air deflection.'
+        : 'Fixed waypoints cannot align randomized double-curved wave-seam shells.'
+    ),
+    '29.5 MB',
+    () =>
+      o.onChange(
+        {
+          visionPreset: 'blind',
+          visionPipeline: presetToPipeline('blind'),
+          policyEnabled: false,
+        },
+        true
+      )
+  );
+
+  const actCard = makeCard(
+    'act-mode-policy',
+    actOn,
+    pick(
+      isDual ? 'ACT-lite 端到端策略（双臂 14-DOF）' : 'ACT-lite 端到端策略（单臂 7-DOF）',
+      isDual ? 'ACT-lite End-to-End Policy (14-DOF)' : 'ACT-lite End-to-End Policy (7-DOF)'
+    ),
+    pick(
+      isDual
+        ? '双 48° 腕部 reCamera 共享 MobileNetV3 INT8 视觉编码 → 24 步双臂联合动作块，实时空中闭环盲插。'
+        : '腕部 reCamera 驱动 MobileNetV3 INT8 编码 → 24 步平滑动作块，连续完成入座、对扣与压紧。',
+      isDual
+        ? 'Dual 48° wrist reCameras share a MobileNetV3 INT8 encoder -> 24-step 14-DOF action chunks for mid-air mating.'
+        : 'Wrist reCamera drives MobileNetV3 INT8 -> 24-step smooth action chunks through seat, mate & press.'
+    ),
+    isDual ? '38.4 MB' : '36.8 MB',
+    () =>
+      o.onChange(
+        {
+          visionPreset: 'closed_loop',
+          visionPipeline: presetToPipeline('closed_loop'),
+          policyEnabled: true,
+        },
+        true
+      )
+  );
+
+  const encMb = actOn ? (isDual ? 4.9 : 3.3) : 0;
+  const rmlpMb = actOn ? 4.0 : 0;
+  const totalMb = 21.5 + 8.0 + encMb + rmlpMb;
+  const pct = (mb: number) => `${Math.min(100, (mb / 62.9) * 100).toFixed(1)}%`;
+
+  const ionBar = el('div', { class: 'ion-card', 'data-testid': 'act-ion-budget' }, [
+    el('div', { class: 'ion-head' }, [
+      el('span', { class: 'ion-title' }, [pick('SG2002 1 TOPS 端侧部署内存', 'SG2002 1 TOPS Edge Memory')]),
+      el('span', { class: 'ion-val mono' }, [`${totalMb.toFixed(1)} / 62.9 MB`]),
+    ]),
+    el('div', { class: 'ion-track' }, [
+      el('div', { class: 'ion-seg ion-base', style: `width:${pct(21.5)}` }),
+      el('div', { class: 'ion-seg ion-guard', style: `width:${pct(8.0)}` }),
+      ...(encMb > 0 ? [el('div', { class: 'ion-seg ion-det', style: `width:${pct(encMb)}` })] : []),
+      ...(rmlpMb > 0 ? [el('div', { class: 'ion-seg ion-pol', style: `width:${pct(rmlpMb)}` })] : []),
+    ]),
+    el('div', { class: 'ion-legend mono' }, [
+      pick(
+        actOn
+          ? `基础运行时 21.5 · armd 护栏 8.0 · 视觉编码 INT8 ${encMb.toFixed(1)} · RMLP 动作块头 ${rmlpMb.toFixed(1)}（剩余 ${(62.9 - totalMb).toFixed(1)} MB）`
+          : `基础运行时 21.5 · armd 护栏 8.0 · 未启用策略（剩余 ${(62.9 - totalMb).toFixed(1)} MB）`,
+        actOn
+          ? `Base 21.5 · armd Guard 8.0 · Vision INT8 ${encMb.toFixed(1)} · RMLP Head ${rmlpMb.toFixed(1)} (${(62.9 - totalMb).toFixed(1)} MB free)`
+          : `Base 21.5 · armd Guard 8.0 · Policy off (${(62.9 - totalMb).toFixed(1)} MB free)`
+      ),
+    ]),
+  ]);
+
+  const pipelineFold = el('details', { class: 'ctl-fold', 'data-testid': 'act-pipeline-fold' }, [
+    el('summary', { class: 'ctl-fold-sum' }, [
+      el('span', { class: 'ctl-fold-label' }, [
+        pick('ACT 端到端数据流透视（无手工过渡点）', 'ACT End-to-End Pipeline (No Hand-Coded Waypoints)'),
+      ]),
+    ]),
+    el('div', { class: 'ctl-fold-body' }, [
+      el('p', { class: 'ctl-hint mono', style: 'margin:0; line-height:1.6;' }, [
+        pick(
+          isDual
+            ? '双腕部 reCamera (224×224 ×2) → 共享 MobileNetV3-Small INT8 + SpatialSoftmax (256-d) → 拼接 14-DOF 关节状态 → RMLP 动作块头 (24×14) → 指数时序集成 → armd 底层防碰撞护栏 → 14 轴伺服。'
+            : '腕部 reCamera (224×224) → MobileNetV3-Small INT8 + SpatialSoftmax (128-d) → 拼接 7-DOF 关节状态 → RMLP 动作块头 (24×7) → 指数时序集成 → armd 底层防碰撞护栏 → 7 轴伺服。',
+          isDual
+            ? 'Dual Wrist reCamera (224x224 x2) -> Shared MobileNetV3 INT8 + SpatialSoftmax (256-d) + 14-DOF state -> RMLP Head (24x14) -> Temporal Ensemble -> armd Guard -> 14-DOF Servos.'
+            : 'Wrist reCamera (224x224) -> MobileNetV3 INT8 + SpatialSoftmax (128-d) + 7-DOF state -> RMLP Head (24x7) -> Temporal Ensemble -> armd Guard -> 7-DOF Servos.'
+        ),
+      ]),
+    ]),
+  ]);
+
+  return [
+    el('div', { class: 'ctl' }, [
+      el('div', { style: 'display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:10px;' }, [blindCard, actCard]),
+      ionBar,
+      pipelineFold,
+    ]),
+  ];
+}
+
+function buildActParamsPanel(o: ControlsOptions): HTMLElement[] {
+  const curReplan = Math.max(1, Math.round(o.config.actReplanEvery ?? 4));
+  const curK = o.config.actEnsembleK ?? 0.01;
+
+  const replanOpts: { v: number; zh: string; en: string }[] = [
+    { v: 2, zh: '2 步 · 高灵敏', en: '2 steps · High Freq' },
+    { v: 4, zh: '4 步 · 推荐平衡', en: '4 steps · Balanced' },
+    { v: 8, zh: '8 步 · 低算力', en: '8 steps · Low CPU' },
+  ];
+  const kOpts: { v: number; zh: string; en: string }[] = [
+    { v: 0.01, zh: '0.01 · 柔和平均', en: '0.01 · Smooth' },
+    { v: 0.05, zh: '0.05 · 均衡响应', en: '0.05 · Balanced' },
+    { v: 0.15, zh: '0.15 · 快速跟踪', en: '0.15 · Fast' },
+  ];
+
+  const makeSegRow = (
+    testidPrefix: string,
+    opts: { v: number; zh: string; en: string }[],
+    current: number,
+    onPick: (v: number) => void
+  ) =>
+    el(
+      'div',
+      { style: 'display:grid; grid-template-columns:repeat(3,1fr); gap:6px; margin-top:6px;' },
+      opts.map((opt) => {
+        const active = Math.abs(current - opt.v) < 1e-4;
+        const b = el(
+          'button',
+          {
+            type: 'button',
+            class: `glass-btn ${active ? 'btn-primary' : ''}`,
+            'data-testid': `${testidPrefix}-${opt.v}`,
+            'aria-pressed': String(active),
+            style: 'font-size:11.5px; padding:6px 8px; justify-content:center;',
+          },
+          [pick(opt.zh, opt.en)]
+        );
+        b.disabled = o.disabled;
+        b.addEventListener('click', () => onPick(opt.v));
+        return b;
+      })
+    );
+
+  return [
+    el('div', { class: 'ctl', 'data-testid': 'act-replan-card' }, [
+      el('div', { class: 'ctl-head' }, [
+        el('span', { class: 'ctl-label' }, [pick('重规划步长 (replan_every)', 'Replan Stride (replan_every)')]),
+        el('span', { class: 'ctl-val mono' }, [pick(`${curReplan} 步 (${(curReplan * 0.05).toFixed(2)} s)`, `${curReplan} steps (${(curReplan * 0.05).toFixed(2)} s)`)]),
+      ]),
+      el('p', { class: 'ctl-hint' }, [
+        pick(
+          '每执行多少步重新抓取腕部画面跑一次 ONNX 推理。步长越小视觉纠偏越快，步长越大端侧算力占用越低。',
+          'How many 20 Hz control steps before capturing a fresh wrist frame and running ONNX inference.'
+        ),
+      ]),
+      makeSegRow('act-replan', replanOpts, curReplan, (v) => o.onChange({ actReplanEvery: v }, true)),
+    ]),
+    el('div', { class: 'ctl', 'data-testid': 'act-ensemble-card' }, [
+      el('div', { class: 'ctl-head' }, [
+        el('span', { class: 'ctl-label' }, [pick('时序集成平滑系数 (temporal_ensemble_k)', 'Temporal Ensemble Decay (k)')]),
+        el('span', { class: 'ctl-val mono' }, [`k = ${curK}`]),
+      ]),
+      el('p', { class: 'ctl-hint' }, [
+        pick(
+          '对重叠预测的 24 步动作块做指数加权平均：k 越小轨迹越柔顺，k 越大越贴近最新一帧推理。',
+          'Exponential weight decay across overlapping 24-step chunks: lower k is smoother, higher k reacts faster.'
+        ),
+      ]),
+      makeSegRow('act-ensemble', kOpts, curK, (v) => o.onChange({ actEnsembleK: v }, true)),
+    ]),
+    el('div', { class: 'ctl' }, [
+      el('p', { class: 'ctl-hint mono', style: 'margin:0; opacity:0.85;' }, [
+        pick(
+          '控制周期 20 Hz · 动作块 24 步 (1.20 s) · 浏览器实时 ONNX Runtime (WASM)',
+          'Control 20 Hz · Chunk 24 steps (1.20 s) · Live Browser ONNX Runtime (WASM)'
+        ),
+      ]),
+    ]),
+  ];
+}
+
+function buildActGuardPanel(o: ControlsOptions): HTMLElement[] {
+  const isDual = o.sceneId === 'level9_dual_cable' || o.sceneId === 'template_dual_cable';
+  const nodes: HTMLElement[] = [
+    el('div', { class: 'ctl', 'data-testid': 'act-guard-arch' }, [
+      el('div', { class: 'ctl-head' }, [
+        el('span', { class: 'ctl-label' }, [pick('分层安全架构：策略层 × 底层固件', 'Layered Safety: Policy × Firmware')]),
+        el('span', { class: 'ctl-val mono' }, ['armd']),
+      ]),
+      el('p', { class: 'ctl-hint', style: 'margin:4px 0 0;' }, [
+        pick(
+          isDual
+            ? '上层 ACT-lite 输出 14 轴柔顺动作块，底层 armd 固件独立兜底双臂互撞检测、关节限位与力矩急停，无需手工编写传统规则分支。'
+            : '上层 ACT-lite 输出 7 轴端到端动作块，底层 armd 固件独立兜底接触防撞、关节限位与电子围栏，无需手工编写传统规则分支。',
+          isDual
+            ? 'ACT-lite outputs 14-DOF compliant chunks while armd firmware independently enforces inter-arm collision, joint limits, and torque guards.'
+            : 'ACT-lite outputs 7-DOF end-to-end chunks while armd firmware independently enforces collision, joint limits, and keep-out bounds.'
+        ),
+      ]),
+    ]),
+  ];
+  const makeGuardToggle = (
+    testid: string,
+    title: string,
+    tag: string,
+    on: boolean,
+    onDesc: string,
+    offDesc: string,
+    onToggle: (next: boolean) => void
+  ) => {
+    const btn = el(
+      'button',
+      {
+        type: 'button',
+        class: `toggle-pill ${on ? 'is-on' : ''}`,
+        'data-testid': testid,
+        'aria-pressed': String(on),
+        style:
+          `padding:4px 12px; border-radius:999px; font-size:11.5px; font-weight:600; cursor:pointer; border:1px solid ` +
+          (on ? 'rgba(132,204,22,0.7); background:rgba(132,204,22,0.18); color:#d9f99d;' : 'rgba(255,255,255,0.16); background:rgba(255,255,255,0.05); color:#cbd5e1;'),
+      },
+      [on ? pick('● 开', '● ON') : pick('○ 关', '○ OFF')]
+    );
+    btn.disabled = o.disabled;
+    btn.addEventListener('click', () => onToggle(!on));
+    return el('div', { class: 'ctl', style: 'margin-top:8px;' }, [
+      el('div', { class: 'ctl-head' }, [
+        el('span', { class: 'ctl-label' }, [`${title} `, el('span', { class: 'mono', style: 'opacity:0.65; font-size:10.5px;' }, [tag])]),
+        btn,
+      ]),
+      el('p', {
+        class: 'ctl-hint',
+        style:
+          `margin:6px 0 0; padding:7px 9px; border-radius:8px; ` +
+          (on
+            ? 'background:rgba(34,197,94,0.10); border:1px solid rgba(34,197,94,0.32); color:#bbf7d0;'
+            : 'background:rgba(239,68,68,0.10); border:1px solid rgba(239,68,68,0.32); color:#fecaca;'),
+      }, [on ? onDesc : offDesc]),
+    ]);
+  };
+
+  nodes.push(
+    makeGuardToggle(
+      'toggle-collision-guard',
+      pick('底层碰撞保护', 'Collision Guard'),
+      pick(isDual ? '双臂互撞 + 接触急停' : '固件力矩保护', isDual ? 'Inter-Arm + Torque' : 'Firmware Torque'),
+      Boolean(o.config.collisionGuard),
+      pick(
+        isDual
+          ? '✓ 已启用：armd 独立监测双臂连杆互撞与异常外力，触发即停机保持。'
+          : '✓ 已启用：armd 独立监测关节接触力矩，发生非预期碰撞立即停机保持。',
+        isDual
+          ? '✓ Active: armd independently monitors inter-arm and unexpected contact torque.'
+          : '✓ Active: armd independently monitors unexpected contact torque and halts.'
+      ),
+      pick(
+        '× 已关闭：仅依赖 ACT 策略轨迹，异常接触或双臂越界时底层不主动急停。',
+        '× Off: relying solely on ACT trajectory without firmware collision halt.'
+      ),
+      (next) => o.onChange({ collisionGuard: next }, true)
+    ),
+    makeGuardToggle(
+      'toggle-keepout',
+      pick('工作空间与电子围栏', 'Workspace & Keep-Out'),
+      pick('关节限位 + 桌面边界', 'Joint + Table Bounds'),
+      Boolean(o.config.keepoutActive),
+      pick(
+        '✓ 已启用：armd 强制拦截超出工作空间、桌面下方及舱壁禁区的动作指令。',
+        '✓ Active: armd blocks commands outside workspace bounds, table plane, or bulkheads.'
+      ),
+      pick(
+        '× 已关闭：放宽电子围栏约束，策略发散时存在碰触边界风险。',
+        '× Off: workspace keep-out bounds relaxed.'
+      ),
+      (next) => o.onChange({ keepoutActive: next }, true)
+    )
+  );
+  return nodes;
+}
+
 /* ------------------------------------------------------------- Slot Builder */
 
 /** Controls of one loadout slot, filtered by the level's enabled controls. */
@@ -988,46 +1315,57 @@ export function buildSlotControls(slot: LoadoutSlotId, o: ControlsOptions): HTML
   const c = o.controls;
   const nodes: HTMLElement[] = [];
   const isLevel4Focus = Boolean(o.isCampaign && o.sceneId === 'level4_inspection');
+  const actMode = isActPolicyScene(o.sceneId);
 
   if (slot === 'tool') {
     if (c.toolSelector) nodes.push(...toolPanel(o));
   } else if (slot === 'vision') {
-    if (c.visionSelector || c.visionComposer) nodes.push(...buildVisionPanel(o));
+    if (actMode) {
+      nodes.push(...buildActParadigmPanel(o));
+    } else if (c.visionSelector || c.visionComposer) {
+      nodes.push(...buildVisionPanel(o));
+    }
   } else if (slot === 'motion') {
-    const coupled: MotionCoupledState = {
-      z: o.config.viaPointZ ?? VIA_Z_FALLBACK,
-      scale: o.config.speedScale ?? SCALE_FALLBACK,
-      linear: o.config.linearSpeedMps ?? LINEAR_FALLBACK,
-    };
-    if (isLevel4Focus) {
-      if (c.dwellSlider) nodes.push(dwellCard(o));
-      if (c.viaPointZ || c.speedSliders) {
-        const foldLabel = el('span', { class: 'ctl-fold-label' });
-        const updateFoldLabel = () => {
-          foldLabel.textContent = t('motionFoldTitle', {
-            z: Math.round(coupled.z * 1000),
-            scale: fmt(coupled.scale, 2),
-          });
-        };
-        coupled.onViaZLive = () => updateFoldLabel();
-        coupled.onSpeedLive = () => updateFoldLabel();
-        updateFoldLabel();
-
-        const secondary: HTMLElement[] = [];
-        if (c.viaPointZ) secondary.push(viaZCard(o, coupled));
-        if (c.speedSliders) secondary.push(speedCard(o, coupled));
-        nodes.push(el('details', { class: 'ctl-fold', 'data-testid': 'motion-secondary-fold' }, [
-          el('summary', { class: 'ctl-fold-sum' }, [foldLabel]),
-          el('div', { class: 'ctl-fold-body' }, secondary),
-        ]));
-      }
+    if (actMode) {
+      nodes.push(...buildActParamsPanel(o));
     } else {
-      if (c.viaPointZ) nodes.push(viaZCard(o, coupled));
-      if (c.speedSliders) nodes.push(speedCard(o, coupled));
-      if (c.dwellSlider) nodes.push(dwellCard(o));
+      const coupled: MotionCoupledState = {
+        z: o.config.viaPointZ ?? VIA_Z_FALLBACK,
+        scale: o.config.speedScale ?? SCALE_FALLBACK,
+        linear: o.config.linearSpeedMps ?? LINEAR_FALLBACK,
+      };
+      if (isLevel4Focus) {
+        if (c.dwellSlider) nodes.push(dwellCard(o));
+        if (c.viaPointZ || c.speedSliders) {
+          const foldLabel = el('span', { class: 'ctl-fold-label' });
+          const updateFoldLabel = () => {
+            foldLabel.textContent = t('motionFoldTitle', {
+              z: Math.round(coupled.z * 1000),
+              scale: fmt(coupled.scale, 2),
+            });
+          };
+          coupled.onViaZLive = () => updateFoldLabel();
+          coupled.onSpeedLive = () => updateFoldLabel();
+          updateFoldLabel();
+
+          const secondary: HTMLElement[] = [];
+          if (c.viaPointZ) secondary.push(viaZCard(o, coupled));
+          if (c.speedSliders) secondary.push(speedCard(o, coupled));
+          nodes.push(el('details', { class: 'ctl-fold', 'data-testid': 'motion-secondary-fold' }, [
+            el('summary', { class: 'ctl-fold-sum' }, [foldLabel]),
+            el('div', { class: 'ctl-fold-body' }, secondary),
+          ]));
+        }
+      } else {
+        if (c.viaPointZ) nodes.push(viaZCard(o, coupled));
+        if (c.speedSliders) nodes.push(speedCard(o, coupled));
+        if (c.dwellSlider) nodes.push(dwellCard(o));
+      }
     }
   } else {
-    if (isLevel4Focus) {
+    if (actMode) {
+      nodes.push(...buildActGuardPanel(o));
+    } else if (isLevel4Focus) {
       if (c.ngSorting) nodes.push(logicCard(LOGIC_CARDS.ngSorting, o));
       const secondary: HTMLElement[] = [];
       if (c.keepoutToggle) secondary.push(logicCard(LOGIC_CARDS.keepout, o));

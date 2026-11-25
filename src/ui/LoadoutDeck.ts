@@ -4,7 +4,7 @@
  */
 
 import type { LoadoutSlotId } from '../adapters/types.ts';
-import { t, type StringKey } from '../i18n/index.ts';
+import { pick, t, type StringKey } from '../i18n/index.ts';
 import { el } from './dom.ts';
 
 export const SLOT_IDS: LoadoutSlotId[] = ['tool', 'vision', 'motion', 'safety'];
@@ -16,8 +16,25 @@ export const SLOT_META: Record<LoadoutSlotId, { num: string; label: StringKey; i
   safety: { num: '04', label: 'slotSafety', icon: '⛨' },
 };
 
-export function slotTitle(slot: LoadoutSlotId): string {
-  return `${SLOT_META[slot].num} ${t(SLOT_META[slot].label)}`;
+export function isActPolicyScene(sceneId?: string | null): boolean {
+  return (
+    sceneId === 'level8_assembly' ||
+    sceneId === 'level9_dual_cable' ||
+    sceneId === 'template_module_assembly' ||
+    sceneId === 'template_dual_cable'
+  );
+}
+
+function slotLabelText(slot: LoadoutSlotId, actMode?: boolean): string {
+  if (!actMode) return t(SLOT_META[slot].label);
+  if (slot === 'vision') return pick('控制范式', 'Control Mode');
+  if (slot === 'motion') return pick('策略参数', 'Policy Params');
+  if (slot === 'safety') return pick('底层护栏', 'armd Guard');
+  return t(SLOT_META[slot].label);
+}
+
+export function slotTitle(slot: LoadoutSlotId, actMode?: boolean): string {
+  return `${SLOT_META[slot].num} ${slotLabelText(slot, actMode)}`;
 }
 
 export interface DeckState {
@@ -25,6 +42,7 @@ export interface DeckState {
   open: LoadoutSlotId | null;
   faults: ReadonlySet<LoadoutSlotId>;
   badges: Record<LoadoutSlotId, string>;
+  actMode?: boolean;
 }
 
 interface SlotNodes {
@@ -74,8 +92,8 @@ export class LoadoutDeck {
       const locked = this.locked.has(id);
       const open = s.open === id;
       const fault = !locked && s.faults.has(id);
-      const title = slotTitle(id);
-      n.label.textContent = t(SLOT_META[id].label);
+      const title = slotTitle(id, s.actMode);
+      n.label.textContent = slotLabelText(id, s.actMode);
       n.badge.textContent = locked ? t('slotLocked') : s.badges[id];
       n.btn.classList.toggle('is-locked', locked);
       n.btn.classList.toggle('is-open', open);

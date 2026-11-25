@@ -27,7 +27,7 @@ describe('Level 9 & Sandbox template_dual_cable (Dual-Arm 14-DOF ACT-lite)', () 
     expect(EXTENDED_LEVELS.some((l) => l.id === 'level9_dual_cable')).toBe(true);
     expect(ALL_LEVELS.some((l) => l.id === 'level9_dual_cable')).toBe(true);
     expect(getLevel('level9_dual_cable')?.index).toBe(8);
-    expect(getLevel('level9_dual_cable')?.unlockedSlots).toEqual(['tool', 'vision']);
+    expect(getLevel('level9_dual_cable')?.unlockedSlots).toEqual(['tool', 'vision', 'motion', 'safety']);
     expect(getLevel(8)?.id).toBe('level9_dual_cable');
 
     expect(SANDBOX_TEMPLATES.some((t) => t.id === 'template_dual_cable')).toBe(true);
