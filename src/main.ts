@@ -129,6 +129,7 @@ const GHOST_KEYS: Array<keyof JobRunConfig> = [
 const PROGRESS_KEY = 'cyclops_progress';
 const BATCH_RUNS = 10;
 const BUNDLE_ASSET_VERSION = '8';
+const CAMPAIGN_LEVELS = ALL_LEVELS.filter((l) => l.id !== 'level7_safety');
 
 function isLevel(s: Spec): s is LevelSpec {
   return 'index' in s;
@@ -228,6 +229,14 @@ class App {
   private readonly statusSlot: HTMLElement;
   private readonly resultSlot: HTMLElement;
   private readonly hudLeft: HTMLElement;
+  private readonly sandboxGuideSlot: HTMLElement;
+  private sandboxGuideDismissed = (() => {
+    try {
+      return localStorage.getItem('cyclops_sandbox_guide_dismissed') === '1';
+    } catch (_) {
+      return false;
+    }
+  })();
   private readonly dockBar: HTMLElement;
   private readonly deck: LoadoutDeck;
   private readonly slotPopover: HTMLElement;
@@ -363,6 +372,10 @@ class App {
       this.diag.root,
       this.resultSlot,
     ]);
+    this.sandboxGuideSlot = el('div', {
+      class: 'sandbox-guide-slot',
+      style: 'position:fixed; top:112px; right:18px; z-index:26; width:292px; max-width:calc(100vw - 36px); pointer-events:auto;',
+    });
 
     // Slot drawer: built once; only its body is rebuilt, and never mid-drag.
     this.slotTitleEl = el('h3', { class: 'popover-title', id: 'slot-popover-title' });
@@ -415,6 +428,7 @@ class App {
     this.hudLayer = el('div', { class: 'hud-layer' }, [
       this.header.root,
       el('div', { class: 'hud-mid' }, [this.hudLeft, pipWrap, this.slotPopover]),
+      this.sandboxGuideSlot,
       this.onboardingTour.root,
       el('div', { class: 'hud-bottom' }, [
         el('div', { class: 'glass-dock bottom-cluster' }, [this.deck.root, el('span', { class: 'dock-divider', 'aria-hidden': 'true' }), this.dockBar]),
@@ -3189,6 +3203,7 @@ class App {
     this.slotPointerDown = false;
     this.slotPopover.hidden = !slot;
     this.syncOnboardingOpenSlotClass();
+    this.renderSandboxDeployGuide();
     if (!slot) this.slotContextKey = '';
     if (slot !== null && typeof window !== 'undefined' && window.innerWidth <= 767 && !this.missionCollapsed) {
       this.missionCollapsed = true;
@@ -3267,6 +3282,117 @@ class App {
     }
   }
 
+  private renderSandboxDeployGuide(): void {
+    const s = this.spec;
+    const shouldShow =
+      !isLevel(s) &&
+      !this.isArmd &&
+      !this.sandboxGuideDismissed &&
+      this.openSlot === null;
+    if (!shouldShow) {
+      this.sandboxGuideSlot.replaceChildren();
+      this.sandboxGuideSlot.hidden = true;
+      return;
+    }
+    this.sandboxGuideSlot.hidden = false;
+    const passed = Boolean(this.result?.success);
+    const isAct = isActPolicyScene(s.id);
+    const busy = this.running || this.loading || this.applyingAsset;
+
+    const dismissBtn = el('button', {
+      type: 'button',
+      class: 'icon-btn',
+      'data-testid': 'sandbox-guide-dismiss-btn',
+      title: pick('不再自动提示', 'Dismiss guide'),
+      style: 'width:24px; height:24px; font-size:12px;',
+    }, ['✕']);
+    dismissBtn.addEventListener('click', () => {
+      this.sandboxGuideDismissed = true;
+      try {
+        localStorage.setItem('cyclops_sandbox_guide_dismissed', '1');
+      } catch (_) {}
+      this.renderSandboxDeployGuide();
+    });
+
+    const runBtn = el('button', {
+      type: 'button',
+      class: 'glass-btn',
+      'data-testid': 'sandbox-guide-run-btn',
+      style: 'font-size:11px; padding:3px 8px; min-height:24px;',
+    }, [passed ? pick('再跑一次', 'Run Again') : pick('▶ 立即试跑', '▶ Run Now')]);
+    runBtn.disabled = busy || !!this.loadError;
+    runBtn.addEventListener('click', () => this.track(this.runCycle(42 + this.runSeedOffset++).then(() => {})));
+
+    const openWizardBtn = el('button', {
+      type: 'button',
+      class: `glass-btn ${passed ? 'btn-primary' : ''}`,
+      'data-testid': 'sandbox-guide-open-wizard-btn',
+      style: 'flex:1; justify-content:center; font-size:12px; padding:7px 10px;',
+    }, [pick(passed ? '进入真机部署向导 →' : '查看真机部署向导', passed ? 'Open Real-Arm Wizard →' : 'Preview Deploy Wizard')]);
+    openWizardBtn.addEventListener('click', () => this.openRealArmWizard());
+
+    const stepRow = (num: string, done: boolean, title: string, rightEl?: HTMLElement | null) =>
+      el('div', {
+        style:
+          `display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 8px; border-radius:8px; ` +
+          (done
+            ? 'background:rgba(34,197,94,0.12); border:1px solid rgba(34,197,94,0.32);'
+            : 'background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08);'),
+      }, [
+        el('div', { style: 'display:flex; align-items:center; gap:7px; min-width:0;' }, [
+          el('span', {
+            class: 'mono',
+            style: `font-size:11px; font-weight:700; color:${done ? '#4ade80' : '#94a3b8'};`,
+          }, [done ? '✓' : num]),
+          el('span', { style: 'font-size:11.5px; color:#e2e8f0; line-height:1.35;' }, [title]),
+        ]),
+        ...(rightEl ? [rightEl] : []),
+      ]);
+
+    this.sandboxGuideSlot.replaceChildren(
+      el('section', {
+        class: 'glass-card',
+        'data-testid': 'sandbox-deploy-guide',
+        style: 'padding:12px 13px; display:flex; flex-direction:column; gap:8px; backdrop-filter:blur(16px); border:1px solid rgba(132,204,22,0.30);',
+      }, [
+        el('div', { style: 'display:flex; align-items:center; justify-content:space-between; gap:8px;' }, [
+          el('span', { style: 'font-size:12.5px; font-weight:700; color:#d9f99d;' }, [
+            pick('🚀 沙盒 → 真机上线指引', '🚀 Sandbox → Real-Arm Guide'),
+          ]),
+          dismissBtn,
+        ]),
+        el('p', { style: 'margin:0; font-size:11px; color:rgba(203,213,225,0.85); line-height:1.45;' }, [
+          pick(
+            isAct
+              ? '按以下 3 步验证 ACT 端到端策略并导出真机部署包：'
+              : '按以下 3 步完成仿真验证，再一键下发到实体 reBot 机械臂：',
+            isAct
+              ? 'Follow 3 steps to verify the ACT policy and export for real hardware:'
+              : 'Follow 3 steps to verify in sim, then deploy safely to a real reBot arm:'
+          ),
+        ]),
+        stepRow('1', passed, pick('在沙盒跑通一次仿真测试', 'Pass 1 sandbox sim run'), runBtn),
+        stepRow(
+          '2',
+          true,
+          pick(
+            isAct ? '底部调好夹具 / 重规划步长 / armd 护栏' : '底部调好夹具 / 视觉 / 工艺与防撞',
+            isAct ? 'Tune gripper / replan stride / armd guard' : 'Tune tool / vision / motion & guard'
+          )
+        ),
+        stepRow(
+          '3',
+          false,
+          pick(
+            isAct ? '导出 ACT 部署包并在设备运行 rebot-policy' : '连接 armd 预检点位并 ≤0.30× 首跑',
+            isAct ? 'Export ACT bundle & run rebot-policy' : 'Connect armd, preflight & <=0.30x run'
+          )
+        ),
+        el('div', { style: 'display:flex; gap:6px; margin-top:2px;' }, [openWizardBtn]),
+      ])
+    );
+  }
+
   private renderHud(): void {
     const s = this.lastSnap;
     const tcp = s?.tcp ?? [0, 0, 0];
@@ -3309,7 +3435,7 @@ class App {
     const s = this.spec;
     if (this.mode === 'campaign') {
       this.header.navSlot.replaceChildren(
-        el('div', { class: 'glass-pill seg level-pills', role: 'group', 'aria-label': t('levelsAria') }, ALL_LEVELS.map((lv) => {
+        el('div', { class: 'glass-pill seg level-pills', role: 'group', 'aria-label': t('levelsAria') }, CAMPAIGN_LEVELS.map((lv) => {
           const b = el('button', {
             type: 'button',
             class: `seg-btn step ${lv.id === s.id ? 'is-active' : ''} ${this.passed.has(lv.id) ? 'is-passed' : ''}`,
@@ -3654,7 +3780,7 @@ class App {
       activeEl && this.missionSlot.contains(activeEl) ? activeEl.getAttribute('data-testid') : null;
 
     const s = this.spec;
-    const kicker = isLevel(s) ? `LEVEL ${s.index} / ${ALL_LEVELS.length}` : s.robot === 'so-arm101' ? 'SO-ARM101' : 'reBot B601-DM';
+    const kicker = isLevel(s) ? `LEVEL ${s.index} / ${CAMPAIGN_LEVELS.length}` : s.robot === 'so-arm101' ? 'SO-ARM101' : 'reBot B601-DM';
     const phaseTag =
       isLevel(s) && s.siGuide
         ? el('span', { class: 'mission-phase-tag' }, [
@@ -3945,7 +4071,7 @@ class App {
         );
       }
       if (isLevel(s)) {
-        const next = ALL_LEVELS.find((l) => l.index === s.index + 1);
+        const next = CAMPAIGN_LEVELS.find((l) => l.index === s.index + 1);
         const bomBtn = el(
           'button',
           {
@@ -4074,6 +4200,7 @@ class App {
 
     this.renderDeck();
     this.renderSlot();
+    this.renderSandboxDeployGuide();
     this.renderHud();
 
     // Restore focus if the focused HUD control was replaced by this render

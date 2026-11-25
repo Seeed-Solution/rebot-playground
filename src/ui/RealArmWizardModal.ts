@@ -978,33 +978,68 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
       })();
     });
 
-    const reqPills = el('div', { class: 'wizard-req-pills' }, [
-      el('span', { class: 'wizard-pill mono' }, [`Robot: ${req.robot}`]),
-      el('span', { class: 'wizard-pill mono' }, [`Tool: ${req.toolId}`]),
-      ...(req.targetLabel ? [el('span', { class: 'wizard-pill mono' }, [`Label: ${req.targetLabel}`])] : []),
-      el('span', { class: 'wizard-pill mono' }, [`Poses: ${req.requiredPoses.map((p) => p.name).join(', ') || 'none'}`]),
-      el('span', { class: 'wizard-pill mono' }, [`Cap: <= ${req.firstRunSpeedScale.toFixed(2)}x`]),
-    ]);
+    const isActTpl =
+      req.templateId === 'template_module_assembly' ||
+      req.templateId === 'template_dual_cable' ||
+      req.templateId === 'level8_assembly' ||
+      req.templateId === 'level9_dual_cable';
+    const isDualAct = req.templateId === 'template_dual_cable' || req.templateId === 'level9_dual_cable';
+
+    const reqPills = el(
+      'div',
+      { class: 'wizard-req-pills' },
+      isActTpl
+        ? [
+            el('span', { class: 'wizard-pill mono' }, [isDualAct ? 'Robot: Dual B601-DM (14-DOF)' : 'Robot: B601-DM (7-DOF)']),
+            el('span', { class: 'wizard-pill mono' }, [`Tool: ${req.toolId}`]),
+            el('span', { class: 'wizard-pill mono' }, [isDualAct ? 'Policy: Dual-Cam ACT-lite' : 'Policy: ACT-lite (24-step)']),
+            el('span', { class: 'wizard-pill mono' }, ['Deploy: rebot-policy (SG2002 / PC)']),
+            el('span', { class: 'wizard-pill mono' }, [`Cap: <= ${req.firstRunSpeedScale.toFixed(2)}x`]),
+          ]
+        : [
+            el('span', { class: 'wizard-pill mono' }, [`Robot: ${req.robot}`]),
+            el('span', { class: 'wizard-pill mono' }, [`Tool: ${req.toolId}`]),
+            ...(req.targetLabel ? [el('span', { class: 'wizard-pill mono' }, [`Label: ${req.targetLabel}`])] : []),
+            el('span', { class: 'wizard-pill mono' }, [`Poses: ${req.requiredPoses.map((p) => p.name).join(', ') || 'none'}`]),
+            el('span', { class: 'wizard-pill mono' }, [`Cap: <= ${req.firstRunSpeedScale.toFixed(2)}x`]),
+          ]
+    );
 
     const checklist = el(
       'div',
       { class: 'wizard-preflight-list', 'data-testid': 'wizard-preflight-list' },
-      evalRes.items.map((item) =>
-        el('div', {
-          class: `wizard-preflight-item is-${item.status}`,
+      evalRes.items.map((item) => {
+        // Step 4 safety confirmation is not a Step 1 failure; display calmly as a future step reminder
+        const isDeferredAck = item.id === 'safety_ack' && item.status === 'block';
+        const isActPolicyItem = isActTpl && item.id === 'policy_daemon' && item.status === 'block';
+        const visualCls = isDeferredAck ? 'is-info' : `is-${item.status}`;
+        const badgeText = isDeferredAck
+          ? pick('第 4 步确认', 'STEP 4')
+          : isActPolicyItem
+            ? pick('端侧 CLI', 'EDGE CLI')
+            : item.status.toUpperCase();
+        const fixText = isActPolicyItem
+          ? pick(
+              'ACT 端到端策略需导出部署包后在真机/PC 上运行：rebot-policy --policy onnx:<dir> --i-am-at-the-arm（armd 底层护栏自动生效）。',
+              'Export the ACT bundle and run on device/PC: rebot-policy --policy onnx:<dir> --i-am-at-the-arm (armd guard stays active).'
+            )
+          : pick(item.fixZh || '', item.fixEn || '');
+        return el('div', {
+          class: `wizard-preflight-item ${visualCls}`,
           'data-testid': `wizard-check-${item.id}`,
           'data-status': item.status,
+          style: isDeferredAck
+            ? 'border-color:rgba(148,163,184,0.28); background:rgba(148,163,184,0.06);'
+            : '',
         }, [
           el('div', { class: 'wizard-preflight-head' }, [
-            el('span', { class: 'wizard-preflight-badge mono' }, [item.status.toUpperCase()]),
+            el('span', { class: 'wizard-preflight-badge mono' }, [badgeText]),
             el('span', { class: 'wizard-preflight-title' }, [pick(item.titleZh, item.titleEn)]),
           ]),
           el('p', { class: 'wizard-preflight-detail' }, [pick(item.detailZh, item.detailEn)]),
-          item.fixZh || item.fixEn
-            ? el('p', { class: 'wizard-preflight-fix' }, [pick(item.fixZh || '', item.fixEn || '')])
-            : null,
-        ])
-      )
+          fixText ? el('p', { class: 'wizard-preflight-fix' }, [fixText]) : null,
+        ]);
+      })
     );
 
     const cliCmds = formatWizardCliCommands(req.templateId);
@@ -1113,13 +1148,33 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
       ]);
     }
 
+    const isHttpsPage = typeof location !== 'undefined' && location.protocol === 'https:';
     const cliDetails = el('details', { class: 'wizard-cli-details' }, [
-      el('summary', {}, [t('realArm.offlineCliTitle')]),
+      el('summary', {}, [
+        isHttpsPage || isActTpl
+          ? pick('推荐：离线 CLI / 部署包上机（绕过 HTTPS 混合内容限制）', 'Recommended: Offline CLI / Bundle Deploy (HTTPS-safe)')
+          : t('realArm.offlineCliTitle'),
+      ]),
+      ...(isHttpsPage
+        ? [
+            el('p', { class: 'wizard-preflight-detail', style: 'margin:6px 0;' }, [
+              pick(
+                '当前为 HTTPS 线上页面，浏览器会拦截直连局域网 http://192.168.42.1:8765；建议直接导出部署包并在本机或设备终端执行下方命令。',
+                'HTTPS pages block direct LAN HTTP requests to http://192.168.42.1:8765; export the bundle and run the CLI commands below.'
+              ),
+            ]),
+          ]
+        : []),
       el('pre', { class: 'wizard-cli-box mono' }, [
-        `${cliCmds.applyProfile}\n${cliCmds.runPc}`,
+        isActTpl
+          ? `${cliCmds.applyProfile}\nREBOT_HOST=http://192.168.42.1:8765 rebot-policy --policy onnx:./bundle --i-am-at-the-arm`
+          : `${cliCmds.applyProfile}\n${cliCmds.runPc}`,
       ]),
       cliExportBtn,
-    ]);
+    ]) as HTMLDetailsElement;
+    if (isHttpsPage || isActTpl) {
+      cliDetails.open = true;
+    }
 
     return [
       el('div', { class: 'wizard-url-row' }, [
@@ -1736,10 +1791,13 @@ export function openRealArmWizardModal(opts: RealArmWizardOptions): { close: () 
       }
     });
 
+    const step1HasHardBlock =
+      currentStep === 1 && evalRes.items.some((i) => i.status === 'block' && i.id !== 'safety_ack');
     const nextBtn = el('button', {
       type: 'button',
-      class: 'btn btn-primary',
+      class: step1HasHardBlock ? 'btn' : 'btn btn-primary',
       'data-testid': 'wizard-next-btn',
+      style: step1HasHardBlock ? 'opacity:0.68;' : '',
     }, [t('realArm.nextStep')]);
     nextBtn.disabled = currentStep === 4 || runningFirstCycle;
     nextBtn.addEventListener('click', () => {
