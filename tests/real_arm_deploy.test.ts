@@ -7605,9 +7605,9 @@ describe('P1-4: Campaign Levels L6 (SO-ARM101) & L7 (Real-Arm Safety Rehearsal)'
     expect(getLevel(6)?.id).toBe('level6_so101');
     expect(getLevel('6')?.id).toBe('level6_so101');
     expect(getLevel('level6_so101')?.index).toBe(6);
-    expect(getLevel(7)?.id).toBe('level7_safety');
-    expect(getLevel('7')?.id).toBe('level7_safety');
-    expect(getLevel('level7_safety')?.index).toBe(7);
+    expect(getLevel(9)?.id).toBe('level7_safety');
+    expect(getLevel('9')?.id).toBe('level7_safety');
+    expect(getLevel('level7_safety')?.index).toBe(9);
   });
 
   it('defines Level 6 for SO-ARM101 lab_desktop with 5-DOF auto_yaw, no physical E-stop, park(), and bilingual metadata', () => {
@@ -7652,7 +7652,7 @@ describe('P1-4: Campaign Levels L6 (SO-ARM101) & L7 (Real-Arm Safety Rehearsal)'
   });
 
   it('defines Level 7 real-arm safety rehearsal covering PIN, lease, speed cap, recover(), and content_sha256 preflight', () => {
-    const l7 = getLevel(7) as ExtendedLevelSpec;
+    const l7 = getLevel('level7_safety') as ExtendedLevelSpec;
     expect(l7).toBeDefined();
     expect(l7.initialConfig.speedScale).toBeLessThanOrEqual(0.3);
     expect(l7.titleZh).toBeTruthy();

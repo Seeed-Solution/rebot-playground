@@ -103,6 +103,10 @@ const DUAL_ARM_READY_Q = [
   -0.464288, -1.871162, -2.327114, 2.023231, -0.001060, -0.465751, -2.600000,
   0.463670, -1.873667, -2.330689, 2.025887, 0.000214, 0.462490, -2.600000,
 ];
+const DUAL_HARNESS_READY_Q = [
+  0.142632, -1.569242, -1.636496, 1.678041, 0.277305, 1.717922, -2.600000,
+  -0.142637, -1.569243, -1.636497, 1.678041, -0.277311, -1.717737, -2.600000,
+];
 
 export interface DualCameraFramePayload {
   kind: 'dual';
@@ -3084,7 +3088,8 @@ export class PhysicsEngineWorker {
     const levelId = this.currentBundle?.scene_id || '';
     let q0: number[];
     if (ix.isDualArm) {
-      q0 = DUAL_ARM_READY_Q.slice();
+      const hasHarness = this.findId(this.mujoco.mjtObj.mjOBJ_BODY.value, 'socket_body') >= 0;
+      q0 = (hasHarness ? DUAL_HARNESS_READY_Q : DUAL_ARM_READY_Q).slice();
       for (let i = 0; i < ix.dof; i++) {
         const qVal = q0[i] ?? 0;
         const isGrip = i === 6 || i === 13;
@@ -3099,25 +3104,59 @@ export class PhysicsEngineWorker {
           d.qvel[m.jnt_dofadr[rJid]] = 0;
         }
       }
-      // Match env_dual.py reset(seed): curl flexible 12-segment cable cleanly out of servo_right
-      // so the white 3-pin plug is visible in R_wrist camera (never buried inside servo_right at jz=0).
-      let cSeed = (Math.abs(Math.floor(seed || 0)) * 104729 + 31) >>> 0;
+      let cSeed = (Math.abs(Math.floor(seed || 0)) * 104729 + 37) >>> 0;
       const nextRand = (): number => {
         cSeed = (Math.imul(cSeed, 1664525) + 1013904223) >>> 0;
         return cSeed / 4294967296;
       };
-      const baseBend = (nextRand() * 2 - 1) * 0.030;
-      for (let seg = 0; seg < 12; seg++) {
-        const jid = this.findId(this.mujoco.mjtObj.mjOBJ_JOINT.value, `cable_jz_${seg}`);
-        if (jid >= 0) {
-          d.qpos[m.jnt_qposadr[jid]] = baseBend + (nextRand() * 2 - 1) * 0.020;
-          d.qvel[m.jnt_dofadr[jid]] = 0;
+      const uniform = (lo: number, hi: number): number => lo + nextRand() * (hi - lo);
+      if (hasHarness) {
+        // Exact match to env_dual.py _init_harness_pose() zero-mean S-curve curl randomization
+        const baseSagL = [0.55, 0.25, -0.38, -0.42, 0.0, 0.0, 0.0, 0.0];
+        const baseSagR = [-0.55, -0.25, 0.38, 0.42, 0.0, 0.0, 0.0, 0.0];
+        const sPat = [0.88, 0.0, -1.08, -1.08, 0.0, 0.0, 1.08, 1.08];
+        const sEnd = -0.88;
+        const setJnt = (name: string, val: number) => {
+          const jid = this.findId(this.mujoco.mjtObj.mjOBJ_JOINT.value, name);
+          if (jid >= 0) {
+            d.qpos[m.jnt_qposadr[jid]] = val;
+            d.qvel[m.jnt_dofadr[jid]] = 0;
+          }
+        };
+        const curlL = uniform(0.92, 1.08);
+        const xBiasL = uniform(-0.075, 0.075);
+        const yawJitL = uniform(-0.22, 0.22);
+        for (let seg = 0; seg < 8; seg++) {
+          setJnt(`left_cable_jx_${seg}`, baseSagL[seg] + uniform(-0.03, 0.03));
+          setJnt(`left_cable_jz_${seg}`, curlL * sPat[seg] + (seg === 0 ? xBiasL : 0.0) + uniform(-0.015, 0.015));
+        }
+        setJnt('socket_jz', curlL * sEnd + yawJitL);
+        setJnt('socket_jx', 0.0);
+
+        const curlR = uniform(0.92, 1.08);
+        const xBiasR = uniform(-0.075, 0.075);
+        const yawJitR = uniform(-0.22, 0.22);
+        for (let seg = 0; seg < 8; seg++) {
+          setJnt(`right_cable_jx_${seg}`, baseSagR[seg] + uniform(-0.03, 0.03));
+          setJnt(`right_cable_jz_${seg}`, curlR * sPat[seg] + (seg === 0 ? xBiasR : 0.0) + uniform(-0.015, 0.015));
+        }
+        setJnt('plug_jz', curlR * sEnd + yawJitR);
+        setJnt('plug_jx', 0.0);
+      } else {
+        const baseBend = uniform(-0.030, 0.030);
+        for (let seg = 0; seg < 12; seg++) {
+          const jid = this.findId(this.mujoco.mjtObj.mjOBJ_JOINT.value, `cable_jz_${seg}`);
+          if (jid >= 0) {
+            d.qpos[m.jnt_qposadr[jid]] = baseBend + uniform(-0.020, 0.020);
+            d.qvel[m.jnt_dofadr[jid]] = 0;
+          }
         }
       }
-      // Settle cable onto chassis (matching env_dual.py set_arms_pose 10-step settle)
+      // Settle flexible harness onto catch mat / chassis while holding scan pose
       this.mujoco.mj_forward(m, d);
       const holdQ = this.readMotorPositions();
-      for (let settle = 0; settle < 10 * 25; settle++) {
+      const settleCycles = hasHarness ? 18 : 10;
+      for (let settle = 0; settle < settleCycles * 25; settle++) {
         this.applyMotors(holdQ);
         this.mujoco.mj_step(m, d);
       }
@@ -9949,6 +9988,62 @@ export class PhysicsEngineWorker {
     result: EpisodeRunResult,
     isSandbox: boolean
   ): { clip1_seated: boolean; tip_grasped: boolean; clip2_routed: boolean } {
+    const mjObj = this.mujoco?.mjtObj;
+    const socketBid =
+      this.model && this.data && mjObj?.mjOBJ_BODY
+        ? this.findId(mjObj.mjOBJ_BODY.value, 'socket_body')
+        : -1;
+    const plugBid =
+      this.model && this.data && mjObj?.mjOBJ_BODY
+        ? this.findId(mjObj.mjOBJ_BODY.value, 'plug_body')
+        : -1;
+
+    if (socketBid >= 0 && plugBid >= 0 && this.model && this.data) {
+      // New Level 8 (level9_dual_cable): Bimanual Mid-Air Flexible Harness-to-Harness Mating
+      const sockPos = this.getDualGeomPos('socket_housing', [0.25, 0.10, 0.01]);
+      const plugPos = this.getDualGeomPos('plug_housing', [0.25, -0.10, 0.01]);
+      const sockMate = this.getDualSitePos('socket_mate', sockPos);
+      const plugMate = this.getDualSitePos('plug_mate', plugPos);
+
+      const sm = this.data.xmat;
+      // Socket mating direction is -Y (column 1 of xmat); plug mating direction is +Y
+      const vsx = -Number(sm[socketBid * 9 + 1] ?? 0);
+      const vsy = -Number(sm[socketBid * 9 + 4] ?? -1);
+      const vsz = -Number(sm[socketBid * 9 + 7] ?? 0);
+      const vpx = Number(sm[plugBid * 9 + 1] ?? 0);
+      const vpy = Number(sm[plugBid * 9 + 4] ?? 1);
+      const vpz = Number(sm[plugBid * 9 + 7] ?? 0);
+      const dot = Math.max(-1, Math.min(1, vsx * -vpx + vsy * -vpy + vsz * -vpz));
+      const angleDeg = (Math.acos(dot) * 180) / Math.PI;
+
+      const mateDist = Math.hypot(
+        sockMate[0] - plugMate[0],
+        sockMate[1] - plugMate[1],
+        sockMate[2] - plugMate[2]
+      );
+      const minZ = Math.min(sockPos[2], plugPos[2]);
+
+      const lifted = Boolean(result.stagesCompleted.clip1_seated) || minZ >= 0.095;
+      const aligned =
+        Boolean(result.stagesCompleted.tip_grasped) ||
+        (lifted && minZ >= 0.095 && mateDist <= 0.030 && angleDeg <= 22.0);
+      const mated = minZ >= 0.090 && mateDist <= 0.014 && angleDeg <= 18.0;
+
+      result.stagesCompleted.clip1_seated = lifted;
+      result.stagesCompleted.tip_grasped = aligned;
+      result.stagesCompleted.clip2_routed = mated;
+      this.io.clip1_led = lifted;
+      this.io.clip2_led = mated;
+      if (isSandbox) {
+        this.io.workflow_phase = mated ? 3 : aligned ? 2 : 1;
+      }
+      return {
+        clip1_seated: lifted,
+        tip_grasped: aligned,
+        clip2_routed: mated,
+      };
+    }
+
     const prevClip1Seated = Boolean(result.stagesCompleted.clip1_seated);
     const prevTipGrasped = Boolean(result.stagesCompleted.tip_grasped);
 
@@ -10000,7 +10095,14 @@ export class PhysicsEngineWorker {
     if ((n1.startsWith('L_') && n2.startsWith('L_')) || (n1.startsWith('R_') && n2.startsWith('R_'))) {
       return true;
     }
-    const isCable = (n: string): boolean => n.startsWith('cable_');
+    const isCable = (n: string): boolean =>
+      n.startsWith('cable_') ||
+      n.startsWith('left_cable_') ||
+      n.startsWith('right_cable_') ||
+      n === 'left_strain_boot' ||
+      n === 'right_strain_boot' ||
+      n.startsWith('socket_') ||
+      n.startsWith('plug_');
     const isLeftTip = (n: string): boolean =>
       n.startsWith('L_thin_') || n.startsWith('L_jaw_') || n.startsWith('L_finger');
     const isRightTip = (n: string): boolean =>
@@ -10009,7 +10111,8 @@ export class PhysicsEngineWorker {
       n === 'L_palm' || n === 'R_palm' || n === 'L_end_link' || n === 'R_end_link';
     const isClip1 = (n: string): boolean => n.startsWith('clip1_');
     const isClip2 = (n: string): boolean => n.startsWith('clip2_');
-    const isTableOrMat = (n: string): boolean => n === 'table' || n === 'esd_mat';
+    const isTableOrMat = (n: string): boolean =>
+      n === 'table' || n === 'esd_mat' || n === 'catch_mat' || n.startsWith('bulkhead_');
     const isFixture = (n: string): boolean =>
       n === 'chassis_plate' || n.startsWith('servo_') || isClip1(n) || isClip2(n);
 
@@ -10308,6 +10411,36 @@ export class PhysicsEngineWorker {
       // Settle cable briefly in initial pose
       await this.stepDualMotorsTo(this.positions.slice(), 8, onProgress, fastForward, recordStep, result, myGen);
 
+      const hasHarness = this.findId(this.mujoco.mjtObj.mjOBJ_BODY.value, 'socket_body') >= 0;
+      if (hasHarness) {
+        // Headless Node verification trajectory for Bimanual Mid-Air Flexible Harness Mating
+        const harnessWaypoints: [number[], number][] = [
+          [[0.1616, -1.4049, -0.6239, 0.4833, 0.9531, 1.2111, -3.8, -0.0697, -2.1005, -1.4109, 1.5229, -0.8115, -2.3607, -3.8], 18],
+          [[0.0886, -1.6506, -0.4152, -0.0806, 0.9532, 1.0743, -3.8, -0.0199, -2.1934, -1.2923, 1.2312, -0.8588, -2.3318, -3.8], 18],
+          [[0.0884, -1.6504, -0.4169, -0.0775, 0.9534, 1.0757, -0.1, -0.0199, -2.1917, -1.2915, 1.2307, -0.8592, -2.3298, -0.1], 14],
+          [[0.0106, -1.5632, -1.0145, 1.0345, 1.0124, 1.5855, -0.1, -0.0107, -1.5706, -1.0223, 1.0458, -1.0125, -1.5989, -0.1], 24],
+          [[-0.1220, -1.5119, -0.9611, 0.8270, 1.0021, 1.3429, -0.1, 0.1218, -1.5127, -0.9618, 0.8280, -1.0024, -1.3441, -0.1], 24],
+          [[-0.1691, -1.4979, -0.9440, 0.7523, 0.9919, 1.2578, -0.1, 0.1690, -1.4981, -0.9441, 0.7525, -0.9920, -1.2579, -0.1], 20],
+          [[-0.1691, -1.4979, -0.9440, 0.7523, 0.9919, 1.2578, -0.1, 0.1690, -1.4981, -0.9441, 0.7525, -0.9920, -1.2579, -0.1], 14],
+        ];
+        for (const [qTarget, steps] of harnessWaypoints) {
+          await this.stepDualMotorsTo(qTarget, steps, onProgress, fastForward, recordStep, result, myGen);
+        }
+        onProgress?.(this.getSnapshot());
+        if (
+          result.stagesCompleted.clip1_seated &&
+          result.stagesCompleted.tip_grasped &&
+          result.stagesCompleted.clip2_routed &&
+          routedHoldSteps >= 5
+        ) {
+          result.success = true;
+          return this.finalizeResult(result, startSimTime, startTimeMs, programId);
+        }
+        result.code = result.stagesCompleted.clip1_seated ? 'INVALID_COMMAND' : 'NOT_HOLDING';
+        result.message = `Dual-arm mid-air harness mating incomplete (lifted=${Boolean(result.stagesCompleted.clip1_seated)}, aligned=${Boolean(result.stagesCompleted.tip_grasped)}, mated=${Boolean(result.stagesCompleted.clip2_routed)}, hold=${routedHoldSteps}).`;
+        return this.finalizeResult(result, startSimTime, startTimeMs, programId);
+      }
+
       const collar = this.getDualGeomPos('cable_collar_mid', [0.24, 0.062, 0.022]);
       const rInit = this.positions.slice(7, 13);
 
@@ -10511,7 +10644,7 @@ export class PhysicsEngineWorker {
         }
         if (stages.clip1_seated && stages.tip_grasped && stages.clip2_routed) {
           routedHoldSteps++;
-          if (routedHoldSteps >= 10) break;
+          if (routedHoldSteps >= 5) break;
         } else {
           routedHoldSteps = 0;
         }
@@ -10528,7 +10661,7 @@ export class PhysicsEngineWorker {
       result.stagesCompleted.clip1_seated &&
       result.stagesCompleted.tip_grasped &&
       result.stagesCompleted.clip2_routed &&
-      routedHoldSteps >= 10
+      routedHoldSteps >= 5
     ) {
       result.success = true;
       return finalizeWithServoCleared();

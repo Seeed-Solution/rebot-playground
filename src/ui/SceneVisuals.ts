@@ -32,6 +32,7 @@ import {
   std,
   torusZ,
 } from './three/resources.ts';
+import { toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
 /** Scan cone latch after the last io.recamera_scan, and the fade-out tail inside it (seconds, wall clock). */
 const SCAN_HOLD_S = 1.5;
@@ -60,7 +61,7 @@ export function detectSceneKind(sceneId: string, metas: GeomMeta[]): SceneKind {
   if (names.has('carrier_base') || names.has('screw1_head')) return 'screw';
   if (names.has('feeder_tray') || names.has('target_bin')) return 'so101';
   if (names.has('seat_deck') || names.has('jb_dome') || names.has('ls_hull') || names.has('cradle_base')) return 'assembly';
-  if (names.has('cable_plug_tip') || names.has('chassis_plate') || names.has('clip1_base')) return 'dual_cable';
+  if (names.has('cable_plug_tip') || names.has('chassis_plate') || names.has('clip1_base') || names.has('socket_housing') || names.has('bulkhead_left_post')) return 'dual_cable';
   return SCENE_ID_KIND[sceneId] || 'none';
 }
 
@@ -122,7 +123,7 @@ function crushWeight(u: number): number {
 }
 
 /** Scratch vectors for the cable tube frame transport (no per-frame allocation). */
-const _cv = { t: new THREE.Vector3(), n: new THREE.Vector3(), b: new THREE.Vector3() };
+const _cv = { t: new THREE.Vector3(), n: new THREE.Vector3(), b: new THREE.Vector3(), up: new THREE.Vector3(0, 1, 0) };
 
 interface CableTube {
   /** Geom ids in chain order (strain root first); their live centres are the spline control points. */
@@ -136,6 +137,8 @@ interface CableTube {
   samples: THREE.Vector3[];
   radius: number;
   radial: number;
+  /** Rigid rings (crimp ferrules, ID sleeves) riding the tube at curve parameter t, re-posed every fill. */
+  rings: Array<{ obj: THREE.Object3D; t: number }>;
 }
 
 interface Droplet {
@@ -207,8 +210,8 @@ export class SceneVisuals {
   private lastSimT = -1;
   /** IO-driven status LEDs (L8 latch_led, L9 clip1_led / clip2_led): lens + additive halo per LED. */
   private ioLeds: Array<{ key: string; lens: THREE.MeshStandardMaterial; halo: THREE.MeshBasicMaterial }> = [];
-  /** L9 flexible cable: one preallocated tube rewritten in place from the live cable geoms each snapshot. */
-  private cable: CableTube | null = null;
+  /** L9 flexible cables: preallocated tubes rewritten in place from the live cable geoms each snapshot. */
+  private cables: CableTube[] = [];
   /** reCamera scan cone + detection reticle (under root, so hidden from policy_cam captures). */
   private readonly scanFx = new THREE.Group();
   private readonly scanCone = new THREE.Group();
@@ -970,7 +973,7 @@ export class SceneVisuals {
     this.fixtureHalo = null;
     this.screws = [];
     this.ioLeds = [];
-    this.cable = null;
+    this.cables = [];
     this.brewOn = false;
     this.lastSimT = -1;
     this.cupTiltPivot = null;
@@ -1986,7 +1989,6 @@ export class SceneVisuals {
     const b = this.propBag;
     const brushed = this.brushedTexture();
     const alu = b.mat(std(0xc9d0d8, 0.88, 0.22, { map: brushed, roughnessMap: brushed }));
-    const darkAnod = b.mat(std(0x2a3039, 0.72, 0.32));
     const blackOx = b.mat(std(0x15171b, 0.75, 0.32));
     const chrome = b.mat(std(0xe9edf2, 0.98, 0.08));
     const add = (name: string, build: (m: GeomMeta) => THREE.Object3D | null): void => {
@@ -2130,46 +2132,63 @@ export class SceneVisuals {
       });
     }
 
-    // ---- open-sided CNC V-block fixture: dark anodized cradle, brushed datum walls, brass posts, press-seat deck, QC LED
+    // ---- 6061-T6 brushed aluminium self-centering cradle: base plate, 20-deg V-funnel datum walls at +/-X (the +/-Y sides
+    // stay open for the gripper fingers, as in the MJCF), brass posts, press-seat deck, recessed emerald QC LED
     const cradle = byName.get('cradle_base');
     const led = byName.get('latch_led');
     const brass = b.mat(std(0xd6a73a, 0.95, 0.26));
+    const alu6061 = b.mat(new THREE.MeshPhysicalMaterial({ color: 0xc6ccd3, metalness: 1, roughness: 0.34, roughnessMap: brushed, anisotropy: 0.7, anisotropyRotation: 0 }));
+    const aluDark = b.mat(std(0x3a4048, 0.9, 0.4));
+    const socketHole = b.mat(new THREE.MeshBasicMaterial({ color: 0x030405 }));
+    // counterbored socket-head cap screw flush with a +Z face at z (local)
+    const cbScrew = (g: THREE.Group, x: number, y: number, z: number, r: number): void => {
+      g.add(mesh(b.geo(cylZ(r * 1.16, r * 1.16, 0.0002, 28)), aluDark, x, y, z - 0.00008, false));
+      g.add(mesh(b.geo(cylZ(r, r, 0.0003, 28)), chrome, x, y, z - 0.0001, false));
+      g.add(mesh(b.geo(cylZ(r * 0.42, r * 0.42, 0.0002, 6)), socketHole, x, y, z + 0.00003, false));
+    };
     add('cradle_base', (m) => {
       const [hx, hy, hz] = [m.size[0], m.size[1], m.size[2]];
       const g = new THREE.Group();
-      g.add(mesh(b.geo(rbox(hx * 2, hy * 2, hz * 2, 0.0016, 3)), darkAnod, 0, 0, 0));
-      // brushed guide rails along X outside the pad, stopping short of the LED corner
-      const pad = byName.get('cradle_pad');
-      const ry = pad ? pad.size[1] + (hy - pad.size[1]) / 2 : hy * 0.8;
+      g.add(mesh(b.geo(rbox(hx * 2, hy * 2, hz * 2, 0.001, 3)), alu6061, 0, 0, 0));
       const lo = SceneVisuals.relXY(m, led);
-      const railX0 = -hx + 0.004;
-      const railX1 = lo ? Math.min(hx - 0.004, lo[0] - 0.0075) : hx - 0.004;
-      const railGeo = b.geo(rbox(railX1 - railX0, Math.max(0.003, (hy - (pad?.size[1] ?? hy * 0.7)) * 0.7), 0.0016, 0.0005, 2));
-      for (const sy of [-1, 1]) g.add(mesh(railGeo, alu, (railX0 + railX1) / 2, sy * ry, hz + 0.0008));
-      // M3 socket-head corner bolts (skip the LED corner)
-      const head = b.geo(cylZ(0.0025, 0.0025, 0.0014, 20));
-      const sock = b.geo(cylZ(0.0011, 0.0011, 0.0004, 6));
+      // M4 counterbored corner screws (skip the LED corner)
       for (const sx of [-1, 1]) {
         for (const sy of [-1, 1]) {
           const bx = sx * (hx - 0.0045);
           const by = sy * (hy - 0.0045);
           if (lo && Math.hypot(bx - lo[0], by - lo[1]) < 0.012) continue;
-          g.add(mesh(head, chrome, bx, by, hz + 0.0007, false));
-          g.add(mesh(sock, blackOx, bx, by, hz + 0.0013, false));
+          cbScrew(g, bx, by, hz, 0.0026);
         }
       }
-      // engraved part number on the +X face
-      const plate = this.silkTexture(hy, hz, (c, _P, _s, w, h) => {
-        c.clearRect(0, 0, w, h);
-        c.fillStyle = 'rgba(203,213,225,0.75)';
-        c.font = `700 ${Math.round(h * 0.6)}px ui-monospace, Menlo, monospace`;
-        c.textAlign = 'center';
-        c.textBaseline = 'middle';
-        c.fillText('V-BLOCK FX-08 · DATUM A/B', w / 2, h / 2);
-      }, 512);
-      const face = mesh(b.geo(new THREE.PlaneGeometry(hy * 1.6, hz * 1.4)), b.mat(new THREE.MeshBasicMaterial({ map: plate, transparent: true, toneMapped: false, depthWrite: false })), hx + 0.0001, 0, 0, false);
-      face.rotation.set(Math.PI / 2, Math.PI / 2, 0);
-      g.add(face);
+      // engraved datum silkscreen on the +Y top strip outside the pad, stopping short of the LED
+      const pad = byName.get('cradle_pad');
+      const stripY0 = pad ? pad.size[1] : hy * 0.7;
+      const tx0 = -hx + 0.003;
+      const tx1 = lo ? Math.min(hx - 0.003, lo[0] - 0.008) : hx - 0.003;
+      const tw = tx1 - tx0;
+      const th = (hy - stripY0) * 0.86;
+      const txt = b.tex(
+        canvasTexture(1400, Math.round((1400 * th) / tw), (c, w, h) => {
+          c.clearRect(0, 0, w, h);
+          c.fillStyle = '#fff';
+          c.strokeStyle = '#fff';
+          const s = h / 260;
+          c.lineWidth = 9 * s;
+          c.strokeRect(18 * s, 22 * s, 108 * s, 108 * s);
+          c.beginPath();
+          c.moveTo(36 * s, 112 * s);
+          c.lineTo(108 * s, 112 * s);
+          c.lineTo(72 * s, 40 * s);
+          c.closePath();
+          c.fill();
+          c.font = `700 ${Math.round(92 * s)}px "Noto Sans", "DejaVu Sans", sans-serif`;
+          c.fillText('DATUM A', 150 * s, 105 * s);
+          c.font = `600 ${Math.round(62 * s)}px "Noto Sans", "DejaVu Sans", sans-serif`;
+          c.fillText('SELF-CENTERING CRADLE  ·  6061-T6', 18 * s, 215 * s);
+        }, { colorSpace: THREE.NoColorSpace })
+      );
+      const engr = b.mat(new THREE.MeshStandardMaterial({ color: 0x2c3138, metalness: 0.6, roughness: 0.55, alphaMap: txt, transparent: true, depthWrite: false }));
+      g.add(mesh(b.geo(new THREE.PlaneGeometry(tw, th)), engr, (tx0 + tx1) / 2, (stripY0 + hy) / 2, hz + 0.00005, false));
       return g;
     });
     add('cradle_pad', (m) => {
@@ -2181,22 +2200,50 @@ export class SceneVisuals {
     });
     if (led && cradle && led.pos && cradle.pos) {
       const floorZ = cradle.pos[2] + cradle.size[2] - led.pos[2];
-      add('latch_led', (m) => this.statusLed(m, 'latch_led', floorZ, blackOx, chrome));
+      add('latch_led', (m) => {
+        // IO-driven lens + halo (red -> green on latch_led) sunk into an anodized counterbore in the base plate
+        const g = this.statusLed(m, 'latch_led', floorZ, aluDark, chrome);
+        const r = m.size[0] || 0.004;
+        g.add(mesh(b.geo(new THREE.TorusGeometry(r * 1.62, r * 0.16, 12, 48)), aluDark, 0, 0, floorZ + 0.00005, false));
+        g.add(mesh(b.geo(new THREE.RingGeometry(r * 1.5, r * 1.78, 48)), socketHole, 0, 0, floorZ + 0.00004, false));
+        return g;
+      });
     }
-    // brushed steel front/rear datum walls (+X = DATUM A at the lens end, -X = DATUM B), dark V-notch insert on the inner face
+    // 20-deg self-centering V-funnel datum walls (+X = DATUM A at the lens end, -X = DATUM B): vertical datum face on the
+    // collider's inner plane, 20-deg lead-in flank above it, small top chamfer, counterbored M4 screws on the top land
+    const FUNNEL = THREE.MathUtils.degToRad(20);
     for (const [n, datum] of [['lower_rim_f', 'A'], ['lower_rim_b', 'B']] as const) {
       add(n, (m) => {
         const [hx, hy, hz] = [m.size[0], m.size[1], m.size[2]];
         const inner = n === 'lower_rim_f' ? -1 : 1;
+        const ch = 0.0006;
+        const flankH = Math.min(hz * 1.1, (hx * 2 - 0.0025 - ch) / Math.tan(FUNNEL));
+        const flankW = flankH * Math.tan(FUNNEL);
+        // profile in (u = inner-to-outer, v = z); u = 0 is the collider inner face
+        const prof: Array<[number, number]> = [
+          [0, -hz],
+          [hx * 2, -hz],
+          [hx * 2, hz],
+          [flankW + ch, hz],
+          [flankW, hz - ch],
+          [0, hz - ch - flankH],
+        ];
+        const s = new THREE.Shape(prof.map(([u, v]) => new THREE.Vector2(-inner * (u - hx), v)));
+        const geo = new THREE.ExtrudeGeometry(s, { depth: hy * 2, bevelEnabled: false });
+        geo.rotateX(Math.PI / 2);
+        geo.translate(0, hy, 0);
         const g = new THREE.Group();
-        g.add(mesh(b.geo(rbox(hx * 2, hy * 2, hz * 2, 0.0008, 3)), alu, 0, 0, 0));
-        g.add(mesh(b.geo(box(0.0004, hy * 1.5, hz * 1.3)), darkAnod, inner * (hx + 0.0001), 0, hz * 0.15, false));
-        g.add(mesh(b.geo(box(0.0005, 0.0016, hz * 1.35)), blackOx, inner * (hx + 0.0002), 0, hz * 0.15, false));
-        const tex = this.silkTexture(hx, hy, (c, P, s, w, h) => {
+        g.add(mesh(b.geo(geo), alu6061, 0, 0, 0));
+        const landU = (flankW + ch + hx * 2) / 2;
+        for (const sy of [-1, 1]) cbScrew(g, -inner * (landU - hx), sy * (hy - 0.0035), hz, Math.min(0.0011, (hx * 2 - flankW - ch) * 0.36));
+        const tex = this.silkTexture(hy, hz, (c, P, sc, w, h) => {
           c.clearRect(0, 0, w, h);
-          SceneVisuals.silkLabel(c, P, 0, -hy * 0.55, `DATUM ${datum}`, 0.0026 * s, 'rgba(15,23,42,0.85)');
+          SceneVisuals.silkLabel(c, P, 0, 0, `DATUM ${datum}`, 0.0026 * sc, 'rgba(15,23,42,0.85)');
         });
-        g.add(mesh(b.geo(new THREE.PlaneGeometry(hx * 2 - 0.0012, hy * 2 - 0.0012)), b.mat(new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false })), 0, 0, hz + 0.00008, false));
+        // outer face label, readable from outside the fixture
+        const face = mesh(b.geo(new THREE.PlaneGeometry(hy * 2 - 0.002, hz * 2 - 0.002)), b.mat(new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false })), -inner * (hx + 0.00008), 0, 0, false);
+        face.rotation.set(Math.PI / 2, -inner * Math.PI / 2, 0);
+        g.add(face);
         return g;
       });
     }
@@ -2272,10 +2319,15 @@ export class SceneVisuals {
   }
 
   /**
-   * One half of the split sensor pod as a single group anchored to its collision box (lower_shell_col / joint_bracket_col,
-   * falling back to ls_hull / jb_dome). Both bodies are unrotated in world.xml, so the col frame equals the body frame and
-   * sub-geom offsets below are the XML body-local positions. The seam plane is the col face (z = +hz for A, -hz for B):
-   * lens half-rings are centred on it, so a mated pair (B centre 2*hz above A) closes into one circular lens ring.
+   * One half of the split sensor pod: double-curved superellipsoid pebble shell split by a 3D sinusoidal wave seam
+   * (A = 4.5 mm, 1.5 cycles along X), anchored to its collision box (lower_shell_col / joint_bracket_col, falling back to
+   * ls_hull / jb_dome). Both bodies are unrotated in world.xml, so the col frame equals the body frame.
+   *
+   * Geometry is authored in mm with +Y up / +Z across (pod frame) inside a sub-group scaled 1e-3 and rotated +90 deg about
+   * X, so pod +Y -> body +Z and pod +Z -> body -Y. Both halves share one pod frame: its centre plane sits at
+   * zc = -colHz + hd in the lower_shell frame (belly = col bottom, resting on seat_deck / tray) and at zc - POD_MATE_DZ in the
+   * joint_bracket frame, so with joint_bracket POD_MATE_DZ above lower_shell the two wave rims coincide (zero gap), the
+   * upper crown sits at the joint_bracket col top and the upper rim's wave valleys sit at its col bottom.
    */
   private buildPodHalf(byName: Map<string, GeomMeta>, hide: (...n: string[]) => void, upper: boolean): void {
     const b = this.propBag;
@@ -2287,189 +2339,246 @@ export class SceneVisuals {
     const anchorMeta = col ?? hull;
     if (!anchorMeta) return;
     for (const m of byName.values()) if (m.name === colName || m.name.startsWith(`${p}_`)) hide(m.name);
-    const size = (n: string, d: [number, number, number]): [number, number, number] => {
-      const m = byName.get(n);
-      return m ? [m.size[0] || d[0], m.size[1] || d[1], m.size[2] || d[2]] : d;
+    const V3 = THREE.Vector3;
+    const hullMeta = byName.get('ls_hull') ?? byName.get('jb_dome');
+    const colHz = (col?.size[2] || 0.0075) * 1000;
+    const POD_MATE_DZ = 13.1; // mm: joint_bracket origin above lower_shell origin when mated
+    const totalH = 2 * colHz + POD_MATE_DZ;
+    const WAVE_A = 4.5;
+    // Centre plane above the lower belly: the preview's 14:18 split, raised until the upper half's lowest rim point
+    // (zc - A - POD_MATE_DZ in its own frame) is no lower than its col bottom, so Part B lying on the tray does not sink in.
+    const hdMm = Math.max((totalH * 14) / 32, POD_MATE_DZ + WAVE_A);
+    // pod parameters (mm): approved 58 x 42 x 32 preview shell, sized to the MJCF hull (length / width) and col stack (height)
+    const P = {
+      a: (hullMeta?.size[0] || 0.0255) * 1000,
+      c: (hullMeta?.size[1] || 0.0135) * 1000,
+      hu: totalH - hdMm,
+      hd: hdMm,
+      n: 2.3,
+      mF: 2.8,
+      mB: 2.2,
+      A: WAVE_A,
+      T: 2.4,
+      L: 1.0,
+      LH: 2.2,
     };
-    const sgn = upper ? -1 : 1; // +1: seam above centre (A), -1: seam below centre (B)
-    const colHz = col?.size[2] || 0.0075;
-    const seamZ = sgn * colHz;
-    const [hx, hy, hhz] = size(hullName, [0.0255, 0.0135, 0.0068]);
-    const hullZ = -sgn * 0.0005;
-    const farZ = hullZ - sgn * hhz; // outer (bottom of A / crown of B) face
-    const rc = 0.004;
+    const kL = P.a / 29; // preview length scale (lens / internals)
+    const kW = P.c / 21; // preview width scale
+    const kH = P.hd / 14; // preview height scale
+    const zcLower = -colHz + P.hd;
+    const zc = upper ? zcLower - POD_MATE_DZ : zcLower;
+    const hullZ = upper ? 0.0005 : -0.0005;
 
-    // materials
-    const tint = hull ? new THREE.Color().setRGB(hull.rgba[0], hull.rgba[1], hull.rgba[2], THREE.SRGBColorSpace) : new THREE.Color(upper ? 0xf57a1f : 0xeef1f5);
-    const shellMat = upper
-      ? b.mat(new THREE.MeshPhysicalMaterial({ color: tint, roughness: 0.4, metalness: 0, clearcoat: 0.55, clearcoatRoughness: 0.3, sheen: 0.35, sheenColor: new THREE.Color(0xffd7b0) }))
-      : b.mat(new THREE.MeshPhysicalMaterial({ color: tint, roughness: 0.55, metalness: 0.12, clearcoat: 0.25, clearcoatRoughness: 0.5, sheen: 0.5, sheenColor: new THREE.Color(0xdfe7f2), iridescence: 0.25, iridescenceIOR: 1.4 }));
-    const accentMat = upper ? b.mat(new THREE.MeshPhysicalMaterial({ color: 0xfb9a3c, roughness: 0.35, metalness: 0, clearcoat: 0.6, clearcoatRoughness: 0.25 })) : shellMat;
-    const rabbetMat = b.mat(std(0x2a313b, 0.78, 0.3));
-    const rabbetDeep = b.mat(std(0x1a1f26, 0.7, 0.36));
-    const blackOx = b.mat(std(0x101216, 0.6, 0.4));
-    const chrome = b.mat(std(0xe9edf2, 0.98, 0.1));
-    const brass = b.mat(std(0xe0ac3a, 0.96, 0.22));
-    const glass = b.mat(new THREE.MeshPhysicalMaterial({ color: 0x05080c, roughness: 0.05, metalness: 0.3, clearcoat: 1, clearcoatRoughness: 0.03, emissive: new THREE.Color(0x0e7490), emissiveIntensity: 0.28 }));
-    const cyan = b.mat(new THREE.MeshPhysicalMaterial({ color: 0x14e0d4, roughness: 0.2, metalness: 0, clearcoat: 1, clearcoatRoughness: 0.1, emissive: new THREE.Color(0x22d3ee), emissiveIntensity: 1.0 }));
-
-    // plan-view rounded rectangle (half extents hx, hy, corner radius r)
-    const plan = (ax: number, ay: number, r: number): THREE.Shape => {
-      const rr = Math.max(0.0002, Math.min(r, ax - 1e-5, ay - 1e-5));
-      const s = new THREE.Shape();
-      s.moveTo(-ax + rr, -ay);
-      s.lineTo(ax - rr, -ay);
-      s.absarc(ax - rr, -ay + rr, rr, -Math.PI / 2, 0, false);
-      s.lineTo(ax, ay - rr);
-      s.absarc(ax - rr, ay - rr, rr, 0, Math.PI / 2, false);
-      s.lineTo(-ax + rr, ay);
-      s.absarc(-ax + rr, ay - rr, rr, Math.PI / 2, Math.PI, false);
-      s.lineTo(-ax, -ay + rr);
-      s.absarc(-ax + rr, -ay + rr, rr, Math.PI, Math.PI * 1.5, false);
-      return s;
+    // ---- parametric shell
+    const sgnPow = (v: number, e: number): number => Math.sign(v) * Math.pow(Math.abs(v), e);
+    const env = (xi: number): number => {
+      const m = xi >= 0 ? P.mF : P.mB;
+      return Math.pow(Math.max(0, 1 - Math.pow(Math.abs(xi), m)), 1 / m);
     };
-    const prism = (ax: number, ay: number, r: number, z0: number, z1: number, mat: THREE.Material, shadow = true): THREE.Mesh => {
-      const geo = b.geo(new THREE.ExtrudeGeometry(plan(ax, ay, r), { depth: Math.max(1e-5, z1 - z0), bevelEnabled: false, curveSegments: 8 }));
-      return mesh(geo, mat, 0, 0, z0, shadow);
+    const ys = (xi: number): number => P.A * Math.sin(1.5 * Math.PI * (xi + 1));
+    const ysLip = (xi: number): number => ys(xi) + P.LH;
+    const XI = (k: number, N: number): number => -Math.cos((Math.PI * k) / N);
+    type Pt = [number, number, number];
+    const shellPt = (xi: number, phi: number, ins: number): Pt => {
+      const e = env(xi);
+      const s = Math.sin(phi);
+      const c = Math.cos(phi);
+      const hy = (s >= 0 ? P.hu : P.hd) - ins;
+      return [xi * (P.a - ins), hy * e * sgnPow(s, 2 / P.n), (P.c - ins) * e * sgnPow(c, 2 / P.n)];
     };
-    // (u, v, w) -> (x = w, y = u, z = v): 2D shapes in the YZ plane extruded along +X
-    const toYZ = new THREE.Matrix4().set(0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1);
-    const a0 = upper ? 0 : Math.PI; // half ring opens away from the seam
-    const halfAnnulus = (r0: number, r1: number, depth: number): THREE.BufferGeometry => {
-      const s = new THREE.Shape();
-      s.moveTo(Math.cos(a0) * r1, Math.sin(a0) * r1);
-      s.absarc(0, 0, r1, a0, a0 + Math.PI, false);
-      if (r0 > 0) {
-        s.lineTo(Math.cos(a0 + Math.PI) * r0, Math.sin(a0 + Math.PI) * r0);
-        s.absarc(0, 0, r0, a0 + Math.PI, a0, true);
+    const phiAt = (xi: number, y: number, ins: number, side: number): number => {
+      const hh = ((y >= 0 ? P.hu : P.hd) - ins) * env(xi);
+      let t = hh > 1e-6 ? y / hh : 0;
+      t = Math.max(-0.985, Math.min(0.985, t));
+      const f = Math.asin(sgnPow(t, P.n / 2));
+      return side === 0 ? f : Math.PI - f;
+    };
+    const gridGeom = (rows: number, cols: number, fn: (i: number, j: number) => Pt): THREE.BufferGeometry => {
+      const pos: number[] = [];
+      const idx: number[] = [];
+      for (let i = 0; i <= rows; i++) for (let j = 0; j <= cols; j++) pos.push(...fn(i, j));
+      for (let i = 0; i < rows; i++) {
+        for (let j = 0; j < cols; j++) {
+          const a = i * (cols + 1) + j;
+          const c = a + cols + 1;
+          idx.push(a, c, a + 1, a + 1, c, c + 1);
+        }
       }
-      s.closePath();
-      return b.geo(new THREE.ExtrudeGeometry(s, { depth, bevelEnabled: false, curveSegments: 40 }).applyMatrix4(toYZ));
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      g.setIndex(idx);
+      g.computeVertexNormals();
+      return b.geo(g);
     };
-    const halfTorus = (r: number, tube: number): THREE.BufferGeometry => {
-      const t = new THREE.TorusGeometry(r, tube, 8, 40, Math.PI);
-      if (!upper) t.rotateZ(Math.PI);
-      return b.geo(t.applyMatrix4(toYZ));
-    };
-
-    const g = new THREE.Group();
-    // ---- sculpted half-housing: straight-walled prism from the seam ledge, rounded outer cap (A belly / B crown)
-    const bt = upper ? 0.003 : 0.0024;
-    const [rabX, rabY, rabHz] = size(upper ? 'jb_rabbet_lip' : 'ls_rabbet_step', upper ? [0.024, 0.012, 0.001] : [0.0235, 0.0115, 0.001]);
-    const rabZ = seamZ - sgn * rabHz; // XML rabbet centre: A +0.0066 / B -0.0065
-    const ledgeZ = rabZ - sgn * rabHz; // shell body meets the dark rabbet band here
-    const capInner = farZ + sgn * bt; // where the rounded cap blends into the straight walls
-    g.add(prism(hx, hy, rc, Math.min(ledgeZ, capInner), Math.max(ledgeZ, capInner), shellMat));
-    const capGeo = b.geo(
-      new THREE.ExtrudeGeometry(plan(hx - bt, hy - bt, Math.max(0.0003, rc - bt)), { depth: 0.0002, bevelEnabled: true, bevelThickness: bt, bevelSize: bt, bevelSegments: 5, curveSegments: 8 })
-    );
-    g.add(mesh(capGeo, shellMat, 0, 0, upper ? farZ - bt - 0.0002 : farZ + bt));
-    // ---- dark anodized stepped rabbet: ledge frame + tongue (A) / skirt lip with tongue groove (B)
-    const ledge = new THREE.Shape(plan(hx - 0.0002, hy - 0.0002, rc).getPoints(12));
-    ledge.holes.push(new THREE.Path(plan(rabX, rabY, rc * 0.6).getPoints(12).reverse()));
-    g.add(mesh(b.geo(new THREE.ExtrudeGeometry(ledge, { depth: 0.0003, bevelEnabled: false })), rabbetDeep, 0, 0, ledgeZ - (upper ? 0.0003 : 0) + sgn * 0.00002, false));
-    g.add(prism(rabX, rabY, rc * 0.6, Math.min(ledgeZ, seamZ), Math.max(ledgeZ, seamZ), rabbetMat));
-    // chamfer highlight where the band meets the shell
-    g.add(prism(rabX + 0.00025, rabY + 0.00025, rc * 0.6, ledgeZ - 0.00012, ledgeZ + 0.00012, chrome, false));
-    const pinX = 0.0185; // ls_pin_f / ls_pin_b x = +/-0.0185
-    const [pinR, pinHh] = size('ls_pin_f', [0.0022, 0.0022, 0]);
-    if (!upper) {
-      // brass locating dowels (XML z = 0.0092, protruding above the tongue) with pressed-in collars
-      const pinZ = 0.0092;
-      const dowel = b.geo(latheZ([[0.00005, -pinHh], [pinR, -pinHh], [pinR, pinHh - pinR * 0.5], [pinR * 0.6, pinHh], [0.00005, pinHh]], 28));
-      const collar = b.geo(new THREE.TorusGeometry(pinR * 1.12, pinR * 0.2, 8, 28));
-      for (const sx of [-1, 1]) {
-        g.add(mesh(dowel, brass, sx * pinX, 0, pinZ, false));
-        g.add(mesh(collar, blackOx, sx * pinX, 0, seamZ + 0.0001, false));
-      }
-    } else {
-      // locating bores + tongue groove on the skirt underside (visible while Part B is carried)
-      const groove = new THREE.Shape(plan(rabX - 0.0006, rabY - 0.0006, rc * 0.5).getPoints(12));
-      groove.holes.push(new THREE.Path(plan(rabX - 0.0022, rabY - 0.0022, rc * 0.4).getPoints(12).reverse()));
-      g.add(mesh(b.geo(new THREE.ExtrudeGeometry(groove, { depth: 0.0002, bevelEnabled: false })), blackOx, 0, 0, seamZ - 0.0001, false));
-      const bore = b.geo(cylZ(pinR * 1.05, pinR * 1.05, 0.0003, 28));
-      const bush = b.geo(new THREE.TorusGeometry(pinR * 1.15, pinR * 0.18, 8, 28));
-      for (const sx of [-1, 1]) {
-        g.add(mesh(bore, b.mat(std(0x050607, 0.2, 0.8)), sx * pinX, 0, seamZ - 0.00012, false));
-        g.add(mesh(bush, brass, sx * pinX, 0, seamZ - 0.00005, false));
-      }
-    }
-    // ---- front (+X) optical lens half-ring, centred on the seam: bezel from the rabbet face out to the XML lens front
-    const lensSize = size(upper ? 'jb_lens_upper' : 'ls_lens_lower', [0.0022, 0.0095, 0.0052]);
-    const lensFront = 0.0255 + lensSize[0];
-    const lensBack = Math.min(rabX, hx) - 0.0002;
-    const depth = lensFront - lensBack;
-    const rOut = Math.min(lensSize[1] * 0.92, hy - 0.0008);
-    const rGlass = rOut * 0.7;
-    const lens = new THREE.Group();
-    lens.position.set(lensBack, 0, seamZ);
-    lens.add(mesh(halfAnnulus(rGlass, rOut, depth), rabbetMat, 0, 0, 0));
-    lens.add(mesh(halfAnnulus(rGlass * 0.78, rGlass, depth - 0.0004), blackOx, 0, 0, 0, false));
-    lens.add(mesh(halfAnnulus(0, rGlass * 0.8, 0.0002), glass, depth - 0.0012, 0, 0, false));
-    lens.add(mesh(halfAnnulus(rGlass * 0.34, rGlass * 0.44, 0.0001), b.mat(std(0x1e3a5f, 0.6, 0.2, { emissive: new THREE.Color(0x38bdf8), emissiveIntensity: 0.35 })), depth - 0.00095, 0, 0, false));
-    lens.add(mesh(halfTorus(rOut - 0.00025, 0.0003), chrome, depth, 0, 0, false));
-    lens.add(mesh(halfTorus(rGlass + 0.0001, 0.00018), chrome, depth - 0.0003, 0, 0, false));
-    g.add(lens);
-    // ---- cyan alignment key on the +X/+Y corner, brought out flush with the +Y wall so it reads from the overview cam
-    const keyName = upper ? 'jb_key_fin' : 'ls_key_tab';
-    const key = byName.get(keyName);
-    const [kx, , kz] = size(keyName, upper ? [0.0055, 0.0032, 0.0022] : [0.0055, 0.0032, 0.0018]);
-    const keyCx = 0.0165;
-    const keyCz = upper ? -0.0025 : 0.0065;
-    if (key || hull) {
-      if (!upper) {
-        const y0 = 0.0095 - 0.0032;
-        const y1 = hy + 0.0003;
-        g.add(mesh(b.geo(rbox(kx * 2, y1 - y0, kz * 2, 0.0004, 2)), cyan, keyCx, (y0 + y1) / 2, keyCz, false));
+    const capGeom = (ins: number, yFn: (xi: number) => number, isUpper: boolean, N = 200, Mc = 150): THREE.BufferGeometry =>
+      gridGeom(N, Mc, (i, j) => {
+        const xi = XI(i, N);
+        const f = phiAt(xi, yFn(xi), ins, 0);
+        const back = Math.PI - f;
+        const end = isUpper ? back : back - 2 * Math.PI;
+        return shellPt(xi, f + ((end - f) * j) / Mc, ins);
+      });
+    const seamPt = (s: number, ins: number, yFn: (xi: number) => number): Pt => {
+      let xi: number;
+      let side: number;
+      if (s <= 0.5) {
+        xi = -Math.cos(Math.PI * s * 2);
+        side = 0;
       } else {
-        const z0 = ledgeZ;
-        const z1 = keyCz + kz;
-        g.add(mesh(b.geo(rbox(kx * 2, 0.0008, z1 - z0, 0.0003, 2)), cyan, keyCx, hy + 0.0001, (z0 + z1) / 2, false));
-        // matching key notch cut into the skirt lip
-        g.add(mesh(b.geo(box(kx * 2, 0.0006, rabHz * 2)), cyan, keyCx, rabY + 0.00005, rabZ, false));
+        xi = Math.cos(Math.PI * (s - 0.5) * 2);
+        side = 1;
       }
-    }
-    // ---- CNC housing ribs + recessed M2 fastener bosses on both long sides
-    const midZ = (ledgeZ + capInner) / 2;
-    const wallH = Math.abs(ledgeZ - capInner);
-    const ribGeo = b.geo(rbox(0.0008, 0.0005, wallH * 0.78, 0.0002, 1));
-    const bossGeo = b.geo(new THREE.CylinderGeometry(0.0019, 0.0019, 0.0004, 24));
-    const headGeo = b.geo(new THREE.CylinderGeometry(0.0011, 0.0011, 0.0004, 20));
-    const sockGeo = b.geo(new THREE.CylinderGeometry(0.00045, 0.00045, 0.0001, 6));
-    for (const sy of [-1, 1]) {
-      for (const rx of [-0.0145, -0.0118, -0.0091]) g.add(mesh(ribGeo, accentMat, rx, sy * (hy + 0.0001), midZ, false));
-      for (const bx of [-0.0190, 0.004]) {
-        const y = sy * (hy + 0.00005);
-        g.add(mesh(bossGeo, rabbetDeep, bx, y, midZ, false));
-        g.add(mesh(headGeo, chrome, bx, y + sy * 0.0001, midZ, false));
-        g.add(mesh(sockGeo, blackOx, bx, y + sy * 0.00032, midZ, false));
+      return shellPt(xi, phiAt(xi, yFn(xi), ins, side), ins);
+    };
+    const stripGeom = (fa: (s: number) => Pt, fb: (s: number) => Pt, N = 400): THREE.BufferGeometry =>
+      gridGeom(N, 1, (i, j) => (j === 0 ? fa(i / N) : fb(i / N)));
+    const surfFrame = (xi: number, y: number, side: number): { p: THREE.Vector3; n: THREE.Vector3 } => {
+      const f = phiAt(xi, y, 0, side);
+      const d = 1e-3;
+      const pt = new V3(...shellPt(xi, f, 0));
+      const du = new V3(...shellPt(xi + d, f, 0)).sub(new V3(...shellPt(xi - d, f, 0)));
+      const dv = new V3(...shellPt(xi, f + d, 0)).sub(new V3(...shellPt(xi, f - d, 0)));
+      const n = new V3().crossVectors(du, dv).normalize();
+      if (n.dot(pt) < 0) n.negate();
+      return { p: pt, n };
+    };
+    const latheXmm = (profile: Array<[number, number]>, segs: number, phiStart: number, phiLen: number): THREE.BufferGeometry => {
+      const g = new THREE.LatheGeometry(profile.map(([r, x]) => new THREE.Vector2(r * kL, x * kL)), segs, phiStart, phiLen);
+      g.rotateZ(-Math.PI / 2);
+      return b.geo(toCreasedNormals(g, THREE.MathUtils.degToRad(32)));
+    };
+    const pm = (geo: THREE.BufferGeometry, mat: THREE.Material, cast = true): THREE.Mesh => {
+      const m = new THREE.Mesh(geo, mat);
+      m.castShadow = cast;
+      m.receiveShadow = true;
+      return m;
+    };
+    const cylBetween = (a: THREE.Vector3, c: THREE.Vector3, r: number, mat: THREE.Material, seg = 24): THREE.Mesh => {
+      const d = new V3().subVectors(c, a);
+      const m = pm(b.geo(new THREE.CylinderGeometry(r, r, d.length(), seg)), mat);
+      m.position.copy(a).addScaledVector(d, 0.5);
+      m.quaternion.setFromUnitVectors(new V3(0, 1, 0), d.normalize());
+      return m;
+    };
+
+    // ---- materials (approved preview palette)
+    const ds = THREE.DoubleSide;
+    const shellOuter = upper
+      ? b.mat(new THREE.MeshPhysicalMaterial({ color: 0xf08a24, roughness: 0.62, metalness: 0, clearcoat: 0.08, clearcoatRoughness: 0.6, side: ds }))
+      : b.mat(new THREE.MeshPhysicalMaterial({ color: 0xeef2f6, roughness: 0.36, metalness: 0, clearcoat: 0.35, clearcoatRoughness: 0.35, sheen: 0.4, sheenColor: new THREE.Color(0xffffff), sheenRoughness: 0.5, side: ds }));
+    const shellInner = b.mat(new THREE.MeshPhysicalMaterial({ color: upper ? 0xb5621a : 0xd5dbe2, roughness: upper ? 0.7 : 0.55, metalness: 0, side: ds }));
+    const darkAnod = b.mat(new THREE.MeshPhysicalMaterial({ color: 0x1e232a, roughness: 0.34, metalness: 0.75, side: ds }));
+    const bezelMat = b.mat(new THREE.MeshPhysicalMaterial({ color: 0x262b33, roughness: 0.28, metalness: 0.85, clearcoat: 0.3, side: ds }));
+    const chrome = b.mat(new THREE.MeshPhysicalMaterial({ color: 0xe6eaef, roughness: 0.1, metalness: 1 }));
+    const glass = b.mat(new THREE.MeshPhysicalMaterial({ color: 0x0a1220, roughness: 0.04, metalness: 0.1, clearcoat: 1, clearcoatRoughness: 0.02, iridescence: 0.85, iridescenceIOR: 1.7, iridescenceThicknessRange: [250, 650] }));
+    const brass = b.mat(new THREE.MeshPhysicalMaterial({ color: 0xd4a843, roughness: 0.22, metalness: 1 }));
+    const cyan = b.mat(new THREE.MeshStandardMaterial({ color: 0x22d3ee, emissive: new THREE.Color(0x0ea5c4), emissiveIntensity: 0.7, roughness: 0.35 }));
+    const pcbMat = b.mat(new THREE.MeshStandardMaterial({ color: 0x1f6b3a, roughness: 0.5, metalness: 0.1 }));
+    const chipMat = b.mat(new THREE.MeshStandardMaterial({ color: 0x111316, roughness: 0.4, metalness: 0.3 }));
+
+    const pod = new THREE.Group();
+    pod.scale.setScalar(0.001);
+    pod.rotation.x = Math.PI / 2;
+    pod.position.z = zc / 1000;
+    const bezelProf: Array<[number, number]> = [[8.2, 18], [8.8, 20], [8.8, 29.2], [8.4, 30.8], [7.4, 31.4], [6.5, 31.4], [6.0, 30.6], [5.9, 29.2], [5.0, 29.0]];
+    const lensRing = (): THREE.Mesh => {
+      const ring = pm(b.geo(new THREE.TorusGeometry(6.95 * kL, 0.28 * kL, 12, 72, Math.PI)), chrome);
+      ring.rotation.set(0, Math.PI / 2, upper ? 0 : Math.PI);
+      ring.position.x = 31.45 * kL;
+      return ring;
+    };
+    // cyan index key on the +Y body side (pod side 1 = pod -Z), at the xi = 0.42 seam flank
+    const keyFrame = surfFrame(0.42, ys(0.42) + (upper ? 2.0 : -2.0), 1);
+
+    if (!upper) {
+      pod.add(pm(capGeom(0, ys, false), shellOuter));
+      pod.add(pm(capGeom(P.T, ys, false), shellInner));
+      pod.add(pm(stripGeom((s) => seamPt(s, 0, ys), (s) => seamPt(s, P.L, ys)), shellOuter));
+      // dark anodized rabbet lip: outer wall, top, inner wall
+      pod.add(pm(stripGeom((s) => seamPt(s, P.L, ys), (s) => seamPt(s, P.L, ysLip)), darkAnod));
+      pod.add(pm(stripGeom((s) => seamPt(s, P.L, ysLip), (s) => seamPt(s, P.T, ysLip)), darkAnod));
+      pod.add(pm(stripGeom((s) => seamPt(s, P.T, ysLip), (s) => seamPt(s, P.T, ys)), darkAnod));
+      // lower lens bezel half + whole recessed glass element + aperture ring
+      pod.add(pm(latheXmm(bezelProf, 72, 0, Math.PI), bezelMat));
+      pod.add(lensRing());
+      const glassM = pm(b.geo(new THREE.SphereGeometry(5.9 * kL, 48, 24)), glass);
+      glassM.scale.set(0.32, 1, 1);
+      glassM.position.x = 29.1 * kL;
+      pod.add(glassM);
+      const aperture = pm(b.geo(new THREE.TorusGeometry(4.2 * kL, 0.35 * kL, 10, 48)), darkAnod);
+      aperture.rotation.y = Math.PI / 2;
+      aperture.position.x = 30.6 * kL;
+      pod.add(aperture);
+      // internal green PCB + SoC + image sensor + lens barrel
+      const pcbShape = new THREE.Shape();
+      pcbShape.absellipse(0, 0, 15 * kL, 9 * kW, 0, Math.PI * 2, false, 0);
+      const pcb = pm(b.geo(new THREE.ExtrudeGeometry(pcbShape, { depth: 1.2, bevelEnabled: false, curveSegments: 32 })), pcbMat);
+      pcb.rotation.x = -Math.PI / 2;
+      pcb.position.y = -7.6 * kH;
+      pod.add(pcb);
+      const chip = pm(b.geo(rbox(7 * kL, 1.4, 7 * kW, 0.3, 2)), chipMat);
+      chip.position.set(-3 * kL, -7.6 * kH + 1.7, 0);
+      pod.add(chip);
+      const sensor = pm(b.geo(rbox(5 * kL, 5 * kH, 6 * kW, 0.4, 2)), chipMat);
+      sensor.position.set(13.5 * kL, -3.5 * kH, 0);
+      pod.add(sensor);
+      const barrel = pm(b.geo(new THREE.CylinderGeometry(3.2 * kL, 3.2 * kL, 8 * kL, 40)), darkAnod);
+      barrel.rotation.z = -Math.PI / 2;
+      barrel.position.set(19 * kL, -0.5 * kH, 0);
+      pod.add(barrel);
+      // brass dowel pins + bosses at the two wave peaks (diagonal)
+      for (const [xi, side] of [[-2 / 3, 0], [2 / 3, 1]] as const) {
+        const ins = (P.L + P.T) / 2;
+        const top = new V3(...shellPt(xi, phiAt(xi, ysLip(xi), ins, side), ins));
+        const inward = new V3(-top.x, 0, -top.z).normalize();
+        const axis = new V3(0, 1, 0).addScaledVector(inward, 0.17).normalize();
+        pod.add(cylBetween(top.clone().add(new V3(0, -8, 0)).addScaledVector(inward, 0.6), top.clone().addScaledVector(inward, 0.6), 1.6, shellInner));
+        const tip = top.clone().addScaledVector(axis, 4.2);
+        pod.add(cylBetween(top.clone().addScaledVector(axis, -1), tip, 1.0, brass, 28));
+        const cone = pm(b.geo(new THREE.SphereGeometry(1.0, 24, 12, 0, Math.PI * 2, 0, Math.PI / 2)), brass);
+        cone.position.copy(tip);
+        cone.quaternion.setFromUnitVectors(new V3(0, 1, 0), axis);
+        pod.add(cone);
       }
+      // cyan index notch inlay
+      const notch = pm(b.geo(rbox(2.8, 3.4, 0.7, 0.2, 2)), cyan, false);
+      notch.position.copy(keyFrame.p).addScaledVector(keyFrame.n, 0.05);
+      notch.lookAt(keyFrame.p.clone().add(keyFrame.n));
+      pod.add(notch);
+    } else {
+      pod.add(pm(capGeom(0, ys, true), shellOuter));
+      pod.add(pm(capGeom(P.T, ysLip, true), shellInner));
+      pod.add(pm(stripGeom((s) => seamPt(s, 0, ys), (s) => seamPt(s, P.L, ys)), shellOuter));
+      // internal rabbet socket receiving the lower lip
+      pod.add(pm(stripGeom((s) => seamPt(s, P.L, ys), (s) => seamPt(s, P.L, ysLip)), shellInner));
+      pod.add(pm(stripGeom((s) => seamPt(s, P.L, ysLip), (s) => seamPt(s, P.T, ysLip)), shellInner));
+      // upper lens bezel half closes the 360-deg ring
+      pod.add(pm(latheXmm(bezelProf, 72, Math.PI, Math.PI), bezelMat));
+      pod.add(lensRing());
+      // sculpted dorsal crown rib
+      const ribPts: THREE.Vector3[] = [];
+      for (let k = 0; k <= 40; k++) {
+        const xi = -0.8 + (1.42 * k) / 40;
+        ribPts.push(new V3(xi * P.a, P.hu * env(xi) + 0.15, 0));
+      }
+      const rib = pm(b.geo(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(ribPts), 160, 1.5, 24)), shellOuter);
+      rib.scale.set(1, 1, 0.85);
+      pod.add(rib);
+      for (const q of [ribPts[0], ribPts[ribPts.length - 1]]) {
+        const e = pm(b.geo(new THREE.SphereGeometry(1.5, 24, 16)), shellOuter);
+        e.position.copy(q);
+        e.scale.z = 0.85;
+        pod.add(e);
+      }
+      // cyan index tab
+      const tab = pm(b.geo(rbox(2.8, 3.4, 1.0, 0.25, 2)), cyan, false);
+      tab.position.copy(keyFrame.p).addScaledVector(keyFrame.n, 0.25);
+      tab.lookAt(keyFrame.p.clone().add(keyFrame.n));
+      pod.add(tab);
     }
-    // ---- part marking on the rear (-X) wall
-    const tagW = (hy - rc) * 2 - 0.001;
-    const tagH = Math.min(0.0036, wallH * 0.8);
-    const tagTex = this.propBag.tex(
-      canvasTexture(512, Math.round((512 * tagH) / tagW), (c, w, h) => {
-        c.clearRect(0, 0, w, h);
-        c.fillStyle = upper ? 'rgba(67,20,7,0.8)' : 'rgba(51,65,85,0.8)';
-        c.font = `700 ${Math.round(h * 0.62)}px ui-monospace, Menlo, monospace`;
-        c.textAlign = 'center';
-        c.textBaseline = 'middle';
-        c.fillText(upper ? 'reCamera · B' : 'reCamera · A', w / 2, h / 2);
-      })
-    );
-    const tag = mesh(b.geo(new THREE.PlaneGeometry(tagW, tagH)), b.mat(new THREE.MeshBasicMaterial({ map: tagTex, transparent: true, depthWrite: false })), -hx - 0.0001, 0, midZ, false);
-    tag.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(new THREE.Vector3(0, -1, 0), new THREE.Vector3(0, 0, 1), new THREE.Vector3(-1, 0, 0)));
-    g.add(tag);
-    // ---- Part B dorsal crown alignment ridge with groove + press target
-    if (upper) {
-      const [rx, ry, rz] = size('jb_ridge', [0.0165, 0.0036, 0.0016]);
-      const ridgeZ = 0.0078;
-      g.add(mesh(b.geo(rbox(rx * 2, ry * 2, rz * 2, Math.min(ry, rz) * 0.8, 4)), accentMat, 0, 0, ridgeZ));
-      g.add(mesh(b.geo(box(rx * 1.7, 0.0004, 0.0002)), b.mat(std(0x7c2d12, 0.1, 0.6)), 0, 0, ridgeZ + rz + 0.00005, false));
-      g.add(mesh(b.geo(cylZ(ry * 0.72, ry * 0.72, 0.0003, 28)), chrome, 0, 0, ridgeZ + rz + 0.0001, false));
-      g.add(mesh(b.geo(new THREE.TorusGeometry(ry * 0.72, 0.00012, 6, 28)), b.mat(std(0x3b4048, 0.6, 0.4)), 0, 0, ridgeZ + rz + 0.00026, false));
-    }
+
+    const g = new THREE.Group(); // anchor() overwrites the root matrix; the scaled/rotated pod frame lives one level down
+    g.add(pod);
     this.anchor(g, anchorMeta, col ? null : translation(0, 0, -hullZ));
   }
 
@@ -2749,6 +2858,390 @@ export class SceneVisuals {
       g.add(mesh(b.geo(new THREE.CylinderGeometry(0.0036, 0.0046, 0.004, 24)), b.mat(std(0x111317, 0.05, 0.75)), 0, hy + 0.002, 0, false));
       return g;
     });
+    this.buildHarnessMating(byName, hide);
+  }
+
+  // ---------------------------------------------------------------- L9 v9: mid-air harness-to-harness mating
+
+  /**
+   * L9 mid-air flexible harness mating cell (env_dual.py): ESD bench mat + catch mat, two cable-feed bulkheads,
+   * cobalt 4-pin receptacle on socket_body, silver 4-pin plug on plug_body and two live braided harness tubes.
+   * Every piece is a no-op when its MJCF geom is missing, so the legacy clip/servo scene keeps rendering.
+   */
+  private buildHarnessMating(byName: Map<string, GeomMeta>, hide: (...n: string[]) => void): void {
+    const b = this.propBag;
+    const add = (name: string, build: (m: GeomMeta) => THREE.Object3D | null): void => {
+      const m = byName.get(name);
+      if (!m) return;
+      const o = build(m);
+      if (!o) return;
+      hide(name);
+      this.anchor(o, m);
+    };
+    const phys = (p: THREE.MeshPhysicalMaterialParameters): THREE.MeshPhysicalMaterial => b.mat(new THREE.MeshPhysicalMaterial(p));
+    const DS = THREE.DoubleSide;
+    const brushed = this.brushedTexture();
+    const cobalt = phys({ color: 0x1f50c4, roughness: 0.3, metalness: 0.85, clearcoat: 0.4, clearcoatRoughness: 0.2, side: DS });
+    const cobaltDeep = phys({ color: 0x173a8e, roughness: 0.32, metalness: 0.85, side: DS });
+    const gunmetal = phys({ color: 0x5b626b, roughness: 0.28, metalness: 1, side: DS });
+    const silver = phys({ color: 0xcfd4db, roughness: 0.2, metalness: 1, side: DS });
+    const gold = phys({ color: 0xf0bf55, roughness: 0.14, metalness: 1 });
+    const chrome = phys({ color: 0xe6eaef, roughness: 0.1, metalness: 1 });
+    const insulator = b.mat(std(0x121417, 0, 0.6, { side: DS }));
+    const rubber = b.mat(std(0x15171a, 0, 0.88, { side: DS }));
+    const hole = b.mat(new THREE.MeshBasicMaterial({ color: 0x030405 }));
+    const bulkMat = phys({ color: 0x2b3038, roughness: 0.4, metalness: 0.8 });
+    const anodDark = phys({ color: 0x1e232a, roughness: 0.34, metalness: 0.75, roughnessMap: brushed });
+    const aluDark = b.mat(std(0x3a4048, 0.9, 0.4));
+    const cyanMat = b.mat(std(0x22d3ee, 0, 0.35, { emissive: new THREE.Color(0x0ea5c4), emissiveIntensity: 0.7 }));
+    const orange = phys({ color: 0xfa9e1a, roughness: 0.42, metalness: 0.1, clearcoat: 0.3 });
+    const yellow = b.mat(std(0xf2c300, 0.05, 0.45));
+
+    /** Lathe around the local Y axis (the connector axis in the socket/plug housing frames). */
+    const latheY = (prof: Array<[number, number]>, seg = 96): THREE.BufferGeometry =>
+      b.geo(new THREE.LatheGeometry(prof.map(([r, y]) => new THREE.Vector2(r, y)), seg));
+    const cylY = (r: number, h: number, seg = 48): THREE.BufferGeometry => b.geo(new THREE.CylinderGeometry(r, r, h, seg));
+    const ringY = (r: number, tube: number): THREE.BufferGeometry => b.geo(new THREE.TorusGeometry(r, tube, 10, 48).rotateX(Math.PI / 2));
+    /** Knurled sleeve around Y: open cylinder with alternating ridge/valley columns over a solid core. */
+    const knurl = (g: THREE.Group, r: number, h: number, y: number, teeth: number, mat: THREE.Material): void => {
+      const depth = Math.min(0.00035, r * 0.04);
+      const n = teeth * 2;
+      const kg = new THREE.CylinderGeometry(r, r, h, n, 1, true);
+      const p = kg.getAttribute('position') as THREE.BufferAttribute;
+      for (let k = 0; k < p.count; k++) {
+        const x = p.getX(k);
+        const z = p.getZ(k);
+        const len = Math.hypot(x, z) || 1;
+        const rr = (k % (n + 1)) % 2 ? r - depth : r;
+        p.setXYZ(k, (x / len) * rr, p.getY(k), (z / len) * rr);
+      }
+      kg.computeVertexNormals();
+      g.add(mesh(b.geo(kg), mat, 0, y, 0));
+      g.add(mesh(cylY(r - depth, h, 48), mat, 0, y, 0, false));
+    };
+    /** Ribbed rubber strain-relief boot along Y from y0 (radius r0) to y1 (radius r1). */
+    const bootY = (y0: number, y1: number, r0: number, r1: number, ribs = 6): THREE.BufferGeometry => {
+      const prof: Array<[number, number]> = [[0.0001, y0]];
+      for (let k = 0; k <= 48; k++) {
+        const t = k / 48;
+        const rib = 0.00042 * Math.max(0, Math.sin(t * ribs * Math.PI * 2)) * (1 - t * 0.6);
+        prof.push([r0 + (r1 - r0) * t + rib, y0 + (y1 - y0) * t]);
+      }
+      return latheY(prof, 48);
+    };
+    const pinRing = (k: number, rad: number): [number, number] => {
+      const a = Math.PI / 4 + (k * Math.PI) / 2;
+      return [rad * Math.sin(a), rad * Math.cos(a)];
+    };
+
+    // ---- ESD workbench mat (hazard border) under the central catch mat and both bulkheads
+    const catchMat = byName.get('catch_mat');
+    if (catchMat?.pos) {
+      const bl = byName.get('bulkhead_left_post');
+      const br = byName.get('bulkhead_right_post');
+      const reachY = Math.max(catchMat.size[1], Math.abs((bl?.pos?.[1] ?? 0) - catchMat.pos[1]) + 0.016, Math.abs((br?.pos?.[1] ?? 0) - catchMat.pos[1]) + 0.016);
+      const hx = catchMat.size[0] + 0.04;
+      const hy = reachY + 0.03;
+      const hz = 0.0004;
+      const tex = this.silkTexture(hx, hy, (c, P, s, w, h) => {
+        SceneVisuals.drawEsdBase(c, w, h, s, true);
+        SceneVisuals.silkLabel(c, P, hx - 0.018, 0, 'DUAL-ARM MID-AIR HARNESS MATING CELL  ·  ESD ⏚', 0.0068 * s, 'rgba(226,232,240,0.62)', 600);
+        SceneVisuals.silkLabel(c, P, -hx + 0.02, hy * 0.62, '◀ J1 RECEPTACLE · ARM L', 0.0058 * s, 'rgba(96,165,250,0.8)');
+        SceneVisuals.silkLabel(c, P, -hx + 0.02, -hy * 0.62, 'ARM R · J2 PLUG ▶', 0.0058 * s, 'rgba(250,204,21,0.8)');
+      });
+      const g = new THREE.Group();
+      g.add(mesh(b.geo(rbox(hx * 2, hy * 2, hz * 2, hz * 0.9, 1)), b.mat(std(0x1b2530, 0.04, 0.86)), 0, 0, 0, false));
+      g.add(mesh(b.geo(new THREE.PlaneGeometry(hx * 2 - 0.0006, hy * 2 - 0.0006)), b.mat(std(0xffffff, 0.04, 0.8, { map: tex })), 0, 0, hz + 0.00006, false));
+      g.position.set(catchMat.pos[0], catchMat.pos[1], hz);
+      g.traverse((o) => (o.receiveShadow = true));
+      this.props.add(g);
+    }
+
+    // ---- dark soft rubber catch mat with transverse anti-roll ribs (left clear around the mate-zone ring)
+    add('catch_mat', (m) => {
+      const [hx, hy, hz] = [m.size[0], m.size[1], m.size[2]];
+      const g = new THREE.Group();
+      g.add(mesh(b.geo(rbox(hx * 2, hy * 2, hz * 2, hz * 0.95, 2)), b.mat(std(0x2a3631, 0, 0.95)), 0, 0, 0, false));
+      const ribMat = b.mat(std(0x33423b, 0, 0.95));
+      const ring = byName.get('mate_zone_ring');
+      const clear = (ring?.size[0] ?? 0.028) + 0.006;
+      const rib = b.geo(rbox(hx * 2 - 0.012, 0.0012, 0.0004, 0.0002, 1));
+      for (let y = -hy + 0.02; y <= hy - 0.02 + 1e-6; y += 0.02) {
+        if (Math.abs(y) < clear) continue;
+        g.add(mesh(rib, ribMat, 0, y, hz + 0.0002, false));
+      }
+      return g;
+    });
+    add('mate_zone_ring', (m) => {
+      const r = m.size[0] || 0.028;
+      // decals sit just above the catch-mat top (the MJCF ring is half-buried in it)
+      const top = catchMat?.pos && m.pos ? catchMat.pos[2] + catchMat.size[2] - m.pos[2] : -(m.size[1] || 0.0004);
+      const zl = Math.max(top, -(m.size[1] || 0.0004)) + 0.00008;
+      const g = new THREE.Group();
+      const glow = b.mat(new THREE.MeshBasicMaterial({ color: 0x4fe8ff, transparent: true, opacity: 0.55, toneMapped: false, depthWrite: false }));
+      const dim = b.mat(new THREE.MeshBasicMaterial({ color: 0x7dd3fc, transparent: true, opacity: 0.28, toneMapped: false, depthWrite: false }));
+      g.add(mesh(b.geo(new THREE.RingGeometry(r - 0.0014, r, 96)), glow, 0, 0, zl, false));
+      g.add(mesh(b.geo(new THREE.RingGeometry(r * 0.42, r * 0.42 + 0.0008, 64)), dim, 0, 0, zl, false));
+      for (const rot of [0, Math.PI / 2]) {
+        const bar = mesh(b.geo(new THREE.PlaneGeometry(r * 1.6, 0.0007)), dim, 0, 0, zl + 0.00001, false);
+        bar.rotation.z = rot;
+        g.add(bar);
+      }
+      return g;
+    });
+
+    // ---- cable-feed bulkheads: canonical frame has the inner (mate-zone) face at local -Y; the right one turns 180 deg
+    for (const [side, label, accentHex] of [
+      ['left', 'J1-IN', 0x2f6fe0],
+      ['right', 'J2-IN', 0xe08a1e],
+    ] as const) {
+      const post = byName.get(`bulkhead_${side}_post`);
+      const flange = byName.get(`bulkhead_${side}_flange`);
+      const port = byName.get(`bulkhead_${side}_port`);
+      if (!post && !flange) continue;
+      const ref = flange ?? post!;
+      const inward = port?.pos && ref.pos ? Math.sign(port.pos[1] - ref.pos[1]) || (side === 'left' ? -1 : 1) : side === 'left' ? -1 : 1;
+      const canon = (inner: THREE.Group): THREE.Group => {
+        const wrap = new THREE.Group();
+        if (inward > 0) inner.rotation.z = Math.PI;
+        wrap.add(inner);
+        return wrap;
+      };
+      add(`bulkhead_${side}_post`, (m) => {
+        const [hx, hy, hz] = [m.size[0], m.size[1], m.size[2]];
+        const g = new THREE.Group();
+        g.add(mesh(b.geo(rbox(hx * 2, hy * 2, hz * 2, 0.0025, 3)), bulkMat, 0, 0, 0));
+        // bolted foot plate with 4 cap screws
+        const fx = hx + 0.006;
+        const fy = hy + 0.007;
+        g.add(mesh(b.geo(rbox(fx * 2, fy * 2, 0.003, 0.0012, 2)), aluDark, 0, 0, -hz + 0.0015));
+        const head = b.geo(cylZ(0.0022, 0.0022, 0.0014, 20));
+        const sock = b.geo(cylZ(0.0009, 0.0009, 0.0003, 6));
+        for (const sx of [-1, 1]) for (const sy of [-1, 1]) {
+          g.add(mesh(head, chrome, sx * (fx - 0.003), sy * (fy - 0.0028), -hz + 0.0037, false));
+          g.add(mesh(sock, hole, sx * (fx - 0.003), sy * (fy - 0.0028), -hz + 0.0045, false));
+        }
+        // yellow J-label plate on the inner face
+        const pw = Math.min(hx * 1.6, 0.032);
+        const ph = 0.011;
+        const tex = this.silkTexture(pw / 2, ph / 2, (c, _P, _s, w, h) => {
+          c.fillStyle = '#f2c300';
+          c.fillRect(0, 0, w, h);
+          c.strokeStyle = '#111';
+          c.lineWidth = Math.max(2, h * 0.06);
+          c.strokeRect(h * 0.08, h * 0.08, w - h * 0.16, h - h * 0.16);
+          c.fillStyle = '#111';
+          c.font = `800 ${Math.round(h * 0.56)}px ui-monospace, Menlo, monospace`;
+          c.textAlign = 'center';
+          c.textBaseline = 'middle';
+          c.fillText(label, w / 2, h * 0.54);
+        }, 512);
+        const plate = mesh(b.geo(new THREE.PlaneGeometry(pw, ph)), b.mat(std(0xffffff, 0.1, 0.5, { map: tex })), 0, -hy - 0.0002, hz * 0.25, false);
+        plate.rotation.x = Math.PI / 2;
+        const g2 = new THREE.Group();
+        g2.add(g, plate);
+        return canon(g2);
+      });
+      add(`bulkhead_${side}_flange`, (m) => {
+        const [hx, hy, hz] = [m.size[0], m.size[1], m.size[2]];
+        const g = new THREE.Group();
+        g.add(mesh(b.geo(rbox(hx * 2, hy * 2, hz * 2, 0.002, 3)), anodDark, 0, 0, 0));
+        // machined chamfer highlights along the top edges
+        for (const s of [-1, 1]) g.add(mesh(b.geo(box(hx * 2 - 0.004, 0.0006, 0.0003)), aluDark, 0, s * (hy - 0.001), hz + 0.00008, false));
+        // inner face plate + 4 cap screws (axis Y)
+        const fp = mesh(b.geo(rbox(hx * 2 - 0.004, 0.0016, hz * 2 - 0.003, 0.0006, 2)), aluDark, 0, -hy - 0.0008, 0);
+        g.add(fp);
+        const screw = b.geo(new THREE.CylinderGeometry(0.0018, 0.0018, 0.0012, 20));
+        const sock = b.geo(new THREE.CylinderGeometry(0.0007, 0.0007, 0.0003, 6));
+        for (const sx of [-1, 1]) for (const sz of [-1, 1]) {
+          g.add(mesh(screw, chrome, sx * (hx - 0.0055), -hy - 0.0018, sz * (hz - 0.0035), false));
+          g.add(mesh(sock, hole, sx * (hx - 0.0055), -hy - 0.0024, sz * (hz - 0.0035), false));
+        }
+        // strain-relief port: accent ring + rubber grommet + dark bore (port geom stays hidden)
+        const pr = port?.pos && m.pos ? [0, -Math.abs(port.pos[1] - m.pos[1]), port.pos[2] - m.pos[2]] : [0, -hy, 0];
+        const portR = port?.size[0] || 0.009;
+        const portH = (port?.size[1] || 0.005) * 2;
+        const faceY = Math.min(pr[1] - portH / 2, -hy - 0.0016);
+        const accent = b.mat(std(accentHex, 0.6, 0.35));
+        g.add(mesh(b.geo(new THREE.CylinderGeometry(portR * 0.92, portR * 0.92, portH * 0.6, 40)), accent, 0, faceY + portH * 0.3, pr[2]));
+        g.add(mesh(ringY(portR * 0.78, portR * 0.26), rubber, 0, faceY - 0.0004, pr[2]));
+        g.add(mesh(cylY(portR * 0.5, 0.0004, 32), hole, 0, faceY - 0.0002, pr[2], false));
+        if (port) hide(port.name);
+        return canon(g);
+      });
+    }
+
+    // ---- harness-root strain boots (geom local +Z = world -Y; boot tapers toward the mate zone)
+    for (const side of ['left', 'right'] as const) {
+      add(`${side}_strain_boot`, (m) => {
+        const d = m.pos && m.pos[1] < 0 ? -1 : 1;
+        const g = new THREE.Group();
+        const boot = mesh(bootY(-0.004 * d, 0.015 * d, 0.0074, 0.0040, 5), rubber, 0, 0, 0);
+        boot.rotation.x = Math.PI / 2;
+        g.add(boot);
+        return g;
+      });
+    }
+
+    // ---- cobalt-blue 4-pin circular aviation receptacle (socket_housing frame: cable enters +Y, mating face -Y)
+    const sock = byName.get('socket_housing');
+    add('socket_housing', (m) => {
+      const hy = m.size[1] || 0.017;
+      const front = -hy - 0.009; // MJCF funnel rim front (socket_mate)
+      const g = new THREE.Group();
+      const boreR = 0.0074;
+      const mouthR = 0.0116;
+      const leadIn = (mouthR - boreR) / Math.tan(THREE.MathUtils.degToRad(25));
+      const boreBottom = -hy + 0.0095;
+      g.add(mesh(latheY([
+        [0.0001, hy], [0.0088, hy], [0.0094, hy - 0.0004], [0.0094, front + leadIn - 0.0005],
+        [0.0099, front + leadIn - 0.0015], [0.0126, front + 0.0015], [0.0128, front + 0.0005], [0.0123, front],
+        [mouthR, front], [boreR, front + leadIn], [boreR, boreBottom], [0.0001, boreBottom],
+      ]), cobalt));
+      // contact insert with 4 pin bores and gold entry lips
+      g.add(mesh(cylY(boreR, 0.0008, 64), insulator, 0, boreBottom - 0.0005, 0));
+      const bore = cylY(0.0011, 0.0003, 24);
+      const lip = ringY(0.00118, 0.00016);
+      for (let k = 0; k < 4; k++) {
+        const [x, z] = pinRing(k, 0.0034);
+        g.add(mesh(bore, hole, x, boreBottom - 0.00095, z, false));
+        g.add(mesh(lip, gold, x, boreBottom - 0.001, z, false));
+      }
+      // keyway slot in the bore wall at +Z (matches the plug key rib)
+      const keyLen = boreBottom - (front + leadIn) + 0.002;
+      g.add(mesh(b.geo(box(0.0022, keyLen, 0.0016)), hole, 0, (boreBottom + front + leadIn) / 2 - 0.001, boreR - 0.0001, false));
+      // cyan alignment band (socket_cyan_band) and knurled bayonet locking collar behind it
+      g.add(mesh(cylY(0.0101, 0.0062, 64), cyanMat, 0, -hy + 0.005, 0));
+      knurl(g, 0.0108, 0.0058, -hy + 0.0115, 36, cobaltDeep);
+      // bayonet studs on the funnel exterior
+      const stud = b.geo(new THREE.CylinderGeometry(0.0007, 0.0007, 0.0018, 14));
+      for (let k = 0; k < 3; k++) {
+        const a = Math.PI / 2 + (k * 2 * Math.PI) / 3;
+        const dir = new THREE.Vector3(Math.sin(a), 0, Math.cos(a));
+        const s = mesh(stud, silver, 0, 0, 0, false);
+        s.quaternion.setFromUnitVectors(_cv.up, dir);
+        s.position.copy(dir).multiplyScalar(0.0106).setY(front + leadIn - 0.0028);
+        g.add(s);
+      }
+      // red key-index dot + hex rear flange + ribbed rear boot
+      const dot = mesh(b.geo(new THREE.SphereGeometry(0.0008, 14, 8)), b.mat(std(0xff3b30, 0, 0.4)), 0, front + 0.0042, 0.0113, false);
+      g.add(dot);
+      g.add(mesh(b.geo(new THREE.CylinderGeometry(0.0106, 0.0106, 0.003, 6)), cobaltDeep, 0, hy - 0.0025, 0));
+      g.add(mesh(bootY(hy, hy + 0.014, 0.0078, 0.0042, 6), rubber, 0, 0, 0));
+      return g;
+    });
+    hide('socket_barrel_vis', 'socket_cyan_band', 'socket_funnel_inner', 'socket_funnel_rim', 'socket_bore_dark');
+
+    // ---- silver/gunmetal 4-pin circular aviation plug (plug_housing frame: cable enters -Y, pins point +Y)
+    const plug = byName.get('plug_housing');
+    add('plug_housing', (m) => {
+      const hy = m.size[1] || 0.017;
+      const g = new THREE.Group();
+      g.add(mesh(latheY([[0.0001, -hy], [0.0086, -hy], [0.0092, -hy + 0.0006], [0.0092, -hy + 0.031], [0.0001, -hy + 0.031]]), gunmetal));
+      for (const y of [-hy + 0.0045, -hy + 0.0085]) g.add(mesh(cylY(0.0095, 0.0012, 48), silver, 0, y, 0));
+      // knurled silver coupling/locking ring, orange alignment collar with a yellow leading stripe
+      knurl(g, 0.0106, 0.005, -hy + 0.0225, 40, silver);
+      g.add(mesh(cylY(0.0101, 0.0058, 64), orange, 0, hy - 0.0050, 0));
+      g.add(mesh(cylY(0.0102, 0.0012, 64), yellow, 0, hy - 0.0015, 0));
+      // insulator nose with the alignment key rib at +Z
+      const noseY0 = hy - 0.0015 + 0.0006;
+      const noseY1 = hy + 0.0065;
+      g.add(mesh(latheY([[0.0001, noseY0], [0.0062, noseY0], [0.0062, noseY1 - 0.0005], [0.0058, noseY1], [0.0001, noseY1]], 64), insulator));
+      g.add(mesh(b.geo(rbox(0.0018, noseY1 - noseY0 - 0.0006, 0.0012, 0.0004, 2)), silver, 0, (noseY0 + noseY1) / 2, 0.0066));
+      // 4 gold-plated contact pins
+      const pinLen = 0.008;
+      const pin = b.geo(new THREE.CapsuleGeometry(0.0007, pinLen - 0.0014, 6, 18));
+      const coll = cylY(0.0011, 0.0008, 20);
+      for (let k = 0; k < 4; k++) {
+        const [x, z] = pinRing(k, 0.0034);
+        g.add(mesh(pin, gold, x, noseY1 - 0.001 + pinLen / 2, z));
+        g.add(mesh(coll, gold, x, noseY1 + 0.0002, z, false));
+      }
+      g.add(mesh(bootY(-hy, -hy - 0.014, 0.0076, 0.0042, 6), rubber, 0, 0, 0));
+      return g;
+    });
+    hide('plug_barrel_vis', 'plug_orange_collar', 'plug_gold_tip', 'plug_gold_pin_tip');
+
+    // ---- live braided harness tubes: root boot -> 8 segment capsules -> connector rear face
+    const harness = (side: 'left' | 'right', end: GeomMeta | undefined, accent: string, accent2: string | null, sleeveHex: number): void => {
+      const rootG = byName.get(`${side}_strain_boot`);
+      const segs: GeomMeta[] = [];
+      for (let i = 0; ; i++) {
+        const s = byName.get(`${side}_cable_g_${i}`);
+        if (!s) break;
+        segs.push(s);
+      }
+      const chain = [rootG, ...segs].filter((m): m is GeomMeta => !!m && !!m.pos);
+      if (chain.length < 2) return;
+      for (const s of segs) hide(s.name);
+      const pts = chain.map((m) => new THREE.Vector3(...m.pos!));
+      if (end?.pos) pts.push(new THREE.Vector3(...end.pos));
+      let len = 0;
+      for (let i = 1; i < pts.length; i++) len += pts[i].distanceTo(pts[i - 1]);
+      const radius = Math.max(0.0025, segs[0]?.size[0] ?? 0.0034) * 1.03;
+      const braid = this.harnessBraidTexture(accent, accent2);
+      const mat = phys({ map: braid, bumpMap: braid, bumpScale: 0.8, roughness: 0.55, metalness: 0.35, sheen: 0.3, sheenColor: new THREE.Color(0xffffff) });
+      const c = this.createCableTube(`${side}_harness_tube`, chain.map((m) => m.id), pts, end ? end.id : -1, end ? end.size[1] || 0.017 : 0, radius, mat, Math.max(8, Math.round(len / 0.009)), 180, 16);
+      // crimp ferrules + coloured heat-shrink ID sleeve riding the tube
+      const ferrule = (): THREE.Group => {
+        const f = new THREE.Group();
+        f.add(mesh(cylY(radius + 0.0007, 0.005, 32), silver));
+        for (const o of [-0.0026, 0.0026]) f.add(mesh(cylY(radius + 0.00095, 0.0009, 32), silver, 0, o, 0, false));
+        return f;
+      };
+      for (const t of [0.3, 0.55, 0.78]) c.rings.push({ obj: ferrule(), t });
+      const sleeve = new THREE.Group();
+      sleeve.add(mesh(cylY(radius + 0.00045, 0.012, 32), b.mat(std(sleeveHex, 0.05, 0.5))));
+      c.rings.push({ obj: sleeve, t: 0.14 });
+      for (const r of c.rings) this.props.add(r.obj);
+      this.fillCableTube(c);
+    };
+    harness('left', sock, '#ef7d1a', '#2f6fe0', 0x2f6fe0);
+    harness('right', plug, '#f2c300', null, 0xf2c300);
+  }
+
+  /** Woven harness jacket (u along the cable, v around it, 2 repeats): dark weave with helical accent tracers. */
+  private harnessBraidTexture(accent: string, accent2: string | null): THREE.Texture {
+    return this.tex(`harness_braid_${accent}_${accent2 ?? ''}`, () =>
+      canvasTexture(
+        256,
+        256,
+        (g, w) => {
+          g.fillStyle = '#1d2024';
+          g.fillRect(0, 0, w, w);
+          const n = 16;
+          const cw = w / n;
+          for (let i = 0; i < n; i++) for (let j = 0; j < n; j++) {
+            const dirA = (i + j) % 2 === 0;
+            const ph = (((i - j) % 16) + 16) % 16;
+            const base = dirA && ph < 3 ? accent : dirA && accent2 && ph >= 8 && ph < 10 ? accent2 : dirA ? '#4a4f57' : '#3a3e45';
+            const x = i * cw;
+            const y = j * cw;
+            const grd = dirA ? g.createLinearGradient(x, y, x + cw, y + cw) : g.createLinearGradient(x + cw, y, x, y + cw);
+            grd.addColorStop(0, '#15171a');
+            grd.addColorStop(0.35, base);
+            grd.addColorStop(0.65, base);
+            grd.addColorStop(1, '#15171a');
+            g.fillStyle = grd;
+            g.fillRect(x + 0.6, y + 0.6, cw - 1.2, cw - 1.2);
+            g.strokeStyle = 'rgba(255,255,255,0.10)';
+            g.lineWidth = 1;
+            for (let k = 1; k < 4; k++) {
+              g.beginPath();
+              if (dirA) {
+                g.moveTo(x + (k * cw) / 4, y);
+                g.lineTo(x + (k * cw) / 4, y + cw);
+              } else {
+                g.moveTo(x, y + (k * cw) / 4);
+                g.lineTo(x + cw, y + (k * cw) / 4);
+              }
+              g.stroke();
+            }
+          }
+        },
+        { repeat: [1, 2] }
+      )
+    );
   }
 
   /** Braided jacket texture (u along the cable, v around it): dark weave with an orange tracer. */
@@ -2808,15 +3301,30 @@ export class SceneVisuals {
     const radius = Math.max(0.0025, segs.find((m) => m.type === 3)?.size[0] ?? 0.0032) * 1.03;
     const pts = ordered.map((m) => new THREE.Vector3(...m.pos!));
     if (plug && plug.pos) pts.push(new THREE.Vector3(...plug.pos));
+    const braid = this.braidTexture();
+    const mat = this.propBag.mat(std(0xffffff, 0.15, 0.55, { map: braid, bumpMap: braid, bumpScale: 0.6 }));
+    this.createCableTube('cable_tube', ordered.map((m) => m.id), pts, plug ? plug.id : -1, plug ? plug.size[1] || 0.011 : 0, radius, mat, 70);
+  }
+
+  /** Preallocates one dynamic tube (S x R grid) whose spline runs through `pts`, registers it and fills it once. */
+  private createCableTube(
+    name: string,
+    ids: number[],
+    pts: THREE.Vector3[],
+    plugId: number,
+    plugHalfY: number,
+    radius: number,
+    mat: THREE.Material,
+    uRepeat: number,
+    S = 160,
+    R = 12
+  ): CableTube {
     const curve = new THREE.CatmullRomCurve3(pts, false, 'centripetal', 0.5);
-    const S = 160;
-    const R = 12;
     const geo = this.propBag.geo(new THREE.BufferGeometry());
     const nv = (S + 1) * (R + 1);
     geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(nv * 3), 3).setUsage(THREE.DynamicDrawUsage));
     geo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(nv * 3), 3).setUsage(THREE.DynamicDrawUsage));
     const uv = new Float32Array(nv * 2);
-    const uRepeat = 70;
     for (let i = 0; i <= S; i++) for (let j = 0; j <= R; j++) {
       const k = i * (R + 1) + j;
       uv[k * 2] = (i / S) * uRepeat;
@@ -2830,32 +3338,35 @@ export class SceneVisuals {
       idx.push(a, b2, a + 1, b2, b2 + 1, a + 1);
     }
     geo.setIndex(idx);
-    const braid = this.braidTexture();
-    const mat = this.propBag.mat(std(0xffffff, 0.15, 0.55, { map: braid, bumpMap: braid, bumpScale: 0.6 }));
     const tube = new THREE.Mesh(geo, mat);
-    tube.name = 'cable_tube';
+    tube.name = name;
     tube.castShadow = true;
     tube.receiveShadow = true;
     tube.frustumCulled = false;
     this.props.add(tube);
-    this.cable = {
-      ids: ordered.map((m) => m.id),
-      plugId: plug ? plug.id : -1,
-      plugHalfY: plug ? plug.size[1] || 0.011 : 0,
+    const c: CableTube = {
+      ids,
+      plugId,
+      plugHalfY,
       pts,
       curve,
       geo,
       samples: Array.from({ length: S + 1 }, () => new THREE.Vector3()),
       radius,
       radial: R,
+      rings: [],
     };
-    this.fillCableTube();
+    this.cables.push(c);
+    this.fillCableTube(c);
+    return c;
   }
 
   /** Live control points from geomPos (+ plug back face from geomMat), then rewrites the tube in place. */
   private updateCable(gp: ArrayLike<number>, gm: ArrayLike<number>): void {
-    const c = this.cable;
-    if (!c) return;
+    for (const c of this.cables) this.updateCableTube(c, gp, gm);
+  }
+
+  private updateCableTube(c: CableTube, gp: ArrayLike<number>, gm: ArrayLike<number>): void {
     for (let k = 0; k < c.ids.length; k++) {
       const i = c.ids[k];
       if (i * 3 + 2 >= gp.length) return;
@@ -2878,12 +3389,10 @@ export class SceneVisuals {
       const s = dPlus <= dMinus ? 1 : -1;
       c.pts[c.pts.length - 1].set(px + s * ax, py + s * ay, pz + s * az);
     }
-    this.fillCableTube();
+    this.fillCableTube(c);
   }
 
-  private fillCableTube(): void {
-    const c = this.cable;
-    if (!c) return;
+  private fillCableTube(c: CableTube): void {
     const S = c.samples.length - 1;
     const R = c.radial;
     for (let i = 0; i <= S; i++) c.curve.getPoint(i / S, c.samples[i]);
@@ -2931,6 +3440,13 @@ export class SceneVisuals {
     }
     pos.needsUpdate = true;
     nor.needsUpdate = true;
+    for (const r of c.rings) {
+      const i = Math.round(Math.min(1, Math.max(0, r.t)) * S);
+      t.subVectors(c.samples[Math.min(S, i + 1)], c.samples[Math.max(0, i - 1)]);
+      if (t.lengthSq() < 1e-14) continue;
+      r.obj.position.copy(c.samples[i]);
+      r.obj.quaternion.setFromUnitVectors(_cv.up, t.normalize());
+    }
   }
 
   // ---------------------------------------------------------------- failure visualization

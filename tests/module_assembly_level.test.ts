@@ -18,8 +18,8 @@ describe('Level 8 & Sandbox template_module_assembly (MIT ACT-lite)', () => {
   it('registers level8_assembly in EXTENDED_LEVELS and template_module_assembly in SANDBOX_TEMPLATES', () => {
     expect(EXTENDED_LEVELS.some((l) => l.id === 'level8_assembly')).toBe(true);
     expect(ALL_LEVELS.some((l) => l.id === 'level8_assembly')).toBe(true);
-    expect(getLevel('level8_assembly')?.index).toBe(8);
-    expect(getLevel(8)?.id).toBe('level8_assembly');
+    expect(getLevel('level8_assembly')?.index).toBe(7);
+    expect(getLevel(7)?.id).toBe('level8_assembly');
 
     expect(SANDBOX_TEMPLATES.some((t) => t.id === 'template_module_assembly')).toBe(true);
     expect(getTemplate('template_module_assembly')?.defaultTool).toBe('thin_compliant_gripper');

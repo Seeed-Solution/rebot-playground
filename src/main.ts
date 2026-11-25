@@ -126,7 +126,7 @@ const GHOST_KEYS: Array<keyof JobRunConfig> = [
 ];
 const PROGRESS_KEY = 'cyclops_progress';
 const BATCH_RUNS = 10;
-const BUNDLE_ASSET_VERSION = '7';
+const BUNDLE_ASSET_VERSION = '8';
 
 function isLevel(s: Spec): s is LevelSpec {
   return 'index' in s;

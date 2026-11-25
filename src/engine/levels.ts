@@ -22,7 +22,7 @@ import type {
   WorkflowStationMode,
 } from '../adapters/types.ts';
 export type { LevelSiGuide } from '../adapters/types.ts';
-import { ensureFailureVisual } from './failureCatalog.ts';
+import { ensureFailureVisual, makeProcessUnmet } from './failureCatalog.ts';
 
 export const SG2002_ION = {
   totalMb: 62.9,
@@ -670,8 +670,192 @@ export const EXTENDED_LEVELS: ExtendedLevelSpec[] = [
     },
   },
   {
-    id: 'level7_safety',
+    id: 'level8_assembly',
     index: 7,
+    titleZh: '第七关：真双曲面波浪企口球壳连续对扣（ACT 策略）',
+    titleEn: 'Level 7: Curved Wave-Seam Sensor-Pod Continuous Assembly (ACT Policy)',
+    subtitleZh: '端到端模仿学习 (ACT) · 双半壳连续入座、对扣拼合与压紧',
+    subtitleEn: 'End-to-End Imitation Learning (ACT) · Continuous Seat, Mate & Crown Press',
+    industrialScenarioZh:
+      '分体式传感器（reCamera）机身精密装配工位：两片互补半壳（哑光银白下半壳 + 橙色上半壳，带阶梯止口、黄铜定位销与半圆对拼镜头框）均以随机 XY 与偏航角置于料盘内。机械臂一次连续完成「① 下半壳对准定位治具入座 → ② 上半壳旋转对齐止口与镜头环垂直扣合 → ③ 对称压紧顶部合模缝点亮绿灯」。',
+    industrialScenarioEn:
+      'Split sensor-pod precision assembly cell: both complementary halves (matte pearl-white lower half with brass locating pins + orange upper half with stepped rabbet lip & split circular lens bezel) start at random XY + yaw on the tray. The arm executes one continuous 3-step sequence: seat lower half into CNC V-block -> align & mate upper half to form the complete lens ring -> crown press-seat until the QC LED turns green.',
+    siGuide: {
+      phase: 'cell',
+      problemZh:
+        '盲抓固定点位与普通宽爪无法连续完成「双半壳随机 XY/偏航角拾取 + 定位销与阶梯止口对准 + 半圆镜头环合模压紧」三段高精度接触装配。',
+      problemEn:
+        'Blind fixed waypoints and stock jaws fail across randomized XY/yaw two-half picking, brass pin & stepped-rabbet alignment, and flush crown press-seating.',
+      focusZh:
+        '01 末端换装「薄壁柔性精密指」（3mm TPU 避让治具限位墙），02 视觉切至「ONNX 闭环视觉伺服 (ACT)」启用 24 步 Action Chunking。',
+      focusEn:
+        'Switch Slot 01 to Thin Compliant Tips (3mm TPU jig clearance) and Slot 02 to ONNX Visual Servo (ACT) with 24-step Action Chunking.',
+      goalZh:
+        '连续完成：① 下半壳入座 (module_grasped) → ② 上半壳对扣拼合 (module_mated) → ③ 合模压紧点亮绿灯 (latch_closed)。',
+      goalEn:
+        'Complete continuously: seat lower half (module_grasped) -> align & mate upper half (module_mated) -> crown press-seat until green LED (latch_closed).',
+      takeawayZh:
+        '多步连续对扣装配涉及两次偏航角视觉纠偏与合模接触力控制；轻量化 ACT-lite (MobileNetV3-Small + 24 步动作块) 可直接从单目腕部画面连续输出平滑轨迹，且适配 1 TOPS SG2002 端侧部署。',
+      takeawayEn:
+        'Multi-step continuous mating combines two yaw-aligned grasps with flush contact press-seating; ACT-lite (MobileNetV3-Small + 24-step action chunking) runs end-to-end from a single wrist camera on a 1 TOPS SG2002.',
+      realScenesZh: '分体式相机/传感器外壳对扣装配、机器人关节壳体精配、精密注塑件多步合模压紧工位。',
+      realScenesEn: 'Split camera/sensor enclosure mating, robotic joint housing assembly, and multi-step precision shell press-seating.',
+      sandboxTemplateId: 'template_module_assembly',
+    },
+    objectivesZh: [
+      '选配 3mm 薄壁柔性精密指，避让开放式 CNC 治具挡墙并稳定夹持双半壳',
+      '启用 ACT-lite 端到端闭环视觉策略（Action Chunking = 24）适应两片半壳的随机 XY 与偏航角',
+      '一次连续完成「下半壳入座 → 上半壳对扣拼合镜头环 → 压紧点亮绿灯」三阶段',
+    ],
+    objectivesEn: [
+      'Equip 3mm Thin Compliant Tips for CNC fixture clearance and compliant two-half shell grip',
+      'Enable ACT-lite closed-loop policy (Action Chunking = 24) for randomized XY + yaw on both halves',
+      'Continuously seat lower half, mate upper half to complete the lens bezel, and press-seat until green LED',
+    ],
+    hintsZh: [
+      '当前默认使用盲抓 + 原厂标准二指爪，会在随机偏移或窄缝导轨处失败。',
+      '切换「薄壁柔性精密指」并启用「ONNX 闭环视觉伺服」即可运行训练好的 ACT-lite 策略。',
+    ],
+    hintsEn: [
+      'The default blind mode + stock jaws fail on tray pose offsets and tight fixture rails.',
+      'Select Thin Compliant Tips and ONNX Visual Servo to run the trained ACT-lite policy.',
+    ],
+    bundlePath: './bundles/template_module_assembly/bundle.json',
+    unlockedSlots: ['tool', 'vision', 'motion'],
+    autoOpenSlot: 'tool',
+    initialConfig: {
+      programId: 'level8_assembly',
+      robot: 'b601dm',
+      toolId: 'default',
+      visionPreset: 'blind',
+      visionPipeline: presetToPipeline('blind'),
+      speedScale: 0.35,
+      linearSpeedMps: 0.05,
+      keepoutActive: true,
+      collisionGuard: true,
+      policyEnabled: false,
+    },
+    recommendedConfig: {
+      programId: 'level8_assembly',
+      robot: 'b601dm',
+      toolId: 'thin_compliant_gripper',
+      visionPreset: 'closed_loop',
+      visionPipeline: presetToPipeline('closed_loop'),
+      speedScale: 0.35,
+      linearSpeedMps: 0.05,
+      keepoutActive: true,
+      collisionGuard: true,
+      policyEnabled: true,
+    },
+    controls: {
+      toolSelector: true,
+      visionSelector: true,
+      policyToggle: true,
+      speedSliders: true,
+      collisionGuard: true,
+    },
+    passCriteria: {
+      maxCycleTimeS: 180.0,
+      requireTaskCompleted: true,
+      requireNoCollision: true,
+      requireNoHold: true,
+    },
+  },
+  {
+    id: 'level9_dual_cable',
+    index: 8,
+    titleZh: '第八关：双臂空中协同柔性线束盲插对接（双 reCamera ACT）',
+    titleEn: 'Level 8: Bimanual Mid-Air Flexible Harness Mating (Dual-reCamera ACT)',
+    subtitleZh: '双 B601-DM 14 轴协同 · 双 48° 腕部相机 + 共享 128-d 视觉编码',
+    subtitleEn: 'Dual B601-DM 14-DOF · Dual 48° Wrist Cameras + Shared 128-d Encoder',
+    industrialScenarioZh:
+      '双臂空中协同柔性线束盲插工位：左右两台 B601-DM 分别抓起自由下垂的编织护套柔性线束末端（钴蓝 4 芯航空母座与镀金 4 芯航空公头），在离桌 140 mm 空中实时视觉闭环抵消线缆重力偏摆并完成同轴盲插对接。',
+    industrialScenarioEn:
+      'Dual-arm flexible cable routing cell: twin B601-DM arms coordinate to seat a flexible 3-pin servo cable into clip 1, grasp the plug tip, and route it cleanly into clip 2.',
+    siGuide: {
+      phase: 'cell',
+      problemZh:
+        '单臂难以同时固定柔性线缆中段并拉直穿夹插头端，盲抓固定点位与普通宽爪也无法应对线缆柔性形变与双臂协同空间干涉。',
+      problemEn:
+        'A single arm cannot hold cable slack while routing the plug tip, and blind waypoints or wide jaws fail under cable compliance and dual-arm clearance constraints.',
+      focusZh:
+        '01 末端换装「薄壁柔性精密指」（3mm TPU 高摩擦避让卡扣），02 视觉切至「ONNX 闭环视觉伺服 (ACT)」启用双 48° 腕部相机 + 14 轴协同策略。',
+      focusEn:
+        'Switch Slot 01 to Thin Compliant Tips (3mm TPU clip clearance) and Slot 02 to ONNX Visual Servo (ACT) for dual 48° wrist cameras + 14-DOF coordinated control.',
+      goalZh:
+        '依次完成 1 号卡扣压入 (clip1_seated) → 插头端抓取 (tip_grasped) → 2 号卡扣穿夹到位 (clip2_routed)。',
+      goalEn:
+        'Complete all 3 stages: seat clip 1 (clip1_seated) -> grasp plug tip (tip_grasped) -> route into clip 2 (clip2_routed).',
+      takeawayZh:
+        '柔性线缆实时位姿难以用刚体脚本解析；双腕部 48° reCamera 共享 128-d MobileNetV3 视觉编码器驱动 14 轴 ACT-lite 动作块策略，实现双臂闭环穿夹。',
+      takeawayEn:
+        'Deformable cable state resists rigid scripting; dual 48° wrist reCameras feed a shared 128-d MobileNetV3 encoder driving a 14-DOF ACT-lite chunked policy.',
+      realScenesZh: '线束装配与穿夹、汽车/机器人内部排线固定、双臂柔性物体协同操作。',
+      realScenesEn: 'Wire harness routing & clipping, chassis cable dressing, and bimanual deformable manipulation.',
+      sandboxTemplateId: 'template_dual_cable',
+    },
+    objectivesZh: [
+      '选配 3mm 薄壁柔性精密指，稳定夹持柔性线缆并避让卡扣立柱',
+      '启用双 reCamera ACT-lite 14 轴闭环视觉策略（双 48° 腕部画面 + 共享 128-d 视觉编码）',
+      '双臂协同完成 clip1 压入、插头端抓取与 clip2 穿夹固定三阶段',
+    ],
+    objectivesEn: [
+      'Equip 3mm Thin Compliant Tips for high-friction cable grip and clip clearance',
+      'Enable dual-reCamera 14-DOF ACT-lite policy (dual 48° wrist views + shared 128-d encoder)',
+      'Coordinate both arms through clip1_seated, tip_grasped, and clip2_routed',
+    ],
+    hintsZh: [
+      '当前默认使用盲抓 + 原厂标准二指爪，无法观测柔性线缆形变且易在卡扣处打滑。',
+      '切换「薄壁柔性精密指」并启用「ONNX 闭环视觉伺服」即可运行双臂 14 轴 ACT-lite 策略。',
+    ],
+    hintsEn: [
+      'Default blind mode + stock jaws cannot track cable deformation and slip at the clips.',
+      'Select Thin Compliant Tips and ONNX Visual Servo to run the 14-DOF dual-arm ACT-lite policy.',
+    ],
+    bundlePath: './bundles/template_dual_cable/bundle.json',
+    unlockedSlots: ['tool', 'vision'],
+    autoOpenSlot: 'tool',
+    initialConfig: {
+      programId: 'level9_dual_cable',
+      robot: 'b601dm',
+      toolId: 'default',
+      visionPreset: 'blind',
+      visionPipeline: presetToPipeline('blind'),
+      speedScale: 0.35,
+      linearSpeedMps: 0.05,
+      keepoutActive: true,
+      collisionGuard: false,
+      policyEnabled: false,
+    },
+    recommendedConfig: {
+      programId: 'level9_dual_cable',
+      robot: 'b601dm',
+      toolId: 'thin_compliant_gripper',
+      visionPreset: 'closed_loop',
+      visionPipeline: presetToPipeline('closed_loop'),
+      speedScale: 0.35,
+      linearSpeedMps: 0.05,
+      keepoutActive: true,
+      collisionGuard: false,
+      policyEnabled: true,
+    },
+    controls: {
+      toolSelector: true,
+      visionSelector: true,
+      policyToggle: true,
+      speedSliders: false,
+      collisionGuard: true,
+    },
+    passCriteria: {
+      maxCycleTimeS: 180.0,
+      requireTaskCompleted: true,
+      requireNoCollision: true,
+      requireNoHold: true,
+    },
+  },
+  {
+    id: 'level7_safety',
+    index: 9,
     robot: 'b601dm',
     physicalEstop: true,
     titleZh: '真机安全预演：Operator PIN · 单租约 · 限速与点位校验',
@@ -770,7 +954,7 @@ export const EXTENDED_LEVELS: ExtendedLevelSpec[] = [
     initialConfig: {
       programId: 'level7_safety',
       robot: 'b601dm',
-      toolId: 'default',
+      toolId: 'vacuum',
       visionPreset: 'blind',
       visionPipeline: presetToPipeline('blind'),
       speedScale: 0.3,
@@ -782,7 +966,7 @@ export const EXTENDED_LEVELS: ExtendedLevelSpec[] = [
     recommendedConfig: {
       programId: 'level7_safety',
       robot: 'b601dm',
-      toolId: 'default',
+      toolId: 'vacuum',
       speedScale: 0.3,
       linearSpeedMps: 0.04,
       keepoutActive: true,
@@ -795,190 +979,6 @@ export const EXTENDED_LEVELS: ExtendedLevelSpec[] = [
     },
     passCriteria: {
       maxCycleTimeS: 120.0,
-      requireTaskCompleted: true,
-      requireNoCollision: true,
-      requireNoHold: true,
-    },
-  },
-  {
-    id: 'level8_assembly',
-    index: 8,
-    titleZh: '第八关：分体式传感器机身连续对扣精配（ACT 策略）',
-    titleEn: 'Level 8: Split Sensor-Pod Continuous Two-Half Assembly (ACT Policy)',
-    subtitleZh: '端到端模仿学习 (ACT) · 双半壳连续入座、对扣拼合与压紧',
-    subtitleEn: 'End-to-End Imitation Learning (ACT) · Continuous Seat, Mate & Crown Press',
-    industrialScenarioZh:
-      '分体式传感器（reCamera）机身精密装配工位：两片互补半壳（哑光银白下半壳 + 橙色上半壳，带阶梯止口、黄铜定位销与半圆对拼镜头框）均以随机 XY 与偏航角置于料盘内。机械臂一次连续完成「① 下半壳对准定位治具入座 → ② 上半壳旋转对齐止口与镜头环垂直扣合 → ③ 对称压紧顶部合模缝点亮绿灯」。',
-    industrialScenarioEn:
-      'Split sensor-pod precision assembly cell: both complementary halves (matte pearl-white lower half with brass locating pins + orange upper half with stepped rabbet lip & split circular lens bezel) start at random XY + yaw on the tray. The arm executes one continuous 3-step sequence: seat lower half into CNC V-block -> align & mate upper half to form the complete lens ring -> crown press-seat until the QC LED turns green.',
-    siGuide: {
-      phase: 'cell',
-      problemZh:
-        '盲抓固定点位与普通宽爪无法连续完成「双半壳随机 XY/偏航角拾取 + 定位销与阶梯止口对准 + 半圆镜头环合模压紧」三段高精度接触装配。',
-      problemEn:
-        'Blind fixed waypoints and stock jaws fail across randomized XY/yaw two-half picking, brass pin & stepped-rabbet alignment, and flush crown press-seating.',
-      focusZh:
-        '01 末端换装「薄壁柔性精密指」（3mm TPU 避让治具限位墙），02 视觉切至「ONNX 闭环视觉伺服 (ACT)」启用 24 步 Action Chunking。',
-      focusEn:
-        'Switch Slot 01 to Thin Compliant Tips (3mm TPU jig clearance) and Slot 02 to ONNX Visual Servo (ACT) with 24-step Action Chunking.',
-      goalZh:
-        '连续完成：① 下半壳入座 (module_grasped) → ② 上半壳对扣拼合 (module_mated) → ③ 合模压紧点亮绿灯 (latch_closed)。',
-      goalEn:
-        'Complete continuously: seat lower half (module_grasped) -> align & mate upper half (module_mated) -> crown press-seat until green LED (latch_closed).',
-      takeawayZh:
-        '多步连续对扣装配涉及两次偏航角视觉纠偏与合模接触力控制；轻量化 ACT-lite (MobileNetV3-Small + 24 步动作块) 可直接从单目腕部画面连续输出平滑轨迹，且适配 1 TOPS SG2002 端侧部署。',
-      takeawayEn:
-        'Multi-step continuous mating combines two yaw-aligned grasps with flush contact press-seating; ACT-lite (MobileNetV3-Small + 24-step action chunking) runs end-to-end from a single wrist camera on a 1 TOPS SG2002.',
-      realScenesZh: '分体式相机/传感器外壳对扣装配、机器人关节壳体精配、精密注塑件多步合模压紧工位。',
-      realScenesEn: 'Split camera/sensor enclosure mating, robotic joint housing assembly, and multi-step precision shell press-seating.',
-      sandboxTemplateId: 'template_module_assembly',
-    },
-    objectivesZh: [
-      '选配 3mm 薄壁柔性精密指，避让开放式 CNC 治具挡墙并稳定夹持双半壳',
-      '启用 ACT-lite 端到端闭环视觉策略（Action Chunking = 24）适应两片半壳的随机 XY 与偏航角',
-      '一次连续完成「下半壳入座 → 上半壳对扣拼合镜头环 → 压紧点亮绿灯」三阶段',
-    ],
-    objectivesEn: [
-      'Equip 3mm Thin Compliant Tips for CNC fixture clearance and compliant two-half shell grip',
-      'Enable ACT-lite closed-loop policy (Action Chunking = 24) for randomized XY + yaw on both halves',
-      'Continuously seat lower half, mate upper half to complete the lens bezel, and press-seat until green LED',
-    ],
-    hintsZh: [
-      '当前默认使用盲抓 + 原厂标准二指爪，会在随机偏移或窄缝导轨处失败。',
-      '切换「薄壁柔性精密指」并启用「ONNX 闭环视觉伺服」即可运行训练好的 ACT-lite 策略。',
-    ],
-    hintsEn: [
-      'The default blind mode + stock jaws fail on tray pose offsets and tight fixture rails.',
-      'Select Thin Compliant Tips and ONNX Visual Servo to run the trained ACT-lite policy.',
-    ],
-    bundlePath: './bundles/template_module_assembly/bundle.json',
-    unlockedSlots: ['tool', 'vision', 'motion'],
-    autoOpenSlot: 'tool',
-    initialConfig: {
-      programId: 'level8_assembly',
-      robot: 'b601dm',
-      toolId: 'default',
-      visionPreset: 'blind',
-      visionPipeline: presetToPipeline('blind'),
-      speedScale: 0.35,
-      linearSpeedMps: 0.05,
-      keepoutActive: true,
-      collisionGuard: true,
-      policyEnabled: false,
-    },
-    recommendedConfig: {
-      programId: 'level8_assembly',
-      robot: 'b601dm',
-      toolId: 'thin_compliant_gripper',
-      visionPreset: 'closed_loop',
-      visionPipeline: presetToPipeline('closed_loop'),
-      speedScale: 0.35,
-      linearSpeedMps: 0.05,
-      keepoutActive: true,
-      collisionGuard: true,
-      policyEnabled: true,
-    },
-    controls: {
-      toolSelector: true,
-      visionSelector: true,
-      policyToggle: true,
-      speedSliders: true,
-      collisionGuard: true,
-    },
-    passCriteria: {
-      maxCycleTimeS: 180.0,
-      requireTaskCompleted: true,
-      requireNoCollision: true,
-      requireNoHold: true,
-    },
-  },
-  {
-    id: 'level9_dual_cable',
-    index: 9,
-    titleZh: '第九关：双臂协同柔性线缆穿夹（双 reCamera ACT）',
-    titleEn: 'Level 9: Dual-Arm Flexible Cable Routing (Dual-reCamera ACT)',
-    subtitleZh: '双 B601-DM 14 轴协同 · 双 48° 腕部相机 + 共享 128-d 视觉编码',
-    subtitleEn: 'Dual B601-DM 14-DOF · Dual 48° Wrist Cameras + Shared 128-d Encoder',
-    industrialScenarioZh:
-      '双臂柔性线缆布线工位：左右两台 B601-DM 机械臂协同抓取柔性 3-Pin 舵机线缆，将其卡入 1 号卡扣、牵引线缆插头端并穿夹压入 2 号固定卡扣。',
-    industrialScenarioEn:
-      'Dual-arm flexible cable routing cell: twin B601-DM arms coordinate to seat a flexible 3-pin servo cable into clip 1, grasp the plug tip, and route it cleanly into clip 2.',
-    siGuide: {
-      phase: 'cell',
-      problemZh:
-        '单臂难以同时固定柔性线缆中段并拉直穿夹插头端，盲抓固定点位与普通宽爪也无法应对线缆柔性形变与双臂协同空间干涉。',
-      problemEn:
-        'A single arm cannot hold cable slack while routing the plug tip, and blind waypoints or wide jaws fail under cable compliance and dual-arm clearance constraints.',
-      focusZh:
-        '01 末端换装「薄壁柔性精密指」（3mm TPU 高摩擦避让卡扣），02 视觉切至「ONNX 闭环视觉伺服 (ACT)」启用双 48° 腕部相机 + 14 轴协同策略。',
-      focusEn:
-        'Switch Slot 01 to Thin Compliant Tips (3mm TPU clip clearance) and Slot 02 to ONNX Visual Servo (ACT) for dual 48° wrist cameras + 14-DOF coordinated control.',
-      goalZh:
-        '依次完成 1 号卡扣压入 (clip1_seated) → 插头端抓取 (tip_grasped) → 2 号卡扣穿夹到位 (clip2_routed)。',
-      goalEn:
-        'Complete all 3 stages: seat clip 1 (clip1_seated) -> grasp plug tip (tip_grasped) -> route into clip 2 (clip2_routed).',
-      takeawayZh:
-        '柔性线缆实时位姿难以用刚体脚本解析；双腕部 48° reCamera 共享 128-d MobileNetV3 视觉编码器驱动 14 轴 ACT-lite 动作块策略，实现双臂闭环穿夹。',
-      takeawayEn:
-        'Deformable cable state resists rigid scripting; dual 48° wrist reCameras feed a shared 128-d MobileNetV3 encoder driving a 14-DOF ACT-lite chunked policy.',
-      realScenesZh: '线束装配与穿夹、汽车/机器人内部排线固定、双臂柔性物体协同操作。',
-      realScenesEn: 'Wire harness routing & clipping, chassis cable dressing, and bimanual deformable manipulation.',
-      sandboxTemplateId: 'template_dual_cable',
-    },
-    objectivesZh: [
-      '选配 3mm 薄壁柔性精密指，稳定夹持柔性线缆并避让卡扣立柱',
-      '启用双 reCamera ACT-lite 14 轴闭环视觉策略（双 48° 腕部画面 + 共享 128-d 视觉编码）',
-      '双臂协同完成 clip1 压入、插头端抓取与 clip2 穿夹固定三阶段',
-    ],
-    objectivesEn: [
-      'Equip 3mm Thin Compliant Tips for high-friction cable grip and clip clearance',
-      'Enable dual-reCamera 14-DOF ACT-lite policy (dual 48° wrist views + shared 128-d encoder)',
-      'Coordinate both arms through clip1_seated, tip_grasped, and clip2_routed',
-    ],
-    hintsZh: [
-      '当前默认使用盲抓 + 原厂标准二指爪，无法观测柔性线缆形变且易在卡扣处打滑。',
-      '切换「薄壁柔性精密指」并启用「ONNX 闭环视觉伺服」即可运行双臂 14 轴 ACT-lite 策略。',
-    ],
-    hintsEn: [
-      'Default blind mode + stock jaws cannot track cable deformation and slip at the clips.',
-      'Select Thin Compliant Tips and ONNX Visual Servo to run the 14-DOF dual-arm ACT-lite policy.',
-    ],
-    bundlePath: './bundles/template_dual_cable/bundle.json',
-    unlockedSlots: ['tool', 'vision'],
-    autoOpenSlot: 'tool',
-    initialConfig: {
-      programId: 'level9_dual_cable',
-      robot: 'b601dm',
-      toolId: 'default',
-      visionPreset: 'blind',
-      visionPipeline: presetToPipeline('blind'),
-      speedScale: 0.35,
-      linearSpeedMps: 0.05,
-      keepoutActive: true,
-      collisionGuard: false,
-      policyEnabled: false,
-    },
-    recommendedConfig: {
-      programId: 'level9_dual_cable',
-      robot: 'b601dm',
-      toolId: 'thin_compliant_gripper',
-      visionPreset: 'closed_loop',
-      visionPipeline: presetToPipeline('closed_loop'),
-      speedScale: 0.35,
-      linearSpeedMps: 0.05,
-      keepoutActive: true,
-      collisionGuard: false,
-      policyEnabled: true,
-    },
-    controls: {
-      toolSelector: true,
-      visionSelector: true,
-      policyToggle: true,
-      speedSliders: false,
-      collisionGuard: true,
-    },
-    passCriteria: {
-      maxCycleTimeS: 180.0,
       requireTaskCompleted: true,
       requireNoCollision: true,
       requireNoHold: true,
@@ -1112,14 +1112,14 @@ export const SANDBOX_TEMPLATES: SandboxTemplateSpec[] = [
   },
   {
     id: 'template_dual_cable',
-    nameZh: '双臂协同柔性线缆穿夹工作站 (双 reCamera ACT)',
-    nameEn: 'Dual-Arm Flexible Cable Routing Cell (Dual-reCamera ACT)',
-    shortNameZh: '双臂穿线 ACT',
-    shortNameEn: 'Dual-Arm Cable',
+    nameZh: '双臂空中协同柔性线束盲插对接工作站 (双 reCamera ACT)',
+    nameEn: 'Bimanual Mid-Air Flexible Harness Mating Cell (Dual-reCamera ACT)',
+    shortNameZh: '双臂线束对插 ACT',
+    shortNameEn: 'Dual Harness ACT',
     descriptionZh:
-      '双 B601-DM 14 轴协同模仿学习工位：双 48° 腕部 reCamera 共享 128-d 视觉编码驱动 ACT-lite 策略，完成 1 号卡扣压入 → 插头牵引 → 2 号卡扣穿夹固定。',
+      '双 B601-DM 14 轴协同模仿学习工位：双 48° 腕部 reCamera 共享 128-d 视觉编码驱动 ACT-lite 策略，从两侧自由下垂的柔性线束抓起钴蓝 4 芯母座与镀金 4 芯公头，在离桌 140 mm 空中完成同轴盲插对接。',
     descriptionEn:
-      'Dual B601-DM 14-DOF ACT imitation-learning cell: dual 48° wrist reCameras with a shared 128-d encoder drive clip 1 seating, tip grasping, and clip 2 routing.',
+      'Dual B601-DM 14-DOF ACT imitation-learning cell: twin 48° wrist reCameras with a shared 128-d encoder pick two free-hanging flexible cable connectors and mate them coaxially in mid-air.',
     bundlePath: './bundles/template_dual_cable/bundle.json',
     robot: 'b601dm',
     defaultTool: 'thin_compliant_gripper',
@@ -1635,6 +1635,16 @@ export function evaluateLevelPass(
       cloned.success = false;
       cloned.code = 'INVALID_COMMAND';
       cloned.message = `First-run safety discipline requires speedScale <= 0.30 (got ${config.speedScale.toFixed(2)}).`;
+      cloned.failureVisual = makeProcessUnmet({
+        kind: 'cycle_timeout',
+        focusMj: [0.23, 0.0, 0.06],
+        badgeZh: '超出首跑限速 (≤0.30×)',
+        badgeEn: 'First-Run Speed Cap Exceeded',
+        detailZh: `真机首跑安全纪律要求速度比例 ≤ 0.30×（当前 ${config.speedScale.toFixed(2)}×）`,
+        detailEn: `First-run safety discipline caps speedScale at <= 0.30x (got ${config.speedScale.toFixed(2)}x)`,
+        fixZh: '请将「03 工艺参数」中的速度比例调至 ≤ 0.30× 后再运行验收。',
+        fixEn: 'Lower speedScale to <= 0.30x in Slot 03 before running the safety rehearsal.',
+      });
       return ensureFailureVisual(cloned, spec.id, config);
     }
     const rehearsal = options?.l7Rehearsal ?? {
@@ -1645,15 +1655,25 @@ export function evaluateLevelPass(
       posePreflightPassed: cloned.finalIo?.l7_preflight_ok === true,
     };
     const missing: string[] = [];
-    if (!rehearsal.pinUnlockedAndLocked) missing.push('operator_pin');
-    if (!rehearsal.leaseAcquiredAndReleased) missing.push('single_lease');
-    if (!rehearsal.speedWithinCap) missing.push('first_run_speed');
-    if (!rehearsal.faultTriagePassed) missing.push('fault_recovery');
-    if (!rehearsal.posePreflightPassed) missing.push('pose_sha256_preflight');
+    if (!rehearsal.pinUnlockedAndLocked) missing.push('1.口令鉴权');
+    if (!rehearsal.leaseAcquiredAndReleased) missing.push('2.单人控臂');
+    if (!rehearsal.speedWithinCap) missing.push('3.低速限速');
+    if (!rehearsal.faultTriagePassed) missing.push('4.故障分级');
+    if (!rehearsal.posePreflightPassed) missing.push('5.点位预检');
     if (missing.length > 0) {
       cloned.success = false;
       cloned.code = 'INVALID_COMMAND';
-      cloned.message = `Complete all 5 Level 7 safety rehearsal checks before passing (missing: ${missing.join(', ')}).`;
+      cloned.message = `Complete all 5 real-arm safety rehearsal checks before passing (missing: ${missing.join(', ')}).`;
+      cloned.failureVisual = makeProcessUnmet({
+        kind: 'cycle_timeout',
+        focusMj: [0.23, 0.0, 0.06],
+        badgeZh: '安全预演未完成',
+        badgeEn: 'Safety Rehearsal Incomplete',
+        detailZh: `尚有 ${missing.length} 项真机安全预演未完成：${missing.join('、')}`,
+        detailEn: `${missing.length} safety rehearsal drill(s) still pending: ${missing.join(', ')}`,
+        fixZh: '请依次点击左侧安全面板中的全部 5 项演练按钮（显示「✓ 已验证」）后再运行验收。',
+        fixEn: 'Complete all 5 safety drill buttons in the left panel before running the final check.',
+      });
       return ensureFailureVisual(cloned, spec.id, config);
     }
   }

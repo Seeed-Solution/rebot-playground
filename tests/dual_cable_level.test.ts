@@ -26,9 +26,9 @@ describe('Level 9 & Sandbox template_dual_cable (Dual-Arm 14-DOF ACT-lite)', () 
   it('registers level9_dual_cable in EXTENDED_LEVELS and template_dual_cable in SANDBOX_TEMPLATES', () => {
     expect(EXTENDED_LEVELS.some((l) => l.id === 'level9_dual_cable')).toBe(true);
     expect(ALL_LEVELS.some((l) => l.id === 'level9_dual_cable')).toBe(true);
-    expect(getLevel('level9_dual_cable')?.index).toBe(9);
+    expect(getLevel('level9_dual_cable')?.index).toBe(8);
     expect(getLevel('level9_dual_cable')?.unlockedSlots).toEqual(['tool', 'vision']);
-    expect(getLevel(9)?.id).toBe('level9_dual_cable');
+    expect(getLevel(8)?.id).toBe('level9_dual_cable');
 
     expect(SANDBOX_TEMPLATES.some((t) => t.id === 'template_dual_cable')).toBe(true);
     expect(getTemplate('template_dual_cable')?.defaultTool).toBe('thin_compliant_gripper');
@@ -281,54 +281,55 @@ describe('Level 9 & Sandbox template_dual_cable (Dual-Arm 14-DOF ACT-lite)', () 
       worker.inferDualActActionChunk(validRgba, validRgba, 224, 224, oversizedState)
     ).rejects.toThrow(/Invalid dual ACT state length/);
 
-    // 3. Open right jaw near cable_plug_tip must NOT trigger tip_grasped
+    // 3. Stage ordering: connectors resting on mat have clip1_seated=false; lifting mid-air sets clip1_seated=true
+    //    with clip2_routed=false; coaxial mating triggers both tip_grasped and clip2_routed.
     worker.setDualCameraFrameProvider(null);
-    worker.resetScene(42);
+    worker.resetScene(0);
     const wAny = worker as any;
     wAny.activeRunAborted = false;
     wAny.currentConfig = passCfg;
     const stageResult: any = { stagesCompleted: {} };
-    await wAny.stepDualMotorsTo(worker.getSnapshot().positions.slice(), 8, undefined, true);
-    const collar = wAny.getDualGeomPos('cable_collar_mid', [0.24, 0.062, 0.022]);
-    const lInit = worker.getSnapshot().positions.slice(0, 6);
-    const rInit = worker.getSnapshot().positions.slice(7, 13);
-    const lSeedLow = [-0.5478, -1.6521, -1.2073, 1.1261, 0.0001, -2.1184];
-    const rSeedLow = [0.245, -1.51, -1.1456, 1.2064, 0.0001, -1.3256];
-    const lHov = wAny.planDualArmSide(lSeedLow, 0.250, [collar[0], collar[1], 0.06]);
-    await wAny.stepDualMotorsTo([...lHov, -4.5, ...rInit, -4.5], 24, undefined, true);
-    const lDn = wAny.planDualArmSide(lHov, 0.250, [collar[0], collar[1], 0.018]);
-    await wAny.stepDualMotorsTo([...lDn, -4.5, ...rInit, -4.5], 12, undefined, true);
-    await wAny.stepDualMotorsTo([...lDn, 0.0, ...rInit, -4.5], 12, undefined, true);
-    const lLift = wAny.planDualArmSide(lDn, 0.250, [collar[0], collar[1], 0.060]);
-    await wAny.stepDualMotorsTo([...lLift, 0.0, ...rInit, -4.5], 10, undefined, true);
-    const lClip1Abv = wAny.planDualArmSide(lLift, 0.250, [0.270, 0.095, 0.060]);
-    await wAny.stepDualMotorsTo([...lClip1Abv, 0.0, ...rInit, -4.5], 12, undefined, true);
-    const lClip1 = wAny.planDualArmSide(lClip1Abv, 0.250, [0.270, 0.095, 0.020]);
-    await wAny.stepDualMotorsTo([...lClip1, 0.0, ...rInit, -4.5], 14, undefined, true);
+    wAny.evaluateDualCableStages(stageResult, false);
+    expect(stageResult.stagesCompleted.clip1_seated).toBe(false);
+    expect(stageResult.stagesCompleted.clip2_routed).toBe(false);
 
-    const tip = wAny.getDualGeomPos('cable_plug_tip', [0.24, -0.174, 0.022]);
-    const rHov = wAny.planDualArmSide(rSeedLow, -0.250, [tip[0], tip[1], 0.075]);
-    await wAny.stepDualMotorsTo([...lClip1, 0.0, ...rHov, -2.6], 24, undefined, true);
-    const rDn = wAny.planDualArmSide(rHov, -0.250, [tip[0], tip[1], Math.max(0.018, tip[2])]);
-    await wAny.stepDualMotorsTo([...lClip1, 0.0, ...rDn, -2.6], 12, undefined, true);
-
-    const openSnap = worker.getSnapshot();
-    const curTip = wAny.getDualGeomPos('cable_plug_tip', tip);
-    const curRTcp = wAny.getDualSitePos('R_tcp', [0, 0, 0]);
-    expect(
-      Math.hypot(curTip[0] - curRTcp[0], curTip[1] - curRTcp[1], curTip[2] - curRTcp[2])
-    ).toBeLessThan(0.025);
-    expect(openSnap.positions[13]).toBeLessThan(-1.2);
+    await wAny.stepDualMotorsTo(
+      [0.1616, -1.4049, -0.6239, 0.4833, 0.9531, 1.2111, -2.6, -0.0697, -2.1005, -1.4109, 1.5229, -0.8115, -2.3607, -2.6],
+      18,
+      undefined,
+      true
+    );
+    await wAny.stepDualMotorsTo(
+      [0.0886, -1.6506, -0.4152, -0.0806, 0.9532, 1.0743, -2.55, -0.0199, -2.1934, -1.2923, 1.2312, -0.8588, -2.3318, -2.55],
+      18,
+      undefined,
+      true
+    );
+    await wAny.stepDualMotorsTo(
+      [0.0884, -1.6504, -0.4169, -0.0775, 0.9534, 1.0757, -0.1, -0.0199, -2.1917, -1.2915, 1.2307, -0.8592, -2.3298, -0.1],
+      14,
+      undefined,
+      true
+    );
+    await wAny.stepDualMotorsTo(
+      [0.0106, -1.5632, -1.0145, 1.0345, 1.0124, 1.5855, -0.1, -0.0107, -1.5706, -1.0223, 1.0458, -1.0125, -1.5989, -0.1],
+      24,
+      undefined,
+      true
+    );
     wAny.evaluateDualCableStages(stageResult, false);
     expect(stageResult.stagesCompleted.clip1_seated).toBe(true);
-    expect(stageResult.stagesCompleted.tip_grasped).toBe(false);
+    expect(stageResult.stagesCompleted.clip2_routed).toBe(false);
 
-    // Closing the right jaw (> -1.2) on the plug tip with clip1_seated must trigger tip_grasped
-    await wAny.stepDualMotorsTo([...lClip1, 0.0, ...rDn, 0.0], 12, undefined, true);
-    const closedSnap = worker.getSnapshot();
-    expect(closedSnap.positions[13]).toBeGreaterThan(-1.2);
+    await wAny.stepDualMotorsTo(
+      [-0.1691, -1.4979, -0.9440, 0.7523, 0.9919, 1.2578, -0.1, 0.1690, -1.4981, -0.9441, 0.7525, -0.9920, -1.2579, -0.1],
+      28,
+      undefined,
+      true
+    );
     wAny.evaluateDualCableStages(stageResult, false);
     expect(stageResult.stagesCompleted.tip_grasped).toBe(true);
+    expect(stageResult.stagesCompleted.clip2_routed).toBe(true);
 
     // 4. Calling stop() aborts cleanly and clears servo_tracking
     worker.resetScene(42);
@@ -364,8 +365,10 @@ describe('Level 9 & Sandbox template_dual_cable (Dual-Arm 14-DOF ACT-lite)', () 
     wAny.activeRunAborted = false;
     wAny.currentConfig = { ...passCfg, collisionGuard: true };
     const colResult: any = { stagesCompleted: {}, collisionOccurred: false, collisionCount: 0 };
-    // Drive left arm directly into servo_left obstacle (contype=1) to verify collisionGuard fires COLLISION
-    const lCollide = wAny.planDualArmSide(lSeedLow, 0.250, [0.24, 0.215, 0.015]);
+    // Drive left arm directly into bulkhead_left_post / table obstacle (contype=1) to verify collisionGuard fires COLLISION
+    const lSeedLow = [-0.5478, -1.6521, -1.2073, 1.1261, 0.0001, -2.1184];
+    const rInit = worker.getSnapshot().positions.slice(7, 13);
+    const lCollide = wAny.planDualArmSide(lSeedLow, 0.250, [0.25, 0.28, 0.015]);
     const rCollide = rInit.slice();
     await expect(
       wAny.stepDualMotorsTo([...lCollide, 0.0, ...rCollide, 0.0], 24, undefined, true, undefined, colResult)
