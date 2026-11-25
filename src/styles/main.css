@@ -5059,3 +5059,41 @@ p {
   overflow-x: auto;
   white-space: nowrap;
 }
+
+/* Auto-appearing Sandbox -> Real-Arm onboarding guide */
+.sandbox-guide-slot {
+  position: absolute;
+  top: 0;
+  right: 0;
+  z-index: 12;
+  width: 288px;
+  max-width: calc(100% - 360px);
+  pointer-events: auto;
+}
+
+.sandbox-guide-slot[hidden] {
+  display: none;
+}
+
+.hud-mid:has(.pip:not([hidden])) .sandbox-guide-slot {
+  top: 232px;
+}
+
+@media (max-width: 1023px) {
+  .hud-mid {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--gap);
+  }
+  .sandbox-guide-slot {
+    position: static;
+    width: 100%;
+    max-width: none;
+    order: -1;
+    flex: 0 0 auto;
+  }
+  .hud-mid:has(.pip:not([hidden])) .sandbox-guide-slot {
+    top: auto;
+    width: calc(100% - 144px);
+  }
+}

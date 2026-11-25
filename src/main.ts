@@ -230,6 +230,8 @@ class App {
   private readonly resultSlot: HTMLElement;
   private readonly hudLeft: HTMLElement;
   private readonly sandboxGuideSlot: HTMLElement;
+  private sandboxGuideCollapsed = typeof window !== 'undefined' && window.innerWidth < 1024;
+  private sandboxTuned = false;
   private sandboxGuideDismissed = (() => {
     try {
       return localStorage.getItem('cyclops_sandbox_guide_dismissed') === '1';
@@ -374,7 +376,6 @@ class App {
     ]);
     this.sandboxGuideSlot = el('div', {
       class: 'sandbox-guide-slot',
-      style: 'position:fixed; top:112px; right:18px; z-index:26; width:292px; max-width:calc(100vw - 36px); pointer-events:auto;',
     });
 
     // Slot drawer: built once; only its body is rebuilt, and never mid-drag.
@@ -427,8 +428,7 @@ class App {
     this.dockBar = el('nav', { class: 'dock-bar' });
     this.hudLayer = el('div', { class: 'hud-layer' }, [
       this.header.root,
-      el('div', { class: 'hud-mid' }, [this.hudLeft, pipWrap, this.slotPopover]),
-      this.sandboxGuideSlot,
+      el('div', { class: 'hud-mid' }, [this.hudLeft, pipWrap, this.sandboxGuideSlot, this.slotPopover]),
       this.onboardingTour.root,
       el('div', { class: 'hud-bottom' }, [
         el('div', { class: 'glass-dock bottom-cluster' }, [this.deck.root, el('span', { class: 'dock-divider', 'aria-hidden': 'true' }), this.dockBar]),
@@ -3200,6 +3200,7 @@ class App {
     }
     const prev = this.openSlot;
     this.openSlot = slot;
+    if (slot && !isLevel(this.spec)) this.sandboxTuned = true;
     this.slotPointerDown = false;
     this.slotPopover.hidden = !slot;
     this.syncOnboardingOpenSlotClass();
@@ -3296,15 +3297,29 @@ class App {
     }
     this.sandboxGuideSlot.hidden = false;
     const passed = Boolean(this.result?.success);
+    const tuned = this.sandboxTuned || passed;
+    const doneCount = (passed ? 1 : 0) + (tuned ? 1 : 0);
     const isAct = isActPolicyScene(s.id);
     const busy = this.running || this.loading || this.applyingAsset;
+
+    const toggleCollapseBtn = el('button', {
+      type: 'button',
+      class: 'icon-btn',
+      'data-testid': 'sandbox-guide-toggle-btn',
+      title: this.sandboxGuideCollapsed ? pick('展开指引', 'Expand guide') : pick('收起指引', 'Collapse guide'),
+      style: 'width:24px; height:24px; font-size:11px; flex-shrink:0;',
+    }, [this.sandboxGuideCollapsed ? '▾' : '▴']);
+    toggleCollapseBtn.addEventListener('click', () => {
+      this.sandboxGuideCollapsed = !this.sandboxGuideCollapsed;
+      this.renderSandboxDeployGuide();
+    });
 
     const dismissBtn = el('button', {
       type: 'button',
       class: 'icon-btn',
       'data-testid': 'sandbox-guide-dismiss-btn',
       title: pick('不再自动提示', 'Dismiss guide'),
-      style: 'width:24px; height:24px; font-size:12px;',
+      style: 'width:24px; height:24px; font-size:12px; flex-shrink:0;',
     }, ['✕']);
     dismissBtn.addEventListener('click', () => {
       this.sandboxGuideDismissed = true;
@@ -3318,7 +3333,7 @@ class App {
       type: 'button',
       class: 'glass-btn',
       'data-testid': 'sandbox-guide-run-btn',
-      style: 'font-size:11px; padding:3px 8px; min-height:24px;',
+      style: 'font-size:11px; padding:3px 9px; min-height:26px; white-space:nowrap; flex-shrink:0;',
     }, [passed ? pick('再跑一次', 'Run Again') : pick('▶ 立即试跑', '▶ Run Now')]);
     runBtn.disabled = busy || !!this.loadError;
     runBtn.addEventListener('click', () => this.track(this.runCycle(42 + this.runSeedOffset++).then(() => {})));
@@ -3327,39 +3342,90 @@ class App {
       type: 'button',
       class: `glass-btn ${passed ? 'btn-primary' : ''}`,
       'data-testid': 'sandbox-guide-open-wizard-btn',
-      style: 'flex:1; justify-content:center; font-size:12px; padding:7px 10px;',
+      style: 'flex:1; justify-content:center; font-size:12px; padding:7px 10px; white-space:nowrap;',
     }, [pick(passed ? '进入真机部署向导 →' : '查看真机部署向导', passed ? 'Open Real-Arm Wizard →' : 'Preview Deploy Wizard')]);
     openWizardBtn.addEventListener('click', () => this.openRealArmWizard());
 
-    const stepRow = (num: string, done: boolean, title: string, rightEl?: HTMLElement | null) =>
+    if (this.sandboxGuideCollapsed) {
+      const compactActionBtn = passed
+        ? el('button', {
+            type: 'button',
+            class: 'glass-btn btn-primary',
+            'data-testid': 'sandbox-guide-open-wizard-btn',
+            style: 'font-size:11px; padding:3px 9px; min-height:26px; white-space:nowrap; flex-shrink:0;',
+          }, [pick('部署向导 →', 'Deploy →')])
+        : runBtn;
+      if (passed) {
+        compactActionBtn.addEventListener('click', () => this.openRealArmWizard());
+      }
+      this.sandboxGuideSlot.replaceChildren(
+        el('section', {
+          class: 'glass-card sandbox-guide-compact',
+          'data-testid': 'sandbox-deploy-guide',
+          'data-collapsed': 'true',
+          style: 'padding:7px 10px; display:flex; align-items:center; justify-content:space-between; gap:8px; backdrop-filter:blur(16px); border:1px solid rgba(132,204,22,0.34);',
+        }, [
+          el('div', { style: 'display:flex; align-items:center; gap:6px; min-width:0; overflow:hidden;' }, [
+            el('span', { style: 'font-size:12px; font-weight:700; color:#d9f99d; white-space:nowrap;' }, [
+              pick('🚀 真机上线指引', '🚀 Real-Arm Guide'),
+            ]),
+            el('span', { class: 'mono', style: 'font-size:10.5px; color:rgba(203,213,225,0.75); white-space:nowrap;' }, [
+              `${doneCount}/3`,
+            ]),
+          ]),
+          el('div', { style: 'display:flex; align-items:center; gap:5px; flex-shrink:0;' }, [
+            compactActionBtn,
+            toggleCollapseBtn,
+            dismissBtn,
+          ]),
+        ])
+      );
+      return;
+    }
+
+    const stepRow = (
+      num: string,
+      done: boolean,
+      title: string,
+      opts?: { active?: boolean; tag?: string; rightEl?: HTMLElement | null }
+    ) =>
       el('div', {
         style:
           `display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 8px; border-radius:8px; ` +
           (done
             ? 'background:rgba(34,197,94,0.12); border:1px solid rgba(34,197,94,0.32);'
-            : 'background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08);'),
+            : opts?.active
+              ? 'background:rgba(132,204,22,0.09); border:1px solid rgba(132,204,22,0.34);'
+              : 'background:rgba(255,255,255,0.03); border:1px solid rgba(255,255,255,0.08);'),
       }, [
-        el('div', { style: 'display:flex; align-items:center; gap:7px; min-width:0;' }, [
+        el('div', { style: 'display:flex; align-items:center; gap:7px; min-width:0; flex:1;' }, [
           el('span', {
             class: 'mono',
-            style: `font-size:11px; font-weight:700; color:${done ? '#4ade80' : '#94a3b8'};`,
+            style: `font-size:11px; font-weight:700; flex-shrink:0; color:${done ? '#4ade80' : opts?.active ? '#d9f99d' : '#94a3b8'};`,
           }, [done ? '✓' : num]),
           el('span', { style: 'font-size:11.5px; color:#e2e8f0; line-height:1.35;' }, [title]),
         ]),
-        ...(rightEl ? [rightEl] : []),
+        ...(opts?.tag
+          ? [el('span', { class: 'mono', style: 'font-size:10px; color:#94a3b8; white-space:nowrap; flex-shrink:0;' }, [opts.tag])]
+          : []),
+        ...(opts?.rightEl ? [opts.rightEl] : []),
       ]);
 
     this.sandboxGuideSlot.replaceChildren(
       el('section', {
         class: 'glass-card',
         'data-testid': 'sandbox-deploy-guide',
+        'data-collapsed': 'false',
         style: 'padding:12px 13px; display:flex; flex-direction:column; gap:8px; backdrop-filter:blur(16px); border:1px solid rgba(132,204,22,0.30);',
       }, [
         el('div', { style: 'display:flex; align-items:center; justify-content:space-between; gap:8px;' }, [
           el('span', { style: 'font-size:12.5px; font-weight:700; color:#d9f99d;' }, [
             pick('🚀 沙盒 → 真机上线指引', '🚀 Sandbox → Real-Arm Guide'),
           ]),
-          dismissBtn,
+          el('div', { style: 'display:flex; align-items:center; gap:4px; flex-shrink:0;' }, [
+            toggleCollapseBtn,
+            dismissBtn,
+          ]),
         ]),
         el('p', { style: 'margin:0; font-size:11px; color:rgba(203,213,225,0.85); line-height:1.45;' }, [
           pick(
@@ -3371,14 +3437,18 @@ class App {
               : 'Follow 3 steps to verify in sim, then deploy safely to a real reBot arm:'
           ),
         ]),
-        stepRow('1', passed, pick('在沙盒跑通一次仿真测试', 'Pass 1 sandbox sim run'), runBtn),
+        stepRow('1', passed, pick('在沙盒跑通一次仿真测试', 'Pass 1 sandbox sim run'), {
+          active: !passed,
+          rightEl: runBtn,
+        }),
         stepRow(
           '2',
-          true,
+          tuned,
           pick(
             isAct ? '底部调好夹具 / 重规划步长 / armd 护栏' : '底部调好夹具 / 视觉 / 工艺与防撞',
             isAct ? 'Tune gripper / replan stride / armd guard' : 'Tune tool / vision / motion & guard'
-          )
+          ),
+          { tag: tuned ? undefined : pick('可选', 'Opt') }
         ),
         stepRow(
           '3',
@@ -3386,7 +3456,8 @@ class App {
           pick(
             isAct ? '导出 ACT 部署包并在设备运行 rebot-policy' : '连接 armd 预检点位并 ≤0.30× 首跑',
             isAct ? 'Export ACT bundle & run rebot-policy' : 'Connect armd, preflight & <=0.30x run'
-          )
+          ),
+          { active: passed }
         ),
         el('div', { style: 'display:flex; gap:6px; margin-top:2px;' }, [openWizardBtn]),
       ])
