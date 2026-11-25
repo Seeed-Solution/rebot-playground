@@ -25,7 +25,13 @@ export function isActPolicyScene(sceneId?: string | null): boolean {
   );
 }
 
-function slotLabelText(slot: LoadoutSlotId, actMode?: boolean): string {
+function slotLabelText(slot: LoadoutSlotId, actMode?: boolean, sandboxEnvMode?: boolean): string {
+  if (sandboxEnvMode) {
+    if (slot === 'tool') return pick('隔板障碍', 'Divider');
+    if (slot === 'vision') return pick('工位组件', 'Fixtures');
+    if (slot === 'motion') return pick('位姿抖动', 'Jitter');
+    return pick('NG 混料率', 'NG Rate');
+  }
   if (!actMode) return t(SLOT_META[slot].label);
   if (slot === 'vision') return pick('控制范式', 'Control Mode');
   if (slot === 'motion') return pick('策略参数', 'Policy Params');
@@ -33,8 +39,8 @@ function slotLabelText(slot: LoadoutSlotId, actMode?: boolean): string {
   return t(SLOT_META[slot].label);
 }
 
-export function slotTitle(slot: LoadoutSlotId, actMode?: boolean): string {
-  return `${SLOT_META[slot].num} ${slotLabelText(slot, actMode)}`;
+export function slotTitle(slot: LoadoutSlotId, actMode?: boolean, sandboxEnvMode?: boolean): string {
+  return `${SLOT_META[slot].num} ${slotLabelText(slot, actMode, sandboxEnvMode)}`;
 }
 
 export interface DeckState {
@@ -43,6 +49,8 @@ export interface DeckState {
   faults: ReadonlySet<LoadoutSlotId>;
   badges: Record<LoadoutSlotId, string>;
   actMode?: boolean;
+  sandboxEnvMode?: boolean;
+  visibleSlots?: ReadonlySet<LoadoutSlotId>;
 }
 
 interface SlotNodes {
@@ -87,13 +95,17 @@ export class LoadoutDeck {
   render(s: DeckState): void {
     this.root.setAttribute('aria-label', t('deckAria'));
     this.locked = new Set(SLOT_IDS.filter((id) => !s.unlocked.has(id)));
+    let anyVisible = false;
     for (const id of SLOT_IDS) {
       const n = this.slots[id];
+      const visible = !s.visibleSlots || s.visibleSlots.has(id);
+      n.btn.hidden = !visible;
+      if (visible) anyVisible = true;
       const locked = this.locked.has(id);
       const open = s.open === id;
       const fault = !locked && s.faults.has(id);
-      const title = slotTitle(id, s.actMode);
-      n.label.textContent = slotLabelText(id, s.actMode);
+      const title = slotTitle(id, s.actMode, s.sandboxEnvMode);
+      n.label.textContent = slotLabelText(id, s.actMode, s.sandboxEnvMode);
       n.badge.textContent = locked ? t('slotLocked') : s.badges[id];
       n.btn.classList.toggle('is-locked', locked);
       n.btn.classList.toggle('is-open', open);
@@ -104,6 +116,7 @@ export class LoadoutDeck {
       n.btn.setAttribute('aria-label', `${title} · ${desc}`);
       n.btn.title = `${title}\n${desc}`;
     }
+    this.root.hidden = !anyVisible;
   }
 
   focusSlot(slot: LoadoutSlotId): void {

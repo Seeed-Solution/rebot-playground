@@ -294,14 +294,78 @@ export const SANDBOX_BRIDGE_METHODS: MethodDescriptor[] = [
   {
     name: 'importCustomAsset',
     kind: 'write',
-    summary: 'Validate and import a custom sandbox asset (rebot-sandbox-asset/v1 or armd scene.json) into the active workbench.',
+    summary:
+      'Validate and import a custom sandbox scene asset (rebot-sandbox-asset/v1 or armd scene.json) into the active workbench.',
     inputSchema: {
       type: 'object',
       properties: {
-        asset: { type: 'object', description: 'Optional wrapper containing the asset JSON object.' },
+        asset: {
+          type: 'object',
+          description: 'CustomSandboxAssetV1 object (format: "rebot-sandbox-asset/v1").',
+          required: ['format', 'id', 'name', 'baseTemplateId', 'robot', 'toolId'],
+          properties: {
+            format: { type: 'string', const: 'rebot-sandbox-asset/v1' },
+            id: { type: 'string', description: 'Unique slug id, e.g. "my_cup_cell".' },
+            name: { type: 'string', description: 'Human-readable scene name.' },
+            baseTemplateId: {
+              type: 'string',
+              enum: [
+                'template_coffee',
+                'template_pcb',
+                'template_so101_pick',
+                'template_screwdriver',
+                'template_module_assembly',
+                'template_dual_cable',
+              ],
+            },
+            robot: { type: 'string', enum: ['b601dm', 'so-arm101'] },
+            toolId: {
+              type: 'string',
+              description: 'Tool id, e.g. "default", "cup_ring_finger", "suction", "thin_compliant_gripper", "screwdriver".',
+            },
+            targetLabel: { type: 'string', description: 'Optional vision detector label, e.g. "cup" or "pcb".' },
+            tableZ: { type: 'number', description: 'Optional table surface height in metres.' },
+            objectSizeMm: {
+              type: 'array',
+              items: { type: 'number' },
+              minItems: 3,
+              maxItems: 3,
+              description: 'Optional target object [L, W, H] in mm.',
+            },
+            scene: {
+              type: 'object',
+              description: 'Optional scene overrides: { dividerHeightMm, aoiColumnEnabled, jitterMm, ngRatePct }.',
+            },
+            keepoutBoxes: {
+              type: 'array',
+              description: 'Optional keep-out boxes: [{ name, min: [x,y,z], max: [x,y,z] }] in metres.',
+              items: { type: 'object' },
+            },
+            blocks: {
+              type: 'array',
+              description: 'Optional workflow blocks override (detect / via / station / place / branch_ng).',
+              items: { type: 'object' },
+            },
+          },
+        },
       },
     },
-    examples: [{ asset: { id: 'cup_sorter', name: 'Cup Sorter', baseTemplateId: 'template_coffee', robot: 'b601dm', toolId: 'default' } }],
+    examples: [
+      {
+        asset: {
+          format: 'rebot-sandbox-asset/v1',
+          id: 'cup_sorter',
+          name: 'Cup Sorter',
+          baseTemplateId: 'template_coffee',
+          robot: 'b601dm',
+          toolId: 'cup_ring_finger',
+          targetLabel: 'cup',
+          objectSizeMm: [72, 72, 95],
+          scene: { dividerHeightMm: 45, jitterMm: 8 },
+          keepoutBoxes: [{ name: 'coffee_machine', min: [0.18, 0.04, 0.0], max: [0.38, 0.24, 0.28] }],
+        },
+      },
+    ],
     timeoutMs: 15000,
   },
   {

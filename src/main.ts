@@ -3134,6 +3134,25 @@ class App {
   }
 
   private slotBadges(): Record<LoadoutSlotId, string> {
+    if (this.mode === 'sandbox') {
+      const sc = this.sandboxScene;
+      const caps = getTemplateSandboxCapabilities(this.spec.id);
+      const shuttleLabel =
+        sc.shuttleMode === 'fast'
+          ? pick('高速', 'Fast')
+          : sc.shuttleMode === 'normal'
+            ? pick('常速', 'Normal')
+            : pick('关', 'Off');
+      const fixtureParts: string[] = [];
+      if (caps.supportsAoi) fixtureParts.push(`AOI${sc.aoiColumnEnabled ? '✓' : '×'}`);
+      if (caps.supportsShuttle) fixtureParts.push(`${pick('穿梭', 'Move')}:${shuttleLabel}`);
+      return {
+        tool: caps.maxDividerMm > 0 ? `${sc.dividerHeightMm} mm` : pick('无隔板', 'Fixed'),
+        vision: fixtureParts.length > 0 ? fixtureParts.join(' · ') : pick('固定工位', 'Fixed cell'),
+        motion: caps.supportsJitter ? `±${sc.jitterMm} mm` : pick('无抖动', 'Fixed'),
+        safety: caps.supportsNg ? `${sc.ngRatePct}%` : pick('无 NG 盒', 'N/A'),
+      };
+    }
     const c = this.config;
     const ctl = this.controlsFor();
     const isLevel4Focus = this.mode === 'campaign' && this.spec.id === 'level4_inspection';
@@ -3183,14 +3202,36 @@ class App {
     };
   }
 
+  private sandboxVisibleEnvSlots(): Set<LoadoutSlotId> {
+    const caps = getTemplateSandboxCapabilities(this.spec.id);
+    const out = new Set<LoadoutSlotId>();
+    if (caps.maxDividerMm > 0) out.add('tool');
+    if (caps.supportsAoi || caps.supportsShuttle) out.add('vision');
+    if (caps.supportsJitter) out.add('motion');
+    if (caps.supportsNg) out.add('safety');
+    return out;
+  }
+
   private renderDeck(): void {
+    const isSandbox = this.mode === 'sandbox';
+    const visibleSlots = isSandbox ? this.sandboxVisibleEnvSlots() : undefined;
+    if (visibleSlots && this.openSlot && !visibleSlots.has(this.openSlot)) {
+      this.openSlot = null;
+      this.slotPopover.hidden = true;
+    }
     this.deck.render({
       unlocked: this.unlockedSlots(),
       open: this.openSlot,
       faults: this.faultSlots(),
       badges: this.slotBadges(),
       actMode: isActPolicyScene(this.spec.id),
+      sandboxEnvMode: isSandbox,
+      visibleSlots,
     });
+    const dividerEl = this.deck.root.nextElementSibling as HTMLElement | null;
+    if (dividerEl && dividerEl.classList.contains('dock-divider')) {
+      dividerEl.hidden = this.deck.root.hidden;
+    }
   }
 
   private setSlotOpen(slot: LoadoutSlotId | null, returnFocus: boolean, focusInside = false): void {
@@ -3232,7 +3273,7 @@ class App {
     const controls = this.controlsFor();
     const tools = this.availableTools();
     const disabled = this.running || this.loading || this.applyingAsset;
-    const key = JSON.stringify([slot, s.id, this.mode, this.config, controls, tools, disabled, getLang()]);
+    const key = JSON.stringify([slot, s.id, this.mode, this.config, this.sandboxScene, controls, tools, disabled, getLang()]);
     if (!force && key === this.slotKey) return;
     if (this.slotPointerDown) {
       this.slotDirty = true;
@@ -3254,20 +3295,22 @@ class App {
       }
     }
     this.slotPopover.dataset.slot = slot;
-    this.slotTitleEl.textContent = slotTitle(slot, isActPolicyScene(this.spec.id));
+    this.slotTitleEl.textContent = slotTitle(slot, isActPolicyScene(this.spec.id), this.mode === 'sandbox');
     this.slotCloseBtn.setAttribute('aria-label', t('slotClose'));
     this.slotCloseBtn.title = t('slotClose');
     this.slotBody.replaceChildren(
-      buildSlotControls(slot, {
-        config: this.config,
-        controls,
-        availableTools: tools,
-        bundle: this.bundle,
-        disabled,
-        sceneId: this.spec.id,
-        isCampaign: this.mode === 'campaign',
-        onChange: (patch, commit) => this.onConfigChange(patch, commit),
-      })
+      this.mode === 'sandbox'
+        ? this.buildSandboxEnvSlotControls(slot, disabled)
+        : buildSlotControls(slot, {
+            config: this.config,
+            controls,
+            availableTools: tools,
+            bundle: this.bundle,
+            disabled,
+            sceneId: this.spec.id,
+            isCampaign: this.mode === 'campaign',
+            onChange: (patch, commit) => this.onConfigChange(patch, commit),
+          })
     );
     if (sameContext) {
       for (const d of Array.from(this.slotBody.querySelectorAll<HTMLDetailsElement>('details'))) {
@@ -3281,6 +3324,153 @@ class App {
     } else {
       this.slotBody.scrollTop = 0;
     }
+  }
+
+  private buildSandboxEnvSlotControls(slot: LoadoutSlotId, disabled: boolean): HTMLElement {
+    const sc = this.sandboxScene;
+    const caps = getTemplateSandboxCapabilities(this.spec.id);
+    const updateScene = (patch: Partial<SandboxSceneSpec>) => {
+      if (disabled) return;
+      void this.onSandboxWorkbenchChange(this.sandboxBlocks, { ...this.sandboxScene, ...patch });
+    };
+    const makeChoiceRow = <T extends string | number>(
+      label: string,
+      options: Array<{ value: T; text: string; disabled?: boolean }>,
+      current: T,
+      onPick: (v: T) => void
+    ) =>
+      el('div', { style: 'display:flex; flex-direction:column; gap:6px;' }, [
+        el('div', { style: 'font-size:11.5px; font-weight:600; color:#e2e8f0;' }, [label]),
+        el(
+          'div',
+          { style: 'display:flex; flex-wrap:wrap; gap:6px;' },
+          options.map((opt) => {
+            const active = opt.value === current;
+            const btn = el(
+              'button',
+              {
+                type: 'button',
+                class: `glass-btn ${active ? 'btn-primary' : ''}`,
+                style: 'font-size:11.5px; padding:5px 10px; min-height:30px;',
+              },
+              [opt.text]
+            );
+            btn.disabled = disabled || Boolean(opt.disabled);
+            btn.addEventListener('click', () => onPick(opt.value));
+            return btn;
+          })
+        ),
+      ]);
+
+    const bodyNodes: HTMLElement[] = [];
+    if (slot === 'tool') {
+      if (caps.maxDividerMm <= 0) {
+        bodyNodes.push(
+          el('p', { style: 'margin:0; font-size:11.5px; color:#94a3b8; line-height:1.5;' }, [
+            pick('当前沙盒模板为固定台面，不支持添加中置隔板。', 'This template uses a fixed workspace without a center divider.'),
+          ])
+        );
+      } else {
+        const heights = ([0, 50, 80, 110] as const).filter((h) => h <= caps.maxDividerMm);
+        bodyNodes.push(
+          makeChoiceRow(
+            pick('中置隔板高度（考验 Agent 越障/绕行规划）', 'Center Divider Height (tests Agent obstacle avoidance)'),
+            heights.map((h) => ({ value: h, text: h === 0 ? pick('无隔板 (0 mm)', 'None (0 mm)') : `${h} mm` })),
+            sc.dividerHeightMm,
+            (v) => updateScene({ dividerHeightMm: v })
+          )
+        );
+      }
+    } else if (slot === 'vision') {
+      if (!caps.supportsAoi && !caps.supportsShuttle) {
+        bodyNodes.push(
+          el('p', { style: 'margin:0; font-size:11.5px; color:#94a3b8; line-height:1.5;' }, [
+            pick('当前模板工位治具固定，无额外 AOI 柱或穿梭台开关。', 'Fixtures are fixed for this template (no AOI column or shuttle toggle).'),
+          ])
+        );
+      } else {
+        if (caps.supportsAoi) {
+          bodyNodes.push(
+            makeChoiceRow(
+              pick('AOI 遮挡柱（增加视觉遮挡与禁入区）', 'AOI Column (adds occlusion & keep-out)'),
+              [
+                { value: 'off', text: pick('关闭', 'Off') },
+                { value: 'on', text: pick('启用 AOI 柱', 'Enable AOI') },
+              ],
+              sc.aoiColumnEnabled ? 'on' : 'off',
+              (v) => updateScene({ aoiColumnEnabled: v === 'on' })
+            )
+          );
+        }
+        if (caps.supportsShuttle) {
+          bodyNodes.push(
+            makeChoiceRow(
+              pick('动态来料滑台（考验 Agent 追踪/时机控制）', 'Dynamic Shuttle (tests Agent tracking & timing)'),
+              [
+                { value: 'off', text: pick('关闭', 'Off') },
+                { value: 'normal', text: pick('常速滑台', 'Normal') },
+                { value: 'fast', text: pick('高速滑台', 'Fast') },
+              ],
+              sc.shuttleMode,
+              (v) => updateScene({ shuttleMode: v as SandboxSceneSpec['shuttleMode'] })
+            )
+          );
+        }
+      }
+    } else if (slot === 'motion') {
+      if (!caps.supportsJitter) {
+        bodyNodes.push(
+          el('p', { style: 'margin:0; font-size:11.5px; color:#94a3b8; line-height:1.5;' }, [
+            pick('当前模板不支持工件位姿抖动注入。', 'Pose jitter perturbation is not supported on this template.'),
+          ])
+        );
+      } else {
+        bodyNodes.push(
+          makeChoiceRow(
+            pick('工件位姿随机抖动（考验 Agent 视觉闭环定位）', 'Object Pose Jitter (tests Agent vision localization)'),
+            ([0, 15, 28] as const).map((j) => ({
+              value: j,
+              text: j === 0 ? pick('无抖动 (±0 mm)', 'None (±0 mm)') : `±${j} mm`,
+            })),
+            sc.jitterMm,
+            (v) => updateScene({ jitterMm: v })
+          )
+        );
+      }
+    } else {
+      if (!caps.supportsNg) {
+        bodyNodes.push(
+          el('p', { style: 'margin:0; font-size:11.5px; color:#94a3b8; line-height:1.5;' }, [
+            pick('当前模板无 NG 分拣盒，不支持混料率注入。', 'This template has no NG bin for defect injection.'),
+          ])
+        );
+      } else {
+        bodyNodes.push(
+          makeChoiceRow(
+            pick('来料 NG 混料率（考验 Agent 质检分拣逻辑）', 'NG Defect Rate (tests Agent inspection branching)'),
+            ([0, 30, 100] as const).map((r) => ({
+              value: r,
+              text: r === 0 ? pick('全部良品 (0%)', 'All OK (0%)') : `${r}% NG`,
+            })),
+            sc.ngRatePct,
+            (v) => updateScene({ ngRatePct: v })
+          )
+        );
+      }
+    }
+
+    bodyNodes.push(
+      el('p', {
+        style: 'margin:4px 0 0; padding-top:8px; border-top:1px solid rgba(255,255,255,0.08); font-size:10.5px; color:#94a3b8; line-height:1.45;',
+      }, [
+        pick(
+          '沙盒模式下，机械臂夹具 / 视觉 / 工艺参数由 Agent 通过 applyPatch 自动配置；人只需在此设置测试环境与扰动。',
+          'In Sandbox mode, the Agent tunes tool / vision / motion via applyPatch; use these controls to set test perturbations.'
+        ),
+      ])
+    );
+
+    return el('div', { class: 'slot-controls', style: 'display:flex; flex-direction:column; gap:10px;' }, bodyNodes);
   }
 
   private renderSandboxDeployGuide(): void {
@@ -3445,8 +3635,8 @@ class App {
           '2',
           tuned,
           pick(
-            isAct ? '底部调好夹具 / 重规划步长 / armd 护栏' : '底部调好夹具 / 视觉 / 工艺与防撞',
-            isAct ? 'Tune gripper / replan stride / armd guard' : 'Tune tool / vision / motion & guard'
+            '底部可设隔板 / 抖动 / NG 扰动给 Agent 出题',
+            'Set divider / jitter / NG perturbations below'
           ),
           { tag: tuned ? undefined : pick('可选', 'Opt') }
         ),

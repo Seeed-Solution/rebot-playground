@@ -1513,12 +1513,20 @@ function buildAgentApiTab(opts: SandboxWorkbenchOptions, tid: SandboxTemplateId)
   return el('div', { class: 'sandbox-api-panel', 'data-testid': 'sandbox-api-panel' }, [
     el('p', { class: 'sandbox-api-intro' }, [
       pick(
-        '网页仿真无需后端即可直接运行；点击上方「Page Bridge」查看本机 PC Agent 网关启动说明（连 reCamera 真机请点「部署到真机」），或复制下方接口清单交给 Agent。',
-        'Browser simulation needs no backend. Click "Page Bridge" above for local PC Agent gateway setup (use "Deploy to Arm" for reCamera armd), or copy the API manifest below.'
+        '网页仿真无需后端即可直接运行；点击「复制给 Agent」交给任意本机 Agent 即可自动配对、导入素材并操控沙盒，调试完成后点「部署到真机」。',
+        'Browser simulation needs no backend. Click "Copy for Agent" so any local Agent can pair, import scenes, and control the sandbox; click "Deploy to Arm" when ready.'
       ),
     ]),
     el('div', { class: 'sandbox-toolbar sandbox-api-actions' }, [copyPromptBtn, copySchemaBtn]),
-    ...sections,
+    el('details', { class: 'sandbox-bridge-guide', 'data-testid': 'sandbox-api-reference-details' }, [
+      el('summary', { class: 'sandbox-bridge-guide-summary' }, [
+        pick(
+          `查看 ${SANDBOX_BRIDGE_METHODS.length} 个 Agent RPC 接口定义（仅供开发者调试）`,
+          `Inspect ${SANDBOX_BRIDGE_METHODS.length} Agent RPC definitions (developer reference)`
+        ),
+      ]),
+      el('div', { style: 'display:flex; flex-direction:column; gap:8px; margin-top:8px;' }, sections),
+    ]),
   ]);
 }
 
