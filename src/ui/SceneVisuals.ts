@@ -3132,15 +3132,17 @@ export class SceneVisuals {
         s.position.copy(dir).multiplyScalar(0.0106).setY(front + leadIn - 0.0028);
         g.add(s);
       }
-      // red key-index dot + hex rear flange + ribbed rear boot
-      const dot = mesh(b.geo(new THREE.SphereGeometry(0.00075, 14, 8)), b.mat(std(0xff3b30, 0, 0.4)), 0, front + 0.0042, 0.0094, false);
-      g.add(dot);
+      // High-contrast axial red key-index alignment stripe (+Z keyway, LEMO/GX16 style) + hex rear flange + ribbed rear boot
+      const keyRed = b.mat(std(0xff2d20, 0.05, 0.35));
+      const keyWhite = b.mat(std(0xf8fafc, 0.05, 0.4));
+      g.add(mesh(b.geo(rbox(0.0036, 0.012, 0.0008, 0.00025, 2)), keyWhite, 0, front + 0.0068, 0.0098, false));
+      g.add(mesh(b.geo(rbox(0.0020, 0.0108, 0.0010, 0.0002, 2)), keyRed, 0, front + 0.0068, 0.0102, false));
       g.add(mesh(b.geo(new THREE.CylinderGeometry(0.0106, 0.0106, 0.003, 6)), cobaltDeep, 0, hy - 0.0025, 0));
       g.add(mesh(bootY(hy, hy + 0.014, 0.0078, 0.0042, 6), rubber, 0, 0, 0));
       this.socketAnchorObj = g;
       return g;
     });
-    hide('socket_barrel_vis', 'socket_cyan_band', 'socket_funnel_inner', 'socket_funnel_rim', 'socket_bore_dark');
+    hide('socket_barrel_vis', 'socket_cyan_band', 'socket_funnel_inner', 'socket_funnel_rim', 'socket_bore_dark', 'socket_key_white', 'socket_key_red');
 
     // ---- silver/gunmetal 4-pin circular aviation plug (plug_housing frame: cable enters -Y, pins point +Y)
     const plug = byName.get('plug_housing');
@@ -3154,6 +3156,11 @@ export class SceneVisuals {
       knurl(g, 0.0106, 0.005, -hy + 0.0225, 40, silver);
       g.add(mesh(cylY(0.0101, 0.0058, 64), orange, 0, hy - 0.0050, 0));
       g.add(mesh(cylY(0.0102, 0.0012, 64), yellow, 0, hy - 0.0015, 0));
+      // Matching high-contrast axial red key-index alignment stripe (+Z keyway) that meets the socket stripe end-to-end
+      const plugKeyRed = b.mat(std(0xff2d20, 0.05, 0.35));
+      const plugKeyWhite = b.mat(std(0xf8fafc, 0.05, 0.4));
+      g.add(mesh(b.geo(rbox(0.0036, 0.011, 0.0008, 0.00025, 2)), plugKeyWhite, 0, hy - 0.0058, 0.0098, false));
+      g.add(mesh(b.geo(rbox(0.0020, 0.0098, 0.0010, 0.0002, 2)), plugKeyRed, 0, hy - 0.0058, 0.0102, false));
       // insulator nose with the alignment key rib at +Z
       const noseY0 = hy - 0.0015 + 0.0006;
       const noseY1 = hy + 0.011;
@@ -3172,7 +3179,7 @@ export class SceneVisuals {
       this.plugAnchorObj = g;
       return g;
     });
-    hide('plug_barrel_vis', 'plug_orange_collar', 'plug_gold_tip', 'plug_gold_pin_tip');
+    hide('plug_barrel_vis', 'plug_orange_collar', 'plug_gold_tip', 'plug_gold_pin_tip', 'plug_key_white', 'plug_key_red');
 
     // ---- live braided harness tubes: root boot -> 8 segment capsules -> connector rear face
     const harness = (side: 'left' | 'right', end: GeomMeta | undefined, accent: string, accent2: string | null, sleeveHex: number): void => {

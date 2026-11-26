@@ -104,8 +104,8 @@ const DUAL_ARM_READY_Q = [
   0.463670, -1.873667, -2.330689, 2.025887, 0.000214, 0.462490, -2.600000,
 ];
 const DUAL_HARNESS_READY_Q = [
-  0.142632, -1.569242, -1.636496, 1.678041, 0.277305, 1.717922, -2.600000,
-  -0.142637, -1.569243, -1.636497, 1.678041, -0.277311, -1.717737, -2.600000,
+  0.553161, -1.927699, -1.533124, 2.090620, 0.910810, 2.595040, -2.600000,
+  -0.553163, -1.927699, -1.533126, 2.090621, -0.910812, -2.594856, -2.600000,
 ];
 
 export interface DualCameraFramePayload {
@@ -9376,8 +9376,8 @@ export class PhysicsEngineWorker {
     // 3. Stage 1: Overhead wrist-camera scan & continuous 3-step two-half sensor-pod assembly
     if (isSandbox) this.io.workflow_phase = 1;
     if (useActPolicy && this.currentBundle?.model_onnx_rel) {
-      // Move directly to exact training scan joint configuration (matching collect_demos.py SCAN_A_XYZ + GRIP_OPEN=-2.6; motor J6 = mj J6 + pi/2)
-      const exactScanMotorQ = [-0.34254, -1.36133, -1.48826, 1.69773, -0.00001, 1.2316, -2.6];
+      // Move directly to exact 38-deg training scan joint configuration (matching collect_demos.py SCAN_A_XYZ + GRIP_OPEN=-2.6; motor J6 = mj J6 + pi/2)
+      const exactScanMotorQ = [-0.17888, -2.04660, -2.18870, 1.71291, 0.00005, 1.39530, -2.6];
       await this.executeMoveJoints(exactScanMotorQ, Math.min(0.45, config.speedScale || 0.35), onProgress, fastForward);
       onProgress?.(this.getSnapshot());
       const probeCam = await this.requestCameraFrameWithMeta();
@@ -10037,6 +10037,15 @@ export class PhysicsEngineWorker {
       const vpz = Number(sm[plugBid * 9 + 7] ?? 0);
       const dot = Math.max(-1, Math.min(1, vsx * -vpx + vsy * -vpy + vsz * -vpz));
       const angleDeg = (Math.acos(dot) * 180) / Math.PI;
+      // Keyway anti-misalignment check: socket +Z red key-index stripe and plug +Z stripe must align in roll
+      const szx = Number(sm[socketBid * 9 + 2] ?? 0);
+      const szy = Number(sm[socketBid * 9 + 5] ?? 0);
+      const szz = Number(sm[socketBid * 9 + 8] ?? 1);
+      const pzx = Number(sm[plugBid * 9 + 2] ?? 0);
+      const pzy = Number(sm[plugBid * 9 + 5] ?? 0);
+      const pzz = Number(sm[plugBid * 9 + 8] ?? 1);
+      const rollDot = Math.max(-1, Math.min(1, szx * pzx + szy * pzy + szz * pzz));
+      const rollErrDeg = (Math.acos(rollDot) * 180) / Math.PI;
 
       const mateDist = Math.hypot(
         sockMate[0] - plugMate[0],
@@ -10044,12 +10053,19 @@ export class PhysicsEngineWorker {
         sockMate[2] - plugMate[2]
       );
       const minZ = Math.min(sockPos[2], plugPos[2]);
+      this.io.mate_dist_mm = Number((mateDist * 1000).toFixed(1));
+      this.io.mate_angle_deg = Number(angleDeg.toFixed(1));
+      this.io.mate_roll_deg = Number(rollErrDeg.toFixed(1));
+      const prevMin = typeof this.io.min_mate_dist_mm === 'number' ? this.io.min_mate_dist_mm : 9999;
+      if (minZ >= 0.090 && mateDist * 1000 < prevMin) {
+        this.io.min_mate_dist_mm = Number((mateDist * 1000).toFixed(1));
+      }
 
       const lifted = Boolean(result.stagesCompleted.clip1_seated) || minZ >= 0.095;
       const aligned =
         Boolean(result.stagesCompleted.tip_grasped) ||
-        (lifted && minZ >= 0.095 && mateDist <= 0.030 && angleDeg <= 22.0);
-      const mated = minZ >= 0.090 && mateDist <= 0.014 && angleDeg <= 18.0;
+        (lifted && minZ >= 0.095 && mateDist <= 0.030 && angleDeg <= 22.0 && rollErrDeg <= 22.0);
+      const mated = minZ >= 0.090 && mateDist <= 0.014 && angleDeg <= 18.0 && rollErrDeg <= 18.0;
 
       result.stagesCompleted.clip1_seated = lifted;
       result.stagesCompleted.tip_grasped = aligned;

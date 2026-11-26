@@ -1325,11 +1325,28 @@ export class Viewport3D {
     bodyLocalOffsetX = 0
   ): THREE.Matrix4 | null {
     if (!obj) return null;
-    // Exact MuJoCo wrist camera extrinsics relative to end_link:
-    // pos=[-0.0731, 0.0005, 0.066], quat(w,x,y,z)=[-0.49997684, -0.50002316, 0.49997684, 0.50002316]
+    // Authentic B601-DM v8 reCamera mount extrinsics relative to end_link (38° nose-down, matching tools_manifest.json b601_cam_in_end_link):
+    // lens centre pos=[-0.0731, 0.0005, 0.066], MuJoCo quat(w,x,y,z)=[-0.6355435, -0.3099755, 0.3099755, 0.6355435]
     const localMat = new THREE.Matrix4().compose(
       new THREE.Vector3(-0.0731 + bodyLocalOffsetX, 0.0005, 0.066),
-      new THREE.Quaternion(-0.50002316, 0.49997684, 0.50002316, -0.49997684),
+      new THREE.Quaternion(-0.3099755, 0.3099755, 0.6355435, -0.6355435),
+      new THREE.Vector3(1, 1, 1)
+    );
+    obj.updateWorldMatrix(true, false);
+    const camWorld = new THREE.Matrix4().multiplyMatrices(obj.matrixWorld, localMat);
+    if (!camWorld.elements.every((n) => Number.isFinite(n))) {
+      return null;
+    }
+    return camWorld;
+  }
+
+  private computeSo101WristCameraMatrix(obj: THREE.Object3D | null): THREE.Matrix4 | null {
+    if (!obj) return null;
+    // Authentic SO-101 hand_cam extrinsics on `gripper` body from template_so101_pick/bundle.json:
+    // pos=[0, 0.042894, -0.050564], xyaxes=[1, 0, 0, 0, 0.819698, -0.572796]
+    const localMat = new THREE.Matrix4().compose(
+      new THREE.Vector3(0, 0.042894, -0.050564),
+      new THREE.Quaternion(-0.30025159, 0, 0, 0.95386005),
       new THREE.Vector3(1, 1, 1)
     );
     obj.updateWorldMatrix(true, false);
@@ -1470,18 +1487,30 @@ export class Viewport3D {
     frame: Uint8Array;
     boxes: Array<{ x: number; y: number; w: number; h: number; label: string; score?: number; color?: string }>;
   } | null {
-    const direct = this.raw.find((g) => g.meta.name.includes('end_link') || g.meta.name.includes('wrist_cam'));
-    const palm = this.raw.find((g) => g.meta.bodyName === 'end_link' && g.meta.name.includes('palm'));
-    const housing = this.raw.find((g) => g.meta.bodyName === 'end_link' && g.meta.name.includes('motor_housing'));
-    const mount = direct
-      ? { obj: direct.mesh, offsetX: 0 }
-      : palm
-        ? { obj: palm.mesh, offsetX: 0.08995 }
-        : housing
-          ? { obj: housing.mesh, offsetX: 0.13 }
-          : { obj: this.robotVisual?.getLink('end_link') ?? this.robotVisual?.getLink('Moving_Jaw') ?? null, offsetX: 0 };
-    if (!this.positionWristCameraFromObject(mount.obj, mount.offsetX)) {
-      return null;
+    const isSo101 = this.ctx.sceneId.includes('so101');
+    if (isSo101) {
+      const so101Obj =
+        this.robotVisual?.getLink('gripper') ??
+        this.raw.find((g) => g.meta.bodyName === 'gripper')?.mesh ??
+        null;
+      const camWorld = this.computeSo101WristCameraMatrix(so101Obj);
+      if (!camWorld) return null;
+      camWorld.decompose(this.wristCamera.position, this.wristCamera.quaternion, this.wristCamera.scale);
+      this.wristCamera.updateMatrixWorld(true);
+    } else {
+      const direct = this.raw.find((g) => g.meta.name.includes('end_link') || g.meta.name.includes('wrist_cam'));
+      const palm = this.raw.find((g) => g.meta.bodyName === 'end_link' && g.meta.name.includes('palm'));
+      const housing = this.raw.find((g) => g.meta.bodyName === 'end_link' && g.meta.name.includes('motor_housing'));
+      const mount = direct
+        ? { obj: direct.mesh, offsetX: 0 }
+        : palm
+          ? { obj: palm.mesh, offsetX: 0.08995 }
+          : housing
+            ? { obj: housing.mesh, offsetX: 0.13 }
+            : { obj: this.robotVisual?.getLink('end_link') ?? null, offsetX: 0 };
+      if (!this.positionWristCameraFromObject(mount.obj, mount.offsetX)) {
+        return null;
+      }
     }
 
     const { target, pixels } = this.ensureWristRenderTarget(size);
