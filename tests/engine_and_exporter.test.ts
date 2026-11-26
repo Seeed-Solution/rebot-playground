@@ -100,7 +100,9 @@ import { buildWorkflowComposer } from '../src/ui/WorkflowComposer.ts';
 
 describe('ArmdCoreWasm FFI & Safety Guards', () => {
   const publicWasmPath = path.resolve(__dirname, '../public/wasm/armd_core.wasm');
-  const targetWasmPath = '/home/harvest/project/rebot-armd-public/target/wasm32-unknown-unknown/release/armd.wasm';
+  const targetWasmPath =
+    process.env.ARMD_WASM_PATH ||
+    path.resolve(__dirname, '../../rebot-armd-public/target/wasm32-unknown-unknown/release/armd.wasm');
   const wasmPath = fs.existsSync(publicWasmPath)
     ? publicWasmPath
     : fs.existsSync(targetWasmPath)
@@ -4729,7 +4731,8 @@ describe('Sandbox workbench, bridge, spec & Python 3.8 exporter', () => {
     // Live armd.wasm enforcement when built
     const publicWasmPath = path.resolve(__dirname, '../public/wasm/armd_core.wasm');
     const targetWasmPath =
-      '/home/harvest/project/rebot-armd-public/target/wasm32-unknown-unknown/release/armd.wasm';
+      process.env.ARMD_WASM_PATH ||
+      path.resolve(__dirname, '../../rebot-armd-public/target/wasm32-unknown-unknown/release/armd.wasm');
     const wasmPath = fs.existsSync(publicWasmPath)
       ? publicWasmPath
       : fs.existsSync(targetWasmPath)

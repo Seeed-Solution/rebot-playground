@@ -26,11 +26,11 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 
-PYTHON_BUILD123D = "/home/harvest/.cache/uv/archive-v0/bPbJaRZOIc0p6GB4/bin/python"
-PYTHON_CADQUERY = "/home/harvest/.cache/uv/archive-v0/3lsA-CqALkaXvxdF/bin/python"
-PYTHON_MESHOPT = "/home/harvest/.cache/uv/archive-v0/gP-ZjuYh4ejE7Ikx/bin/python"
+PYTHON_BUILD123D = os.environ.get("PYTHON_BUILD123D", sys.executable)
+PYTHON_CADQUERY = os.environ.get("PYTHON_CADQUERY", sys.executable)
+PYTHON_MESHOPT = os.environ.get("PYTHON_MESHOPT", sys.executable)
 
-SCRATCH_DIR = Path("/home/harvest/.gemini/antigravity-cli/brain/a39f6928-6494-43d6-a23f-c4e80b4e2b87/scratch")
+SCRATCH_DIR = Path(os.environ.get("MESH_SCRATCH_DIR", "/tmp/rebot-mesh-scratch"))
 OUT_MODELS = REPO / "public/models/b601dm_meshes"
 
 MOUNT_R = np.array([
@@ -49,7 +49,7 @@ TOL_M = 0.0003  # 0.3 mm in meters
 
 def run_cadquery_worker(out_npz_path: str) -> None:
     """Invoked under PYTHON_CADQUERY to extract parametric eoat shapes."""
-    sys.path.insert(0, "/home/harvest/project/rebot-arm-workspace/dist/eoat_sd_ca300l")
+    sys.path.insert(0, f"{os.environ.get('REBOT_WORKSPACE_DIR', str(REPO.parent / 'rebot-arm-workspace'))}/dist/eoat_sd_ca300l")
     os.environ["EOAT_VARIANT"] = "B"
     import eoat as E
     import trimesh
@@ -326,7 +326,7 @@ def build_soft_finray_step():
     """Load Seeed official Soft_Gripper_Mount.step & Soft_Gripper_Finger.step into left/right finger frames."""
     import build123d as bd
 
-    base_dir = Path("/home/harvest/project/reBot-DevArm/hardware/reBot_B601_DM/3D_Printed_Parts/Soft_Gripper")
+    base_dir = Path(f"{os.environ.get('REBOT_DEVARM_DIR', str(REPO.parent / 'reBot-DevArm'))}/hardware/reBot_B601_DM/3D_Printed_Parts/Soft_Gripper")
     mount_shape = bd.import_step(str(base_dir / "Soft_Gripper_Mount.step"))
     finger_shape = bd.import_step(str(base_dir / "Soft_Gripper_Finger.step"))
 
@@ -404,10 +404,10 @@ def main() -> None:
     parts_raw = {}
 
     # 1. recamera_2002w: 4 parts
-    p_cover = "/home/harvest/project/recamera/OSHW-reCamera-Series/hardware/recamera-2002/sensors/s101-ov5647/3D_Printed_Case/recamera-sensorcover-4040-0904.stl"
-    p_cooler = "/home/harvest/project/recamera/OSHW-reCamera-Series/hardware/recamera-2002/core/c1-2002/3D_Printed_Case/core_cooler.stl"
-    p_can = "/home/harvest/project/recamera/OSHW-reCamera-Series/hardware/recamera-2002/base/b401-can/3D_Printed_Case/B3_CAN.stl"
-    p_glass = "/home/harvest/project/recamera/OSHW-reCamera-Series/hardware/recamera-2002/products/gimbal/mechanical/glass-4040_6.stp"
+    p_cover = f"{os.environ.get('RECAMERA_OSHW_DIR', str(REPO.parent / 'OSHW-reCamera-Series'))}/hardware/recamera-2002/sensors/s101-ov5647/3D_Printed_Case/recamera-sensorcover-4040-0904.stl"
+    p_cooler = f"{os.environ.get('RECAMERA_OSHW_DIR', str(REPO.parent / 'OSHW-reCamera-Series'))}/hardware/recamera-2002/core/c1-2002/3D_Printed_Case/core_cooler.stl"
+    p_can = f"{os.environ.get('RECAMERA_OSHW_DIR', str(REPO.parent / 'OSHW-reCamera-Series'))}/hardware/recamera-2002/base/b401-can/3D_Printed_Case/B3_CAN.stl"
+    p_glass = f"{os.environ.get('RECAMERA_OSHW_DIR', str(REPO.parent / 'OSHW-reCamera-Series'))}/hardware/recamera-2002/products/gimbal/mechanical/glass-4040_6.stp"
 
     m_cover = trimesh.load(p_cover)
     v_cover_cam = np.column_stack([
@@ -444,8 +444,8 @@ def main() -> None:
     parts_raw["recamera_rear_b3_can"] = ("recamera_2002w", v_can_cam, m_can.faces, [0.10, 0.11, 0.13], TOL_M)
 
     # 2. b601_recamera_mount_v8: 2 parts in end_link frame (meters)
-    p_v8_body = "/home/harvest/project/reBot-DevArm/hardware/camera-mounts/recamera-mounts/v8/reCamera_B601_Mount_v8_tilt38_body.stl"
-    p_v8_top = "/home/harvest/project/reBot-DevArm/hardware/camera-mounts/recamera-mounts/v8/reCamera_B601_Mount_v8_tilt38_top_bar.stl"
+    p_v8_body = f"{os.environ.get('REBOT_DEVARM_DIR', str(REPO.parent / 'reBot-DevArm'))}/hardware/camera-mounts/recamera-mounts/v8/reCamera_B601_Mount_v8_tilt38_body.stl"
+    p_v8_top = f"{os.environ.get('REBOT_DEVARM_DIR', str(REPO.parent / 'reBot-DevArm'))}/hardware/camera-mounts/recamera-mounts/v8/reCamera_B601_Mount_v8_tilt38_top_bar.stl"
 
     m_v8_body = trimesh.load(p_v8_body)
     v_v8_body = ((MOUNT_R @ m_v8_body.vertices.T).T + MOUNT_P_MM) / 1000.0
@@ -456,16 +456,16 @@ def main() -> None:
     parts_raw["b601_recamera_mount_v8_top_bar"] = ("b601_recamera_mount_v8", v_v8_top, m_v8_top.faces, [0.57, 0.78, 0.11], TOL_M)
 
     # 3. so101_recamera_mount: in wrist_roll_follower_so101_v1 box geom frame (meters)
-    p_so101_seat = "/home/harvest/project/recamera/OSHW-reCamera-Series/hardware/recamera-2002/base/b401-can/arm-mounts/so-arm101/.onepiece_seat_gl.stl"
+    p_so101_seat = f"{os.environ.get('RECAMERA_OSHW_DIR', str(REPO.parent / 'OSHW-reCamera-Series'))}/hardware/recamera-2002/base/b401-can/arm-mounts/so-arm101/.onepiece_seat_gl.stl"
     m_so101_seat = trimesh.load(p_so101_seat)
     v_so101_seat = (m_so101_seat.vertices / 1000.0) - np.array([-0.014, -0.0002, -0.088])
     parts_raw["so101_recamera_mount_seat"] = ("so101_recamera_mount", v_so101_seat, m_so101_seat.faces, [0.57, 0.78, 0.11], TOL_M)
 
     # 4. Screwdriver: 9 parts in end_link frame (meters)
-    p_sd_body = "/home/harvest/project/rebot-arm-workspace/dist/eoat_sd_ca300l/variant_B/body.stl"
-    p_sd_clamp = "/home/harvest/project/rebot-arm-workspace/dist/eoat_sd_ca300l/variant_B/carriage_clamp.stl"
-    p_sd_holder = "/home/harvest/project/rebot-arm-workspace/dist/eoat_sd_ca300l/variant_B/guide_holder.stl"
-    p_sd_sleeve = "/home/harvest/project/rebot-arm-workspace/dist/eoat_sd_ca300l/variant_B/guide_sleeve_b4p15.stl"
+    p_sd_body = f"{os.environ.get('REBOT_WORKSPACE_DIR', str(REPO.parent / 'rebot-arm-workspace'))}/dist/eoat_sd_ca300l/variant_B/body.stl"
+    p_sd_clamp = f"{os.environ.get('REBOT_WORKSPACE_DIR', str(REPO.parent / 'rebot-arm-workspace'))}/dist/eoat_sd_ca300l/variant_B/carriage_clamp.stl"
+    p_sd_holder = f"{os.environ.get('REBOT_WORKSPACE_DIR', str(REPO.parent / 'rebot-arm-workspace'))}/dist/eoat_sd_ca300l/variant_B/guide_holder.stl"
+    p_sd_sleeve = f"{os.environ.get('REBOT_WORKSPACE_DIR', str(REPO.parent / 'rebot-arm-workspace'))}/dist/eoat_sd_ca300l/variant_B/guide_sleeve_b4p15.stl"
 
     m_sd_body = trimesh.load(p_sd_body)
     v_sd_body = transform_link6_to_endlink(m_sd_body.vertices)
@@ -512,8 +512,8 @@ def main() -> None:
             os.remove(cq_tmp_path)
 
     # 5. Suction: 6 parts in left_finger / right_finger frames
-    p_suc_l = "/home/harvest/project/rebot-arm-workspace/assets/suction_finger_left.stl"
-    p_suc_r = "/home/harvest/project/rebot-arm-workspace/assets/suction_finger_right.stl"
+    p_suc_l = f"{os.environ.get('REBOT_WORKSPACE_DIR', str(REPO.parent / 'rebot-arm-workspace'))}/assets/suction_finger_left.stl"
+    p_suc_r = f"{os.environ.get('REBOT_WORKSPACE_DIR', str(REPO.parent / 'rebot-arm-workspace'))}/assets/suction_finger_right.stl"
 
     m_suc_l = trimesh.load(p_suc_l)
     # Align flush with carriage front at x = -0.0648 m, centered at y = 0.018 m, z = 0.0 m

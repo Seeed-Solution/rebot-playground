@@ -20,8 +20,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DIST_DIR = ROOT / "dist"
 STAGE_DIR = Path("/tmp/cyclops-oss-gzip")
-OSS_PREFIX = "oss://sensecraft-statics/solution-app/rebot-cyclops"
-OSSUTIL = Path("/home/harvest/.local/bin/ossutil")
+OSS_PREFIX = os.environ.get("OSS_PREFIX", "oss://sensecraft-statics/solution-app/rebot-cyclops")
+OSSUTIL = Path(os.environ.get("OSSUTIL", shutil.which("ossutil") or str(Path.home() / ".local/bin/ossutil")))
 
 MIME_TYPES: dict[str, str] = {
     ".html": "text/html; charset=utf-8",

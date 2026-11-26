@@ -1,8 +1,8 @@
 {
   "name": "rebot-playground",
-  "private": true,
   "version": "0.1.0",
-  "description": "reBot Cyclops - Interactive Industrial Robotics Deployment Simulator & Configurator",
+  "license": "MIT",
+  "description": "reBot Cyclops - Zero-install MuJoCo WASM + ONNX ACT robotics playground & real-arm deployment configurator",
   "type": "module",
   "scripts": {
     "dev": "vite",
